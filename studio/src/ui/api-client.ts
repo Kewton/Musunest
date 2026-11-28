@@ -117,10 +117,11 @@ const jobPath = (id: string): string => `api/jobs/${encodeURIComponent(id)}`;
  * 画面の場所からの相対の経路（`api/…`）を、いまの要求の経路にする（Issue #994）。
  * 前置きの無いとき（直接 `127.0.0.1:<port>` で開く）は `/api/…`、CommandMate の外部アプリの口
  * （`/proxy/<名前>/`）の下で開いたときは `/proxy/<名前>/api/…` になる。同じ束がどちらでも動く。
- * `baseUrl` を渡した試験は、これまでのとおりそのまま前へ付ける。
+ * `baseUrl` を渡したときは、**境界の `/` を一つだけ**にして前へ付ける（末尾の `/` の有無・
+ * 経路つきの URL のどちらでも区切れるように）。
  */
 const resolvePath = (baseUrl: string, path: string): string => {
-  if (baseUrl !== "") return `${baseUrl}${path}`;
+  if (baseUrl !== "") return `${baseUrl.replace(/\/+$/, "")}/${path}`;
   if (typeof document === "undefined") return `/${path}`;
   try {
     const url = new URL(path, document.baseURI);

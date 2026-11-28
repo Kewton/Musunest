@@ -4,12 +4,12 @@ import { fileURLToPath } from "node:url";
 import { createFactoryRunner } from "./factory-runner.js";
 import {
   basePathRedirect,
-  configureAllowedOrigins,
   createToken,
   headerValue,
   isAllowedHost,
   parseAllowedOrigins,
   parseBasePath,
+  registerAllowedOrigins,
   stripBasePath,
   StudioConfigError,
 } from "./guard.js";
@@ -73,10 +73,6 @@ export function createStudioAppServer(options: StudioAppOptions): StudioApp {
   const basePath = options.basePath ?? "";
   const allowedOrigins = options.allowedOrigins ?? [];
 
-  // `routes.ts` は合言葉とポートだけで守りの文脈を作る（この Issue の対象ファイルの外）。
-  // 明示して許した Origin をプロセス全体の既定にして、API の POST にも同じ許可を効かせる。
-  configureAllowedOrigins(allowedOrigins);
-
   let staticHandler: ((request: IncomingMessage, response: ServerResponse) => void) | null = null;
 
   const server = createServer((request, response) => {
@@ -118,6 +114,16 @@ export function createStudioAppServer(options: StudioAppOptions): StudioApp {
           response.destroy();
         }
       });
+  });
+
+  // `routes.ts` は合言葉とポートだけで守りの文脈を作る（この Issue の対象ファイルの外）。
+  // そのため、明示して許した Origin を**実際に listen しているポート**に結び付けて覚える。
+  // プロセス全体で 1 つにすると、同じプロセスで 2 つ目のサーバーを作ったときに 1 つ目の許可が
+  // 上書きされる（#994 のレビューで実測）。listen が済んでから、そのサーバーのポートで登録する。
+  server.on("listening", () => {
+    const address = server.address();
+    const listeningPort = typeof address === "object" && address !== null ? address.port : DEFAULT_PORT;
+    registerAllowedOrigins(listeningPort, allowedOrigins);
   });
 
   return { server, jobs };

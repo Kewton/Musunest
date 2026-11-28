@@ -114,13 +114,27 @@ describe("parseBasePath", () => {
     expect(() => parseBasePath("/proxy/musubi-builder?x=1")).toThrow(StudioConfigError);
     expect(() => parseBasePath("/")).toThrow(StudioConfigError);
   });
+
+  it("既存の経路と衝突する /api・/assets（とその配下）は断る", () => {
+    expect(() => parseBasePath("/api")).toThrow(StudioConfigError);
+    expect(() => parseBasePath("/api/")).toThrow(StudioConfigError);
+    expect(() => parseBasePath("/api/jobs")).toThrow(StudioConfigError);
+    expect(() => parseBasePath("/assets")).toThrow(StudioConfigError);
+    expect(() => parseBasePath("/assets/index-x.js")).toThrow(StudioConfigError);
+  });
+
+  it("衝突しない別名（/apix・/assetsx・/api-docs）は通す", () => {
+    expect(parseBasePath("/apix")).toBe("/apix");
+    expect(parseBasePath("/assetsx")).toBe("/assetsx");
+    expect(parseBasePath("/api-docs")).toBe("/api-docs");
+  });
 });
 
 describe("parseAllowedOrigins", () => {
   it("未設定・空は許可無し", () => {
     expect(parseAllowedOrigins(undefined)).toEqual([]);
     expect(parseAllowedOrigins("")).toEqual([]);
-    expect(parseAllowedOrigins(" , ")).toEqual([]);
+    expect(parseAllowedOrigins("   ")).toEqual([]);
   });
 
   it("127.0.0.1 と localhost の http の形を受け、`,` で並べられる", () => {
@@ -137,6 +151,22 @@ describe("parseAllowedOrigins", () => {
     expect(() => parseAllowedOrigins("http://evil.example:60301")).toThrow(StudioConfigError);
     expect(() => parseAllowedOrigins("http://127.0.0.1:70000")).toThrow(StudioConfigError);
     expect(() => parseAllowedOrigins("http://127.0.0.1")).toThrow(StudioConfigError);
+  });
+
+  it("非空の値の中の空項目（`,` だけ・a,,b）と :0 は断る", () => {
+    expect(() => parseAllowedOrigins(",")).toThrow(StudioConfigError);
+    expect(() => parseAllowedOrigins("http://127.0.0.1:60301,,http://localhost:60302")).toThrow(StudioConfigError);
+    expect(() => parseAllowedOrigins("http://127.0.0.1:60301,")).toThrow(StudioConfigError);
+    expect(() => parseAllowedOrigins("http://127.0.0.1:0")).toThrow(StudioConfigError);
+  });
+
+  it("受理値は URL.origin へ正規化し、重複を除く（ブラウザの Origin と一致する）", () => {
+    expect(parseAllowedOrigins("http://127.0.0.1:06030")).toEqual(["http://127.0.0.1:6030"]);
+    expect(parseAllowedOrigins("http://127.0.0.1:80")).toEqual(["http://127.0.0.1"]);
+    expect(parseAllowedOrigins("HTTP://LOCALHOST:60301")).toEqual(["http://localhost:60301"]);
+    expect(parseAllowedOrigins("http://127.0.0.1:6030, http://127.0.0.1:06030")).toEqual([
+      "http://127.0.0.1:6030",
+    ]);
   });
 });
 

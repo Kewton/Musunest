@@ -61,20 +61,31 @@ export function isAllowedHost(host: string | undefined, port: number): boolean {
   return ALLOWED_HOSTS.some((allowed) => actual === `${allowed}:${port}`);
 }
 
-// 起動時に一度だけ入れる、明示して許した Origin。`routes.ts` は合言葉とポートだけで
-// 守りの文脈を作る（この Issue の対象ファイルの外）ため、そこからも同じ許可が効くよう
-// プロセス全体の既定にする。`main.ts` が起動時に一度だけ設定する。
-let configuredAllowedOrigins: readonly string[] = [];
+// 明示して許した Origin を、**サーバー（listen しているポート）ごと**に持つ。`routes.ts` は
+// 合言葉とポートだけで守りの文脈を作る（この Issue の対象ファイルの外）ため、port からその
+// サーバーの値を引けるようにする。プロセス全体で 1 つにすると、同じプロセスで 2 つ目の
+// サーバーを作ったときに 1 つ目の許可が上書きされる（#994 のレビューで実測）。
+const allowedOriginsByPort = new Map<number, readonly string[]>();
 
-/** 明示して許す Origin を、プロセス全体の既定にする（起動時に一度だけ） */
-export function configureAllowedOrigins(origins: readonly string[]): void {
-  configuredAllowedOrigins = [...origins];
+/** あるポートのサーバーが明示して許す Origin を覚える（合成の境界が、実際の listen ポートで呼ぶ） */
+export function registerAllowedOrigins(port: number, origins: readonly string[]): void {
+  allowedOriginsByPort.set(port, [...origins]);
+}
+
+/** 覚えた許可を捨てる（試験の後始末） */
+export function resetAllowedOrigins(): void {
+  allowedOriginsByPort.clear();
+}
+
+/** そのポートのサーバーが明示して許した Origin（無ければ空） */
+export function allowedOriginsForPort(port: number): readonly string[] {
+  return allowedOriginsByPort.get(port) ?? [];
 }
 
 export function isAllowedOrigin(
   origin: string | undefined,
   port: number,
-  allowedOrigins: readonly string[] = configuredAllowedOrigins,
+  allowedOrigins: readonly string[] = allowedOriginsForPort(port),
 ): boolean {
   if (!origin) return false;
   const actual = origin.toLowerCase();
@@ -92,6 +103,11 @@ const splitUrl = (url: string): readonly [string, string] => {
  * 前置きの値を受ける。未設定・空なら `""`（前置き無し）。
  * `/` で始まり英数字・`-`・`_`・`/` だけの形以外（`*`・外の host・`/` で始まらない値）は断る。
  * 末尾の `/` は落とす（`/proxy/musubi-builder/` → `/proxy/musubi-builder`）。
+ *
+ * **既存の経路と衝突する値も断る**（#994 のレビュー）。前置きの先頭の区切りが `api`・`assets`
+ * だと、前置きを外した結果が直接の `/api/…`・`/assets/…` と同じ名前になり、直接の経路が壊れる
+ * （`/api` を設定すると合言葉の検査より先に `/api` が 302 になる）。`/apix`・`/assetsx` のような
+ * 別名は衝突しないので許す。
  */
 export function parseBasePath(raw: string | undefined): string {
   const value = raw?.trim() ?? "";
@@ -102,28 +118,45 @@ export function parseBasePath(raw: string | undefined): string {
       "STUDIO_BASE_PATH は / で始まり、英数字・-・_・/ だけの経路にしてください（例 /proxy/musubi-builder）",
     );
   }
+  const firstSegment = normalized.slice(1).split("/")[0] ?? "";
+  if (firstSegment === "api" || firstSegment === "assets") {
+    throw new StudioConfigError(
+      `STUDIO_BASE_PATH に /${firstSegment} は使えません（直接の /${firstSegment}/… の経路と衝突します。例 /proxy/musubi-builder）`,
+    );
+  }
   return normalized;
 }
 
 /**
- * 許す Origin の値を受ける。`,` 区切り。未設定・空なら `[]`。
- * `http://127.0.0.1:<port>` か `http://localhost:<port>` の形以外（外の host・`*`・https）は断る。
+ * 許す Origin の値を受ける。`,` 区切り。**設定全体が未設定・空のときだけ**追加なし（`[]`）。
+ * 各項目は `http://127.0.0.1:<port>` か `http://localhost:<port>` の形だけを受け、ポートは
+ * `1..65535` に限る（`:0` は断る）。非空の値の中の空項目（`,` だけ・`a,,b`）も断る。
+ *
+ * 受理した値は `URL.origin` へ正規化して重複を除く。`:06030` は `:6030` に、`:80` はポート
+ * 省略形（`http://127.0.0.1`）になり、ブラウザが送る Origin と一致する。
  */
 export function parseAllowedOrigins(raw: string | undefined): readonly string[] {
   const value = raw?.trim() ?? "";
   if (value === "") return [];
-  return value.split(",").flatMap((part) => {
+  const origins: string[] = [];
+  for (const part of value.split(",")) {
     const origin = part.trim().toLowerCase();
-    if (origin === "") return [];
-    const match = ALLOWED_ORIGIN_PATTERN.exec(origin);
-    const port = match?.[2];
-    if (match === null || port === undefined || Number(port) > 65535) {
+    if (origin === "") {
       throw new StudioConfigError(
-        "STUDIO_ALLOWED_ORIGINS は http://127.0.0.1:<port> か http://localhost:<port> の形にしてください（外の host・*・https は受けられません）",
+        "STUDIO_ALLOWED_ORIGINS に空の項目があります（`,` だけで区切らないでください）",
       );
     }
-    return [origin];
-  });
+    const match = ALLOWED_ORIGIN_PATTERN.exec(origin);
+    const port = match?.[2];
+    if (match === null || port === undefined || Number(port) < 1 || Number(port) > 65535) {
+      throw new StudioConfigError(
+        "STUDIO_ALLOWED_ORIGINS は http://127.0.0.1:<port> か http://localhost:<port> の形にしてください（外の host・*・https・:0 は受けられません）",
+      );
+    }
+    const normalized = new URL(origin).origin;
+    if (!origins.includes(normalized)) origins.push(normalized);
+  }
+  return origins;
 }
 
 /**

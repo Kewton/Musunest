@@ -126,6 +126,25 @@ describe("createApiClient", () => {
     expect(prefixedCalls[2]?.url).toBe("/proxy/musubi-builder/api/jobs");
   });
 
+  it("明示の baseUrl は境界の / 一つでつなぐ（末尾の / の有無・経路つき URL）", async () => {
+    for (const baseUrl of [
+      "https://studio.invalid",
+      "https://studio.invalid/",
+      "https://host/proxy/studio",
+      "https://host/proxy/studio/",
+    ]) {
+      const calls: RecordedCall[] = [];
+      const client = createApiClient({ baseUrl, token: () => "t", fetchImpl: recordingFetch(calls) });
+
+      await client.getBudget();
+
+      const joined = baseUrl.endsWith("/") ? `${baseUrl}api/budget` : `${baseUrl}/api/budget`;
+      expect(calls[0]?.url).toBe(joined);
+      expect(calls[0]?.url).not.toContain("invalidapi");
+      expect(calls[0]?.url).not.toContain("studioapi");
+    }
+  });
+
   it("400・409 の応答をコードつきの誤りにし、直し方を返す", async () => {
     const fetchImpl = vi.fn(async () => json({ error: "budget", message: "今日の費用の上限に達している" }, 409));
     const client = createApiClient({ token: () => "t", fetchImpl });
