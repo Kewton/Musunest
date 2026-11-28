@@ -180,6 +180,9 @@ export const PLAN_DIAGNOSIS_CODES = [
   "not-stated",
   "low-confidence",
   "unknown",
+  // 再点検の呼び出しが（申告ごとの聞き直しでも）例外で返った（Issue #995）。判定が答えた「不明」
+  // （`unknown`）と分ける——こちらは機械の側の失敗で、依頼や言葉の不足ではない
+  "judge-call-failed",
   // 質問（P4）
   "question-count",
   "choices-count",
