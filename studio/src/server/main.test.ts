@@ -82,9 +82,13 @@ const call = (
 
 const host = (port: number): string => `${BIND_HOST}:${port}`;
 
+// 起動の環境を一時的に差し替える。`STUDIO_PORT` は 0（空きポート）にしておく——拒否の試験で
+// 万一拒否を通り抜けたとき、既定の 4318 に結び付こうとして EADDRINUSE になり、意図した
+// アサーションではなく環境都合で落ちるのを避ける（判定は exitCode で行う）。
 const withEnv = async (env: Record<string, string>, run: () => Promise<void>): Promise<void> => {
+  const merged: Record<string, string> = { STUDIO_PORT: "0", ...env };
   const saved = new Map<string, string | undefined>();
-  for (const [key, value] of Object.entries(env)) {
+  for (const [key, value] of Object.entries(merged)) {
     saved.set(key, process.env[key]);
     process.env[key] = value;
   }
