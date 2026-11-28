@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { guardRequest, isAllowedHost, isAllowedOrigin, tokenMatches } from "./guard.js";
+import {
+  basePathRedirect,
+  guardRequest,
+  isAllowedHost,
+  isAllowedOrigin,
+  parseAllowedOrigins,
+  parseBasePath,
+  stripBasePath,
+  StudioConfigError,
+  tokenMatches,
+} from "./guard.js";
 
 const PORT = 4318;
 const TOKEN = "correct-token";
@@ -25,6 +35,16 @@ describe("isAllowedOrigin", () => {
     expect(isAllowedOrigin(`http://127.0.0.1:${PORT + 1}`, PORT)).toBe(false);
     expect(isAllowedOrigin("https://evil.example", PORT)).toBe(false);
     expect(isAllowedOrigin(undefined, PORT)).toBe(false);
+  });
+
+  it("明示して許した Origin を、今の 2 つに加えて通す", () => {
+    expect(isAllowedOrigin("http://127.0.0.1:60301", PORT, ["http://127.0.0.1:60301"])).toBe(true);
+    expect(isAllowedOrigin("http://127.0.0.1:60302", PORT, ["http://127.0.0.1:60301"])).toBe(false);
+    expect(isAllowedOrigin("http://localhost:60301", PORT, ["http://127.0.0.1:60301"])).toBe(false);
+    expect(
+      isAllowedOrigin("http://localhost:60301", PORT, ["http://127.0.0.1:60301", "http://localhost:60301"]),
+    ).toBe(true);
+    expect(isAllowedOrigin(`http://127.0.0.1:${PORT}`, PORT, [])).toBe(true);
   });
 });
 
@@ -61,5 +81,94 @@ describe("guardRequest", () => {
     expect(guardRequest("POST", "/api/health", headers, { token: TOKEN, port: PORT })).toBe(403);
     expect(guardRequest("POST", "/api/health", { ...headers, origin: "https://evil.example" }, { token: TOKEN, port: PORT })).toBe(403);
     expect(guardRequest("POST", "/api/health", { ...headers, origin: `http://127.0.0.1:${PORT}` }, { token: TOKEN, port: PORT })).toBeNull();
+  });
+
+  it("明示して許した Origin の POST は通し、それ以外は今までどおり 403", () => {
+    const headers = { host, "x-studio-token": TOKEN };
+    const context = { token: TOKEN, port: PORT, allowedOrigins: ["http://127.0.0.1:60301"] };
+    expect(guardRequest("POST", "/api/health", { ...headers, origin: "http://127.0.0.1:60301" }, context)).toBeNull();
+    expect(guardRequest("POST", "/api/health", { ...headers, origin: "http://127.0.0.1:60302" }, context)).toBe(403);
+    expect(guardRequest("POST", "/api/health", headers, context)).toBe(403);
+  });
+});
+
+describe("parseBasePath", () => {
+  it("未設定・空は前置き無し", () => {
+    expect(parseBasePath(undefined)).toBe("");
+    expect(parseBasePath("")).toBe("");
+    expect(parseBasePath("   ")).toBe("");
+  });
+
+  it("/ で始まる経路を受け、末尾の / は落とす", () => {
+    expect(parseBasePath("/proxy/musubi-builder")).toBe("/proxy/musubi-builder");
+    expect(parseBasePath("/proxy/musubi-builder/")).toBe("/proxy/musubi-builder");
+    expect(parseBasePath("/p")).toBe("/p");
+  });
+
+  it("形の違う値（*・外の host・/ で始まらない・// など）は断る", () => {
+    expect(() => parseBasePath("*")).toThrow(StudioConfigError);
+    expect(() => parseBasePath("http://127.0.0.1:60301/proxy")).toThrow(StudioConfigError);
+    expect(() => parseBasePath("proxy/musubi-builder")).toThrow(StudioConfigError);
+    expect(() => parseBasePath("/proxy//musubi-builder")).toThrow(StudioConfigError);
+    expect(() => parseBasePath("/proxy/musubi builder")).toThrow(StudioConfigError);
+    expect(() => parseBasePath("/proxy/musubi-builder?x=1")).toThrow(StudioConfigError);
+    expect(() => parseBasePath("/")).toThrow(StudioConfigError);
+  });
+});
+
+describe("parseAllowedOrigins", () => {
+  it("未設定・空は許可無し", () => {
+    expect(parseAllowedOrigins(undefined)).toEqual([]);
+    expect(parseAllowedOrigins("")).toEqual([]);
+    expect(parseAllowedOrigins(" , ")).toEqual([]);
+  });
+
+  it("127.0.0.1 と localhost の http の形を受け、`,` で並べられる", () => {
+    expect(parseAllowedOrigins("http://127.0.0.1:60301")).toEqual(["http://127.0.0.1:60301"]);
+    expect(parseAllowedOrigins("http://127.0.0.1:60301, http://localhost:60302")).toEqual([
+      "http://127.0.0.1:60301",
+      "http://localhost:60302",
+    ]);
+  });
+
+  it("形の違う値（*・外の host・https・port の外）は断る", () => {
+    expect(() => parseAllowedOrigins("*")).toThrow(StudioConfigError);
+    expect(() => parseAllowedOrigins("https://evil.example")).toThrow(StudioConfigError);
+    expect(() => parseAllowedOrigins("http://evil.example:60301")).toThrow(StudioConfigError);
+    expect(() => parseAllowedOrigins("http://127.0.0.1:70000")).toThrow(StudioConfigError);
+    expect(() => parseAllowedOrigins("http://127.0.0.1")).toThrow(StudioConfigError);
+  });
+});
+
+describe("stripBasePath", () => {
+  it("前置きで始まる要求だけ外す。問い合わせは残す", () => {
+    expect(stripBasePath("/proxy/musubi-builder/", "/proxy/musubi-builder")).toBe("/");
+    expect(stripBasePath("/proxy/musubi-builder/assets/a.js", "/proxy/musubi-builder")).toBe("/assets/a.js");
+    expect(stripBasePath("/proxy/musubi-builder/api/health?x=1", "/proxy/musubi-builder")).toBe("/api/health?x=1");
+    expect(stripBasePath("/proxy/musubi-builder", "/proxy/musubi-builder")).toBe("/");
+  });
+
+  it("前置きの無い要求と、前置きに似た別の経路はそのまま", () => {
+    expect(stripBasePath("/", "/proxy/musubi-builder")).toBe("/");
+    expect(stripBasePath("/api/health", "/proxy/musubi-builder")).toBe("/api/health");
+    expect(stripBasePath("/proxy/musubi-builder2/x", "/proxy/musubi-builder")).toBe("/proxy/musubi-builder2/x");
+  });
+
+  it("前置きが無ければ何もしない", () => {
+    expect(stripBasePath("/api/health", "")).toBe("/api/health");
+  });
+});
+
+describe("basePathRedirect", () => {
+  it("前置きそのものへの GET・HEAD を末尾の / つきへ移す", () => {
+    expect(basePathRedirect("GET", "/proxy/musubi-builder", "/proxy/musubi-builder")).toBe("/proxy/musubi-builder/");
+    expect(basePathRedirect("HEAD", "/proxy/musubi-builder?x=1", "/proxy/musubi-builder")).toBe("/proxy/musubi-builder/?x=1");
+  });
+
+  it("末尾の / つき・前置きの外・GET/HEAD 以外・前置き無しは移さない", () => {
+    expect(basePathRedirect("GET", "/proxy/musubi-builder/", "/proxy/musubi-builder")).toBeNull();
+    expect(basePathRedirect("GET", "/api/health", "/proxy/musubi-builder")).toBeNull();
+    expect(basePathRedirect("POST", "/proxy/musubi-builder", "/proxy/musubi-builder")).toBeNull();
+    expect(basePathRedirect("GET", "/proxy/musubi-builder", "")).toBeNull();
   });
 });

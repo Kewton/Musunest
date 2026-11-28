@@ -111,7 +111,24 @@ const errorFromResponse = async (response: Response): Promise<ApiRequestError> =
   return new ApiRequestError(response.status, code, message);
 };
 
-const jobPath = (id: string): string => `/api/jobs/${encodeURIComponent(id)}`;
+const jobPath = (id: string): string => `api/jobs/${encodeURIComponent(id)}`;
+
+/**
+ * 画面の場所からの相対の経路（`api/…`）を、いまの要求の経路にする（Issue #994）。
+ * 前置きの無いとき（直接 `127.0.0.1:<port>` で開く）は `/api/…`、CommandMate の外部アプリの口
+ * （`/proxy/<名前>/`）の下で開いたときは `/proxy/<名前>/api/…` になる。同じ束がどちらでも動く。
+ * `baseUrl` を渡した試験は、これまでのとおりそのまま前へ付ける。
+ */
+const resolvePath = (baseUrl: string, path: string): string => {
+  if (baseUrl !== "") return `${baseUrl}${path}`;
+  if (typeof document === "undefined") return `/${path}`;
+  try {
+    const url = new URL(path, document.baseURI);
+    return `${url.pathname}${url.search}`;
+  } catch {
+    return `/${path}`;
+  }
+};
 
 export function createApiClient(options: ApiClientOptions = {}): ApiClient {
   const baseUrl = options.baseUrl ?? "";
@@ -129,18 +146,18 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       init.body = JSON.stringify(body);
     }
 
-    const response = await doFetch(`${baseUrl}${path}`, init);
+    const response = await doFetch(resolvePath(baseUrl, path), init);
     if (!response.ok) throw await errorFromResponse(response);
     return (await response.json()) as T;
   };
 
   return {
-    getBudget: () => request<BudgetView>("GET", "/api/budget"),
+    getBudget: () => request<BudgetView>("GET", "api/budget"),
     listJobs: async () => {
-      const body = await request<{ jobs: readonly JobView[] }>("GET", "/api/jobs");
+      const body = await request<{ jobs: readonly JobView[] }>("GET", "api/jobs");
       return body.jobs;
     },
-    startJob: (requestText) => request<JobView>("POST", "/api/jobs", { request: requestText }),
+    startJob: (requestText) => request<JobView>("POST", "api/jobs", { request: requestText }),
     getJob: (id) => request<JobView>("GET", jobPath(id)),
     answerQuestions: (id, answers) => request<JobView>("POST", `${jobPath(id)}/answers`, answers),
     confirmJob: (id, outcome) => request<JobView>("POST", `${jobPath(id)}/confirm`, { outcome }),

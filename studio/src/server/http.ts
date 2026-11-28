@@ -32,6 +32,8 @@ export interface StudioServerOptions {
   token: string;
   pageValues?: Record<string, string>;
   port?: number;
+  /** 明示して許した Origin（`STUDIO_ALLOWED_ORIGINS` を正規化したもの） */
+  allowedOrigins?: readonly string[];
 }
 
 interface HandlerOptions {
@@ -39,6 +41,7 @@ interface HandlerOptions {
   token: string;
   pageValues: Record<string, string>;
   port: number;
+  allowedOrigins: readonly string[];
 }
 
 const sendText = (response: ServerResponse, status: number, body: string): void => {
@@ -105,7 +108,11 @@ const serveStatic = (request: IncomingMessage, response: ServerResponse, options
 const handle = (request: IncomingMessage, response: ServerResponse, options: HandlerOptions): void => {
   const method = request.method ?? "GET";
   const url = request.url ?? "/";
-  const failure = guardRequest(method, url, request.headers, { token: options.token, port: options.port });
+  const failure = guardRequest(method, url, request.headers, {
+    token: options.token,
+    port: options.port,
+    allowedOrigins: options.allowedOrigins,
+  });
 
   if (failure === 421) {
     sendText(response, 421, "Misdirected Request");
@@ -143,16 +150,18 @@ export function createRequestHandler(options: StudioServerOptions): (request: In
       token: options.token,
       pageValues,
       port: options.port ?? DEFAULT_PORT,
+      allowedOrigins: options.allowedOrigins ?? [],
     });
 }
 
 export function createStudioServer(options: StudioServerOptions): Server {
   const staticDir = resolve(options.staticDir);
   const pageValues = options.pageValues ?? {};
+  const allowedOrigins = options.allowedOrigins ?? [];
   const server = createServer((request, response) => {
     const address = server.address();
     const port = typeof address === "object" && address !== null ? address.port : (options.port ?? DEFAULT_PORT);
-    handle(request, response, { staticDir, token: options.token, pageValues, port });
+    handle(request, response, { staticDir, token: options.token, pageValues, port, allowedOrigins });
   });
   return server;
 }
