@@ -378,9 +378,13 @@ export type SurfaceDroppedCode = (typeof SURFACE_DROPPED_CODES)[number];
 
 /**
  * 未点検の分類（確信度が閾値未満・裏付けが「書いていない」・答えが読めない。Issue #432）。
- * **有限の 3 値**で、確定できなかった理由の分類（`PLAN_DIAGNOSIS_CODES`）にも写す。
+ * **有限の 4 値**で、確定できなかった理由の分類（`PLAN_DIAGNOSIS_CODES`）にも写す。
+ *
+ * `judge-call-failed` は、**判定の呼び出しそのものが例外で返った**未点検である（Issue #995）。再点検の束が
+ * 例外で返り、申告ごとの聞き直しでも答えが返らなかった申告にだけ付く——判定が答えた「不明」（`unknown`）と
+ * 混ぜない。前者はこちらの機械の失敗であり、依頼や言葉の不足ではない。
  */
-export const SURFACE_UNCHECKED_CODES = ["not-stated", "low-confidence", "unknown"] as const;
+export const SURFACE_UNCHECKED_CODES = ["not-stated", "low-confidence", "unknown", "judge-call-failed"] as const;
 export type SurfaceUncheckedCode = (typeof SURFACE_UNCHECKED_CODES)[number];
 
 /** 点検の段階（診断に残す。Issue #432）。`unexecuted` は判定を呼ぶ前に止まった印 */
@@ -796,34 +800,48 @@ export async function runSurfaceCheck(input: SurfaceCheckInput): Promise<Surface
       report();
       return snapshot();
     }
-    const kindQuestions: Record<string, JudgeQuestion> = {};
-    const evidenceQuestions: Record<string, JudgeQuestion> = {};
-    for (const entry of pending) {
-      // 申告と対象の要件を、点検の対象のデータとして渡す（生成役の会話は引き継がない）。根拠の候補は
-      // 申告の制約 ID と none だけ（前後で同じ。Issue #432・#910）
+    // 再点検の問い（申告 1 件ずつ）。束でも聞き直しでも、同じ組み立てを使う——申告と対象の要件を、点検の
+    // 対象のデータとして渡し（生成役の会話は引き継がない）、根拠の候補は申告の制約 ID と none だけにする
+    // （前後で同じ。Issue #432・#910）。
+    const recheckQuestionsOf = (entry: PendingClaim): Record<string, JudgeQuestion> => {
       const requirement = requirementOf(entry.claim);
-      kindQuestions[surfaceRecheckKindQuestionName(entry.index)] = surfaceRecheckKindQuestion(entry.claim, requirement, version);
-      evidenceQuestions[surfaceRecheckEvidenceQuestionName(entry.index)] = surfaceRecheckEvidenceQuestion(
-        entry.claim,
-        requirement,
-        input.documents,
-        version,
-      );
-    }
-    const recheck = await safeJudge(luna, { state, questions: { ...kindQuestions, ...evidenceQuestions } });
-    // 落とし先（Luna）が投げた、最後の例外の分類（出どころと種類）。Issue #957
-    const recheckException = recheck.ok ? undefined : classifyJudgeException(recheck.error);
+      return {
+        [surfaceRecheckKindQuestionName(entry.index)]: surfaceRecheckKindQuestion(entry.claim, requirement, version),
+        [surfaceRecheckEvidenceQuestionName(entry.index)]: surfaceRecheckEvidenceQuestion(
+          entry.claim,
+          requirement,
+          input.documents,
+          version,
+        ),
+      };
+    };
+    const bundledQuestions: Record<string, JudgeQuestion> = {};
+    for (const entry of pending) Object.assign(bundledQuestions, recheckQuestionsOf(entry));
+    const recheck = await safeJudge(luna, { state, questions: bundledQuestions });
 
     for (const entry of pending) {
       const { claim, index } = entry;
-      if (!recheck.ok) {
-        // 落とし先も使えない → 未確定のまま残す（確認へ進ませない）。主が失敗して落とし先も失敗した束では、
-        // **落とし先の例外**を残す（Issue #957）。
-        unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "unknown" });
-        setDiagnostic(claim, index, "recheck", "unknown", "none", null, null, recheckException);
+      let response: JudgeResponse | undefined;
+      let exception: SurfaceCheckException | undefined;
+      if (recheck.ok) {
+        response = recheck.response;
+      } else {
+        // **束の呼び出しが例外で返ったら、申告 1 件ずつに分けて 1 回だけ聞き直す**（Issue #995）。束で聞くので、
+        // 1 回の失敗が束の全部の申告を未点検にしていた——機械の側の一時的な失敗を、依頼や言葉の不足と
+        // 混ぜないためである。聞き直しは申告 1 件につき 1 回・呼び出しの数は申告の数を上限にし、答えが
+        // 返った申告は通常どおり受理・却下・未点検に分ける。
+        const retry = await safeJudge(luna, { state, questions: recheckQuestionsOf(entry) });
+        if (retry.ok) response = retry.response;
+        else exception = classifyJudgeException(retry.error);
+      }
+      if (response === undefined) {
+        // 束も、申告 1 件ずつの聞き直しも例外で返った。未点検の符号は**呼び出しの失敗**（`judge-call-failed`）で、
+        // 判定が答えた「不明」（`unknown`）と分ける（Issue #995）。主が失敗して落とし先も失敗したときは、
+        // **落とし先の例外**の出どころと種類を診断に残す（Issue #957）。
+        unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "judge-call-failed" });
+        setDiagnostic(claim, index, "recheck", "judge-call-failed", "none", null, null, exception);
         continue;
       }
-      const response = recheck.response;
       const kindName = surfaceRecheckKindQuestionName(index);
       const evidenceName = surfaceRecheckEvidenceQuestionName(index);
       const kind = choiceOf(response.answers[kindName]);
