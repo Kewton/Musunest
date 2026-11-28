@@ -15,6 +15,7 @@ import { buildPlanCliRecord, createPlanTranscript, planStopReasonLine } from "..
 import { createFakeJudge } from "../judge-fake.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "../judge.js";
 import { createJevJudge, type JevFetch } from "../judge-jev.js";
+import { JudgeBudgetExceededError } from "../judge-budget.js";
 import { OpenAiAdapterError } from "../openai.js";
 import { AGENT_LIMITS } from "../limits.js";
 import type {
@@ -3495,6 +3496,58 @@ describe("再点検の呼び出しの失敗を、judge-call-failed で止める�
 
     expect(result.kind).toBe("confirmed");
     expect(lunaCalls).toBe(1);
+  });
+
+  it("個別の聞き直しの途中で予算が尽きても、1 件目に得た judge-call-failed がジョブの診断に残る", async () => {
+    // 申告 2 件。束は例外、1 件目の聞き直しは adapter の timeout、2 件目で予算の停止（投げ直す）
+    const TWO_PENDING = {
+      ambiguities: [],
+      unwritable: [
+        { id: "U-0", requirementId: "R-1", part: "部分 0", constraintIds: ["記録"], reason: "理由 0", alternative: "代案 0" },
+        { id: "U-1", requirementId: "R-1", part: "部分 1", constraintIds: ["記録"], reason: "理由 1", alternative: "代案 1" },
+      ],
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(TWO_PENDING),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole"),
+      [surfaceTriageQuestionName(1)]: choice("vocabulary-hole"),
+    });
+    const recheckJudge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        const names = Object.keys(request.questions);
+        // 束は例外
+        if (names.length > 2) throw new Error("束の失敗");
+        // 1 件目は adapter の timeout（llm/timeout）→ judge-call-failed の診断になる
+        if (names.some((name) => name.endsWith(":0"))) throw new OpenAiAdapterError("timeout", "秘密の文");
+        // 2 件目の聞き直しで予算の停止
+        throw new JudgeBudgetExceededError(1, 0);
+      },
+    };
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE, { recheckJudge }));
+
+    // 停止例外は今までどおり段の失敗（budget）として止まる
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.reason).toBe("budget");
+    expect(result.failure?.stage).toBe("surface-check");
+    // 1 件目に得た診断がジョブの診断に残る（進捗を 1 件ごとに渡す修正。Issue #995 の直し・指摘 2）。
+    // 2 件目は停止で診断が更新されないので、仕分けの段階のまま残る。
+    expect(result.surfaceCheckDiagnostics[0]).toMatchObject({
+      index: 0,
+      stage: "recheck",
+      classification: "judge-call-failed",
+      uncheckedOrigin: "llm",
+      uncheckedKind: "timeout",
+    });
+    // 件数も途中までの記録が残る（未実行の 0 件と区別できる）
+    expect(result.surfaceCheck.completed).toBe(false);
+    expect(result.surfaceCheck.unchecked).toBe(1);
   });
 });
 

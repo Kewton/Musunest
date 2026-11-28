@@ -800,91 +800,109 @@ export async function runSurfaceCheck(input: SurfaceCheckInput): Promise<Surface
       report();
       return snapshot();
     }
-    // 再点検の問い（申告 1 件ずつ）。束でも聞き直しでも、同じ組み立てを使う——申告と対象の要件を、点検の
-    // 対象のデータとして渡し（生成役の会話は引き継がない）、根拠の候補は申告の制約 ID と none だけにする
-    // （前後で同じ。Issue #432・#910）。
-    const recheckQuestionsOf = (entry: PendingClaim): Record<string, JudgeQuestion> => {
+    // 再点検の問い（申告 1 件ずつ）。束でも聞き直しでも、**同じ生成関数**から取る——申告と対象の要件を、
+    // 点検の対象のデータとして渡し（生成役の会話は引き継がない）、根拠の候補は申告の制約 ID と none だけに
+    // する（前後で同じ。Issue #432・#910）。分類と根拠は別々に組み立てる（束の送信順を今までどおりに
+    // 保つため。Issue #995 の直し・指摘 1）。
+    const recheckKindQuestionFor = (entry: PendingClaim): JudgeQuestion => {
       const requirement = requirementOf(entry.claim);
-      return {
-        [surfaceRecheckKindQuestionName(entry.index)]: surfaceRecheckKindQuestion(entry.claim, requirement, version),
-        [surfaceRecheckEvidenceQuestionName(entry.index)]: surfaceRecheckEvidenceQuestion(
-          entry.claim,
-          requirement,
-          input.documents,
-          version,
-        ),
-      };
+      return surfaceRecheckKindQuestion(entry.claim, requirement, version);
     };
+    const recheckEvidenceQuestionFor = (entry: PendingClaim): JudgeQuestion => {
+      const requirement = requirementOf(entry.claim);
+      return surfaceRecheckEvidenceQuestion(entry.claim, requirement, input.documents, version);
+    };
+    /** 申告 1 件ぶんの 2 問（分類 → 根拠）。申告ごとの聞き直しはこれを使う */
+    const individualRecheckQuestions = (entry: PendingClaim): Record<string, JudgeQuestion> => ({
+      [surfaceRecheckKindQuestionName(entry.index)]: recheckKindQuestionFor(entry),
+      [surfaceRecheckEvidenceQuestionName(entry.index)]: recheckEvidenceQuestionFor(entry),
+    });
+    // **束は今までどおり「全申告の分類を並べてから、全申告の根拠を並べる」順で組み立てる**（Issue #995 の
+    // 直し・指摘 1）。判定の adapter はこの順を JSON の入力と応答 schema に使うので、例外が起きない場合に
+    // 送信順を変えない——「変えるのは呼び出しが例外で返ったときだけ」を守る。
     const bundledQuestions: Record<string, JudgeQuestion> = {};
-    for (const entry of pending) Object.assign(bundledQuestions, recheckQuestionsOf(entry));
+    for (const entry of pending) {
+      bundledQuestions[surfaceRecheckKindQuestionName(entry.index)] = recheckKindQuestionFor(entry);
+    }
+    for (const entry of pending) {
+      bundledQuestions[surfaceRecheckEvidenceQuestionName(entry.index)] = recheckEvidenceQuestionFor(entry);
+    }
     const recheck = await safeJudge(luna, { state, questions: bundledQuestions });
 
     for (const entry of pending) {
       const { claim, index } = entry;
       let response: JudgeResponse | undefined;
       let exception: SurfaceCheckException | undefined;
-      if (recheck.ok) {
-        response = recheck.response;
-      } else {
-        // **束の呼び出しが例外で返ったら、申告 1 件ずつに分けて 1 回だけ聞き直す**（Issue #995）。束で聞くので、
-        // 1 回の失敗が束の全部の申告を未点検にしていた——機械の側の一時的な失敗を、依頼や言葉の不足と
-        // 混ぜないためである。聞き直しは申告 1 件につき 1 回・呼び出しの数は申告の数を上限にし、答えが
-        // 返った申告は通常どおり受理・却下・未点検に分ける。
-        const retry = await safeJudge(luna, { state, questions: recheckQuestionsOf(entry) });
-        if (retry.ok) response = retry.response;
-        else exception = classifyJudgeException(retry.error);
-      }
-      if (response === undefined) {
-        // 束も、申告 1 件ずつの聞き直しも例外で返った。未点検の符号は**呼び出しの失敗**（`judge-call-failed`）で、
-        // 判定が答えた「不明」（`unknown`）と分ける（Issue #995）。主が失敗して落とし先も失敗したときは、
-        // **落とし先の例外**の出どころと種類を診断に残す（Issue #957）。
-        unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "judge-call-failed" });
-        setDiagnostic(claim, index, "recheck", "judge-call-failed", "none", null, null, exception);
-        continue;
-      }
-      const kindName = surfaceRecheckKindQuestionName(index);
-      const evidenceName = surfaceRecheckEvidenceQuestionName(index);
-      const kind = choiceOf(response.answers[kindName]);
-      const kindConfidence = confidenceOf(response.answers[kindName]);
-      const evidence = choiceOf(response.answers[evidenceName]);
-      judgments.push({
-        questionId: kindName,
-        answer: kind ?? "unknown",
-        confidence: kindConfidence,
-        model: response.model,
-        answeredBy: response.answeredBy,
-      });
-      judgments.push({
-        questionId: evidenceName,
-        answer: evidence ?? "unknown",
-        confidence: confidenceOf(response.answers[evidenceName]),
-        model: response.model,
-        answeredBy: response.answeredBy,
-      });
-      const evidenceId =
-        evidence !== undefined && claim.constraintIds.includes(evidence) ? evidence : null;
-      if (kind === undefined || !RECHECK_KINDS.has(kind)) {
-        // 未知の判定・読めない答えは、確信度にかかわらず未点検（Issue #432）
-        unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "unknown" });
-        setDiagnostic(claim, index, "recheck", "unknown", response.answeredBy, kindConfidence ?? null, null);
-      } else if (kind === "not-a-problem") {
-        dropped.push({ index, requirementId: claim.requirementId, part: claim.part, reason: claim.reason, code: "not-a-problem" });
-        setDiagnostic(claim, index, "recheck", "not-a-problem", response.answeredBy, kindConfidence ?? null, null);
-      } else if (kind === "ambiguity") {
-        ambiguities.push({ index, requirementId: claim.requirementId, part: claim.part, reason: claim.reason });
-        setDiagnostic(claim, index, "recheck", "ambiguity", response.answeredBy, kindConfidence ?? null, null);
-      } else if (kind === "undecidable") {
-        // 判定不能 → 未点検
-        unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "unknown" });
-        setDiagnostic(claim, index, "recheck", "unknown", response.answeredBy, kindConfidence ?? null, null);
-      } else if (evidenceId !== null) {
-        // vocabulary-hole かつ根拠（節）が取れたときだけ受理する（分類と根拠の両方）
-        accepted.push(claim);
-        setDiagnostic(claim, index, "recheck", "vocabulary-hole", response.answeredBy, kindConfidence ?? null, evidenceId);
-      } else {
-        // 語彙の穴だが根拠が取れない → 未点検（根拠不足）
-        unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "not-stated" });
-        setDiagnostic(claim, index, "recheck", "not-stated", response.answeredBy, kindConfidence ?? null, null);
+      try {
+        if (recheck.ok) {
+          response = recheck.response;
+        } else {
+          // **束の呼び出しが例外で返ったら、申告 1 件ずつに分けて 1 回だけ聞き直す**（Issue #995）。束で聞くので、
+          // 1 回の失敗が束の全部の申告を未点検にしていた——機械の側の一時的な失敗を、依頼や言葉の不足と
+          // 混ぜないためである。聞き直しは申告 1 件につき 1 回・呼び出しの数は申告の数を上限にし、答えが
+          // 返った申告は通常どおり受理・却下・未点検に分ける。
+          const retry = await safeJudge(luna, { state, questions: individualRecheckQuestions(entry) });
+          if (retry.ok) response = retry.response;
+          else exception = classifyJudgeException(retry.error);
+        }
+        if (response === undefined) {
+          // 束も、申告 1 件ずつの聞き直しも例外で返った。未点検の符号は**呼び出しの失敗**（`judge-call-failed`）で、
+          // 判定が答えた「不明」（`unknown`）と分ける（Issue #995）。主が失敗して落とし先も失敗したときは、
+          // **落とし先の例外**の出どころと種類を診断に残す（Issue #957）。
+          unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "judge-call-failed" });
+          setDiagnostic(claim, index, "recheck", "judge-call-failed", "none", null, null, exception);
+          continue;
+        }
+        const kindName = surfaceRecheckKindQuestionName(index);
+        const evidenceName = surfaceRecheckEvidenceQuestionName(index);
+        const kind = choiceOf(response.answers[kindName]);
+        const kindConfidence = confidenceOf(response.answers[kindName]);
+        const evidence = choiceOf(response.answers[evidenceName]);
+        judgments.push({
+          questionId: kindName,
+          answer: kind ?? "unknown",
+          confidence: kindConfidence,
+          model: response.model,
+          answeredBy: response.answeredBy,
+        });
+        judgments.push({
+          questionId: evidenceName,
+          answer: evidence ?? "unknown",
+          confidence: confidenceOf(response.answers[evidenceName]),
+          model: response.model,
+          answeredBy: response.answeredBy,
+        });
+        const evidenceId =
+          evidence !== undefined && claim.constraintIds.includes(evidence) ? evidence : null;
+        if (kind === undefined || !RECHECK_KINDS.has(kind)) {
+          // 未知の判定・読めない答えは、確信度にかかわらず未点検（Issue #432）
+          unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "unknown" });
+          setDiagnostic(claim, index, "recheck", "unknown", response.answeredBy, kindConfidence ?? null, null);
+        } else if (kind === "not-a-problem") {
+          dropped.push({ index, requirementId: claim.requirementId, part: claim.part, reason: claim.reason, code: "not-a-problem" });
+          setDiagnostic(claim, index, "recheck", "not-a-problem", response.answeredBy, kindConfidence ?? null, null);
+        } else if (kind === "ambiguity") {
+          ambiguities.push({ index, requirementId: claim.requirementId, part: claim.part, reason: claim.reason });
+          setDiagnostic(claim, index, "recheck", "ambiguity", response.answeredBy, kindConfidence ?? null, null);
+        } else if (kind === "undecidable") {
+          // 判定不能 → 未点検
+          unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "unknown" });
+          setDiagnostic(claim, index, "recheck", "unknown", response.answeredBy, kindConfidence ?? null, null);
+        } else if (evidenceId !== null) {
+          // vocabulary-hole かつ根拠（節）が取れたときだけ受理する（分類と根拠の両方）
+          accepted.push(claim);
+          setDiagnostic(claim, index, "recheck", "vocabulary-hole", response.answeredBy, kindConfidence ?? null, evidenceId);
+        } else {
+          // 語彙の穴だが根拠が取れない → 未点検（根拠不足）
+          unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "not-stated" });
+          setDiagnostic(claim, index, "recheck", "not-stated", response.answeredBy, kindConfidence ?? null, null);
+        }
+      } finally {
+        // 束が例外で返った（申告ごとに聞き直す）ときは、**1 件を処理するたびに進捗を渡す**（Issue #995 の
+        // 直し・指摘 2）。次の申告の聞き直しが門（予算・締切・総呼び出し数）や `stop` の印で止まっても、
+        // そこまでに得た `judge-call-failed` と例外の出どころ・種類が最後の進捗に残り、`runPlan` が
+        // 中断時にその記録を使える。束が成功したときは今までどおり（報告はループの後で 1 回）。
+        if (!recheck.ok) report();
       }
     }
     report();

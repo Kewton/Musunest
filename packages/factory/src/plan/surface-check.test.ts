@@ -12,7 +12,11 @@
 import { describe, expect, it } from "vitest";
 import { HOST_CAPABILITIES, HOST_CAPABILITY_FIRST_VIEW } from "@musunest/appspec-schema";
 import { createFakeJudge } from "../judge-fake.js";
-import { JudgeBudgetExceededError } from "../judge-budget.js";
+import {
+  JudgeBudgetExceededError,
+  JudgeCallLimitExceededError,
+  JudgeDeadlineExceededError,
+} from "../judge-budget.js";
 import { JevAdapterError } from "../judge-jev.js";
 import { LlmJudgeError } from "../judge-llm.js";
 import { createFallbackJudge, type Judge, type JudgeAnswer, type JudgeQuestion, type JudgeRequest, type JudgeResponse } from "../judge.js";
@@ -44,6 +48,7 @@ import {
   surfaceSupportQuestionName,
   surfaceTriageQuestionName,
   type SurfaceCheckInput,
+  type SurfaceCheckResult,
 } from "./surface-check.js";
 
 /** choice の答えを作る（確信度は任意＝不明は undefined） */
@@ -1292,25 +1297,143 @@ describe("再点検の束が例外で返ったときの聞き直しと符号（I
     expect(result.unchecked).toEqual([]);
   });
 
-  it("聞き直しでも予算・締切・呼び出しの上限で止まったら、今までどおり投げ直す（未点検に化けない）", async () => {
-    const luna = scriptedLuna(async (request, call) => {
-      if (call === 1) throw new Error("束の失敗");
-      throw new JudgeBudgetExceededError(1, 0);
-    });
+  it("束が例外で返らない場合の送信順は今までどおり（分類を全部並べてから、根拠を全部並べる）", async () => {
+    // 2 件の束のキーの順が「分類0・分類1・根拠0・根拠1」になる（Issue #995 の直し・指摘 1）。
+    // 送信順は判定の adapter の JSON の入力と応答 schema に使われるので、例外が起きないときは変えない。
+    const luna = scriptedLuna((request) =>
+      createFakeJudge(
+        { ...recheckAccept(0, "記録"), ...recheckAccept(1, "合計") },
+        { model: "fake-luna" },
+      ).judge(request),
+    );
     const primary = createFakeJudge(
       { [surfaceTriageQuestionName(0)]: choice("vocabulary-hole"), [surfaceTriageQuestionName(1)]: choice("vocabulary-hole") },
       { model: "fake-primary" },
     );
-    await expect(
-      runSurfaceCheck({
-        surface: TWO_PENDING,
-        documents: SAMPLE_DOCUMENTS,
-        judge: primary,
-        recheckJudge: luna.judge,
-        threshold: DEFAULT_PLAN_JUDGE_THRESHOLD,
-        requirements: REQUIREMENTS,
-        docVersion: "v1",
-      }),
-    ).rejects.toBeInstanceOf(JudgeBudgetExceededError);
+    const result = await runSurfaceCheck({
+      surface: TWO_PENDING,
+      documents: SAMPLE_DOCUMENTS,
+      judge: primary,
+      recheckJudge: luna.judge,
+      threshold: DEFAULT_PLAN_JUDGE_THRESHOLD,
+      requirements: REQUIREMENTS,
+      docVersion: "v1",
+    });
+
+    expect(luna.calls).toHaveLength(1);
+    expect(Object.keys(luna.calls[0]?.questions ?? {})).toEqual([
+      "plan-recheck-kind:0",
+      "plan-recheck-kind:1",
+      "plan-recheck-evidence:0",
+      "plan-recheck-evidence:1",
+    ]);
+    expect(result.accepted).toHaveLength(2);
   });
+
+  it("聞き直しで受理・却下・根拠なし・不明が混じっても、それぞれの通常の扱いに分かれる", async () => {
+    // 4 件：受理（語彙の穴＋根拠）・却下（not-a-problem）・根拠なし（語彙の穴＋none）・不明（undecidable）
+    const four = surface(
+      claim("U-0", "R-1", "受理 部分", ["記録"], "理由 0"),
+      claim("U-1", "R-1", "却下 部分", ["記録"], "理由 1"),
+      claim("U-2", "R-2", "根拠なし 部分", ["合計"], "理由 2"),
+      claim("U-3", "R-2", "不明 部分", ["合計"], "理由 3"),
+    );
+    /** 申告ごとの答え（束は例外で返すので、聞き直しだけが使われる） */
+    const perClaim: readonly Record<string, JudgeAnswer>[] = [
+      recheckAccept(0, "記録"),
+      { [surfaceRecheckKindQuestionName(1)]: choice("not-a-problem", 0.9), [surfaceRecheckEvidenceQuestionName(1)]: choice(SURFACE_RECHECK_NO_EVIDENCE, 0.9) },
+      { [surfaceRecheckKindQuestionName(2)]: choice("vocabulary-hole", 0.9), [surfaceRecheckEvidenceQuestionName(2)]: choice(SURFACE_RECHECK_NO_EVIDENCE, 0.9) },
+      { [surfaceRecheckKindQuestionName(3)]: choice("undecidable", 0.9), [surfaceRecheckEvidenceQuestionName(3)]: choice(SURFACE_RECHECK_NO_EVIDENCE, 0.9) },
+    ];
+    const luna = scriptedLuna(async (request, call) => {
+      if (call === 1) throw new Error("束の失敗");
+      const answers = perClaim[call - 2];
+      if (answers === undefined) throw new Error("想定外の呼び出し");
+      return createFakeJudge(answers, { model: "fake-luna" }).judge(request);
+    });
+    const primary = createFakeJudge(
+      Object.fromEntries(
+        [0, 1, 2, 3].map((index) => [surfaceTriageQuestionName(index), choice("vocabulary-hole")]),
+      ),
+      { model: "fake-primary" },
+    );
+    const result = await runSurfaceCheck({
+      surface: four,
+      documents: SAMPLE_DOCUMENTS,
+      judge: primary,
+      recheckJudge: luna.judge,
+      threshold: DEFAULT_PLAN_JUDGE_THRESHOLD,
+      requirements: REQUIREMENTS,
+      docVersion: "v1",
+    });
+
+    // 束 1 回 + 4 件の聞き直し
+    expect(luna.calls).toHaveLength(5);
+    expect(result.accepted.map((entry) => entry.id)).toEqual(["U-0"]);
+    expect(result.dropped).toEqual([
+      { index: 1, requirementId: "R-1", part: "却下 部分", reason: "理由 1", code: "not-a-problem" },
+    ]);
+    expect(result.unchecked).toEqual([
+      { index: 2, requirementId: "R-2", part: "根拠なし 部分", code: "not-stated" },
+      { index: 3, requirementId: "R-2", part: "不明 部分", code: "unknown" },
+    ]);
+  });
+
+  // 聞き直しの途中で門が止まっても、そこまでの診断を進捗に残す（Issue #995 の直し・指摘 2）。
+  // 停止の種類（予算・締切・総呼び出し数・stop の印）は今までどおり投げ直す。
+  const gateStops: readonly (readonly [string, () => Error, (error: Error) => boolean])[] = [
+    ["予算", () => new JudgeBudgetExceededError(1, 0), (error) => error instanceof JudgeBudgetExceededError],
+    ["締切", () => new JudgeDeadlineExceededError(), (error) => error instanceof JudgeDeadlineExceededError],
+    ["総呼び出し数", () => new JudgeCallLimitExceededError(0), (error) => error instanceof JudgeCallLimitExceededError],
+    ["stop の印", () => Object.assign(new Error("止めます"), { stop: true }), (error) => (error as { stop?: unknown }).stop === true],
+  ];
+
+  it.each(gateStops)(
+    "個別の聞き直しの途中で%sで止まっても、直前までの診断が最後の進捗に残る",
+    async (_label, makeError, isSameStop) => {
+      // 束は例外。1 件目は adapter の timeout（llm/timeout）、2 件目で門の停止を投げる
+      const luna = scriptedLuna(async (request, call) => {
+        if (call === 1) throw new Error("束の失敗");
+        const names = Object.keys(request.questions);
+        if (names.some((name) => name.endsWith(":0"))) throw new OpenAiAdapterError("timeout", "秘密の文");
+        throw makeError();
+      });
+      const primary = createFakeJudge(
+        { [surfaceTriageQuestionName(0)]: choice("vocabulary-hole"), [surfaceTriageQuestionName(1)]: choice("vocabulary-hole") },
+        { model: "fake-primary" },
+      );
+      const progress: SurfaceCheckResult[] = [];
+
+      // 停止例外は今までどおり投げ直す
+      let thrown: Error | undefined;
+      try {
+        await runSurfaceCheck({
+          surface: TWO_PENDING,
+          documents: SAMPLE_DOCUMENTS,
+          judge: primary,
+          recheckJudge: luna.judge,
+          threshold: DEFAULT_PLAN_JUDGE_THRESHOLD,
+          requirements: REQUIREMENTS,
+          docVersion: "v1",
+          onProgress: (partial) => progress.push(partial),
+        });
+      } catch (error) {
+        thrown = error as Error;
+      }
+      expect(thrown).toBeDefined();
+      expect(isSameStop(thrown as Error)).toBe(true);
+
+      // 最後の進捗に、1 件目の結果（judge-call-failed・llm・timeout）が残る
+      const last = progress.at(-1);
+      expect(last?.unchecked).toEqual([
+        { index: 0, requirementId: "R-1", part: "部分 0", code: "judge-call-failed" },
+      ]);
+      expect(last?.diagnostics[0]).toMatchObject({
+        stage: "recheck",
+        classification: "judge-call-failed",
+        uncheckedOrigin: "llm",
+        uncheckedKind: "timeout",
+      });
+    },
+  );
 });
