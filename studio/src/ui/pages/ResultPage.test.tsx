@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CONFIRM_CATEGORY_LABELS } from "../../server/view";
 import type { JobView, PublishSuccessRecord } from "../../shared/api";
 import { ResultPage } from "./ResultPage";
 
@@ -171,6 +172,29 @@ describe("ResultPage（none・差し戻し・時間切れ）", () => {
     expect(screen.getByText(/決めてほしいことを依頼に書き足すと、固めやすくなります。/)).toBeTruthy();
     expect(screen.queryByText("工場の失敗")).toBeNull();
     expect(screen.getByRole("button", { name: "依頼を直してやり直す" })).toBeTruthy();
+  });
+
+  it("こちらの処理が途中で失敗した走りは、「依頼に書き足す」を出さず、直しは要らないと出す（Issue #996）", () => {
+    const ourFailure: JobView = {
+      ...baseJob,
+      state: "stopped",
+      stateLabel: "止めた",
+      stopReason: "cannot-confirm",
+      stopReasonLabel: "要件を固めきれませんでした",
+      stopReasonCategory: "こちらの処理が途中で失敗しました",
+      result: null,
+    };
+    const { container } = renderResult({ job: ourFailure });
+
+    expect(screen.getByText(/こちらの処理が途中で失敗しました/)).toBeTruthy();
+    expect(screen.getByText(/依頼を直す必要はありません。もう一度お試しください。/)).toBeTruthy();
+    expect(screen.queryByText(/決めてほしいことを依頼に書き足すと、固めやすくなります。/)).toBeNull();
+    expect(container.textContent ?? "").not.toContain("依頼に書き足す");
+    expect(container.textContent ?? "").not.toContain("judge-call-failed");
+  });
+
+  it("画面が写している分類の文は、サーバの分類の文と同じ（Issue #996）", () => {
+    expect(CONFIRM_CATEGORY_LABELS[0]).toBe("こちらの処理が途中で失敗しました");
   });
 });
 

@@ -6,6 +6,12 @@ import type { JobView, PublishRecord } from "../../shared/api";
 import { PartialReview } from "../components/PartialReview";
 import { PublishPanel } from "../components/PublishPanel";
 
+/**
+ * こちらの処理が途中で失敗した分類（Issue #996）。`server/view.ts` の
+ * `CONFIRM_CATEGORY_LABELS[0]` と同じ文。`view.ts` は Node の組み込みを使うので画面からは読めない。
+ */
+const OUR_FAILURE_CATEGORY = "こちらの処理が途中で失敗しました";
+
 export interface ResultPageProps {
   readonly job: JobView;
   readonly publish?: PublishRecord | null;
@@ -37,11 +43,17 @@ export function ResultPage({
 
   if (result === null) {
     if (job.stopReason === "cannot-confirm") {
+      const category = job.stopReasonCategory ?? "理由を分類できませんでした";
+      // こちらの処理の失敗は依頼と無関係なので、依頼を書き足させない（Issue #996）。
+      const advice =
+        category === OUR_FAILURE_CATEGORY
+          ? "依頼を直す必要はありません。もう一度お試しください。"
+          : "決めてほしいことを依頼に書き足すと、固めやすくなります。";
       return (
         <TerminalPage
           job={job}
           title={job.stopReasonLabel ?? "要件を固めきれませんでした"}
-          reason={`${job.stopReasonCategory ?? "理由を分類できませんでした"} 決めてほしいことを依頼に書き足すと、固めやすくなります。`}
+          reason={`${category} ${advice}`}
           error={error}
           onRetry={onRetry}
         />
