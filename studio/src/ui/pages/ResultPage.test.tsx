@@ -1,13 +1,39 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CONFIRM_CATEGORY_LABELS } from "../../server/view";
+import type { StoredJob } from "../../server/store";
+import { CONFIRM_CATEGORY_LABELS, buildJobView } from "../../server/view";
 import type { JobView, PublishSuccessRecord } from "../../shared/api";
 import { ResultPage } from "./ResultPage";
 
 afterEach(cleanup);
 
 const SHA = "abcdef0123456789".repeat(4);
+
+/**
+ * サーバーの分類をそのまま画面へ通すための、偽のジョブ（Issue #996）。
+ * 分類は `stopReasonCodes` から `buildJobView` が決める。
+ */
+const makeStoredJob = (overrides: Partial<StoredJob> = {}): StoredJob => ({
+  id: "job-1",
+  request: "一覧を作りたい",
+  state: "stopped",
+  stopReason: "cannot-confirm",
+  stopReasonCodes: [],
+  createdAt: 1,
+  updatedAt: 2,
+  answerDeadlineAt: null,
+  question: null,
+  turns: [],
+  confirmation: null,
+  progress: null,
+  result: null,
+  reservedUsd: 2,
+  estimatedUsd: 0.05,
+  spentUsd: null,
+  note: null,
+  ...overrides,
+});
 
 const baseJob: JobView = {
   id: "job-1",
@@ -191,6 +217,92 @@ describe("ResultPage（none・差し戻し・時間切れ）", () => {
     expect(screen.queryByText(/決めてほしいことを依頼に書き足すと、固めやすくなります。/)).toBeNull();
     expect(container.textContent ?? "").not.toContain("依頼に書き足す");
     expect(container.textContent ?? "").not.toContain("judge-call-failed");
+  });
+
+  it("こちらの処理が途中で失敗した走りでは、やり直しのボタンも依頼の修正を促さない（Issue #996）", () => {
+    const ourFailure: JobView = {
+      ...baseJob,
+      state: "stopped",
+      stateLabel: "止めた",
+      stopReason: "cannot-confirm",
+      stopReasonLabel: "要件を固めきれませんでした",
+      stopReasonCategory: "こちらの処理が途中で失敗しました",
+      result: null,
+    };
+    renderResult({ job: ourFailure });
+
+    expect(screen.queryByRole("button", { name: "依頼を直してやり直す" })).toBeNull();
+    expect(screen.getByRole("button", { name: "同じ依頼を開く" })).toBeTruthy();
+  });
+
+  it("分類 1〜4 のボタンは今までどおり「依頼を直してやり直す」を出す（Issue #996）", () => {
+    for (const category of [
+      CONFIRM_CATEGORY_LABELS[1],
+      CONFIRM_CATEGORY_LABELS[2],
+      CONFIRM_CATEGORY_LABELS[3],
+      CONFIRM_CATEGORY_LABELS[4],
+    ]) {
+      renderResult({
+        job: {
+          ...baseJob,
+          state: "stopped",
+          stateLabel: "止めた",
+          stopReason: "cannot-confirm",
+          stopReasonLabel: "要件を固めきれませんでした",
+          stopReasonCategory: category,
+          result: null,
+        },
+      });
+
+      expect(screen.getByRole("button", { name: "依頼を直してやり直す" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "同じ依頼を開く" })).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("サーバーが返した分類 0 を描画すると、案内もボタンも依頼の修正を求めない（Issue #996）", () => {
+    // サーバーの符号の表・優先順位・文をそのまま通す。固定の文を渡すと、
+    // サーバーのラベルだけを変える変異をこの描画試験が拾えない。
+    const ourFailure = buildJobView(makeStoredJob({ stopReasonCodes: ["judge-call-failed"] }), 20_000);
+    const { container } = renderResult({ job: ourFailure });
+
+    expect(ourFailure.stopReasonCategory).toBe(CONFIRM_CATEGORY_LABELS[0]);
+    expect(screen.getByText(/依頼を直す必要はありません。もう一度お試しください。/)).toBeTruthy();
+    expect(screen.queryByText(/決めてほしいことを依頼に書き足すと、固めやすくなります。/)).toBeNull();
+    expect(screen.getByRole("button", { name: "同じ依頼を開く" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "依頼を直してやり直す" })).toBeNull();
+    expect(container.textContent ?? "").not.toContain("依頼に書き足す");
+  });
+
+  it("サーバーの分類 0 がほかの符号と並んでも、画面はこちらの失敗として出す（Issue #996）", () => {
+    const mixed = buildJobView(
+      makeStoredJob({ stopReasonCodes: ["question-limit", "judge-call-failed"] }),
+      20_000,
+    );
+    renderResult({ job: mixed });
+
+    expect(mixed.stopReasonCategory).toBe(CONFIRM_CATEGORY_LABELS[0]);
+    expect(screen.getByText(/依頼を直す必要はありません。もう一度お試しください。/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "同じ依頼を開く" })).toBeTruthy();
+  });
+
+  it("サーバーの分類 1〜4 を描画すると、今までどおり依頼の修正を促す（Issue #996）", () => {
+    const cases: readonly (readonly [readonly string[], string])[] = [
+      [["question-limit"], CONFIRM_CATEGORY_LABELS[1]],
+      [["not-stated"], CONFIRM_CATEGORY_LABELS[2]],
+      [["quote-not-found"], CONFIRM_CATEGORY_LABELS[3]],
+      [[], CONFIRM_CATEGORY_LABELS[4]],
+    ];
+    for (const [codes, expected] of cases) {
+      const job = buildJobView(makeStoredJob({ stopReasonCodes: codes }), 20_000);
+      renderResult({ job });
+
+      expect(job.stopReasonCategory).toBe(expected);
+      expect(screen.getByText(/決めてほしいことを依頼に書き足すと、固めやすくなります。/)).toBeTruthy();
+      expect(screen.getByRole("button", { name: "依頼を直してやり直す" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "同じ依頼を開く" })).toBeNull();
+      cleanup();
+    }
   });
 
   it("画面が写している分類の文は、サーバの分類の文と同じ（Issue #996）", () => {

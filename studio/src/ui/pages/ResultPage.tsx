@@ -12,6 +12,12 @@ import { PublishPanel } from "../components/PublishPanel";
  */
 const OUR_FAILURE_CATEGORY = "こちらの処理が途中で失敗しました";
 
+/**
+ * こちらの処理の失敗では依頼を直す必要がないので、ボタンも直しを促さない（Issue #996）。
+ * このボタンがすることは、元の依頼を入力欄へ戻して依頼の画面を開くこと。
+ */
+const OUR_FAILURE_RETRY_LABEL = "同じ依頼を開く";
+
 export interface ResultPageProps {
   readonly job: JobView;
   readonly publish?: PublishRecord | null;
@@ -45,15 +51,16 @@ export function ResultPage({
     if (job.stopReason === "cannot-confirm") {
       const category = job.stopReasonCategory ?? "理由を分類できませんでした";
       // こちらの処理の失敗は依頼と無関係なので、依頼を書き足させない（Issue #996）。
-      const advice =
-        category === OUR_FAILURE_CATEGORY
-          ? "依頼を直す必要はありません。もう一度お試しください。"
-          : "決めてほしいことを依頼に書き足すと、固めやすくなります。";
+      const ourFailure = category === OUR_FAILURE_CATEGORY;
+      const advice = ourFailure
+        ? "依頼を直す必要はありません。もう一度お試しください。"
+        : "決めてほしいことを依頼に書き足すと、固めやすくなります。";
       return (
         <TerminalPage
           job={job}
           title={job.stopReasonLabel ?? "要件を固めきれませんでした"}
           reason={`${category} ${advice}`}
+          {...(ourFailure ? { retryLabel: OUR_FAILURE_RETRY_LABEL } : {})}
           error={error}
           onRetry={onRetry}
         />
@@ -166,11 +173,15 @@ interface TerminalPageProps {
   readonly job: JobView;
   readonly title: string;
   readonly reason: string;
+  /** やり直しのボタンの文言（Issue #996。渡さなければ今までどおり） */
+  readonly retryLabel?: string;
   readonly error: string | null;
   readonly onRetry: () => void;
 }
 
-function TerminalPage({ job, title, reason, error, onRetry }: TerminalPageProps) {
+const DEFAULT_RETRY_LABEL = "依頼を直してやり直す";
+
+function TerminalPage({ job, title, reason, retryLabel = DEFAULT_RETRY_LABEL, error, onRetry }: TerminalPageProps) {
   return (
     <section className="page" aria-labelledby="result-title">
       <div className="page__head">
@@ -193,7 +204,7 @@ function TerminalPage({ job, title, reason, error, onRetry }: TerminalPageProps)
 
       <div className="page__actions">
         <button type="button" className="button button--primary" onClick={onRetry}>
-          依頼を直してやり直す
+          {retryLabel}
         </button>
       </div>
     </section>
