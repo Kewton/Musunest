@@ -321,6 +321,42 @@ describe("要件を固めきれなかった理由の分類（Issue #886）", () 
     }
   });
 
+  it("判定の呼び出しの失敗（judge-call-failed）は、こちらの処理の失敗の分類にする（Issue #996）", () => {
+    expect(confirmCategoryOf(["judge-call-failed"])).toBe(CONFIRM_CATEGORY_LABELS[0]);
+    expect(CONFIRM_CATEGORY_LABELS[0]).toBe("こちらの処理が途中で失敗しました");
+  });
+
+  it("判定の呼び出しの失敗は、ほかの符号と並んでもこの分類が勝つ（Issue #996）", () => {
+    expect(confirmCategoryOf(["judge-call-failed", "question-limit"])).toBe(CONFIRM_CATEGORY_LABELS[0]);
+    expect(confirmCategoryOf(["not-stated", "judge-call-failed", "duplicate-open-issue"])).toBe(
+      CONFIRM_CATEGORY_LABELS[0],
+    );
+    expect(confirmCategoryOf(["nonsense", "judge-call-failed", "other"])).toBe(CONFIRM_CATEGORY_LABELS[0]);
+  });
+
+  it("判定の呼び出しの失敗の分類の文も、符号・事項 ID・要件 ID・宣言の用語を含まない", () => {
+    const label = CONFIRM_CATEGORY_LABELS[0];
+    expect(label).not.toContain("judge-call-failed");
+    expect(label).not.toMatch(/\b[RI]\d+/u);
+    expect(declarationTermsIn(label)).toEqual([]);
+  });
+
+  it("judge-call-failed を含むジョブは、こちらの処理の失敗の分類として表示し、符号を JSON に出さない", () => {
+    const view = buildJobView(
+      makeJob({
+        state: "stopped",
+        stopReason: "cannot-confirm",
+        stopReasonCodes: ["judge-call-failed", "noncritical-without-default"],
+        answerDeadlineAt: null,
+        question: null,
+      }),
+      20_000,
+    );
+
+    expect(view.stopReasonCategory).toBe(CONFIRM_CATEGORY_LABELS[0]);
+    expect(JSON.stringify(view)).not.toContain("judge-call-failed");
+  });
+
   it("JobView の JSON 全体に、符号と OI:・R: で始まる文字列を出さない", () => {
     const codes = table.map(([code]) => code);
     const view = buildJobView(
