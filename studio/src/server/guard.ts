@@ -30,8 +30,8 @@ export interface GuardContext {
   port: number;
   /**
    * 明示的に許した Origin（`STUDIO_ALLOWED_ORIGINS`）。
-   * 省略したときは、起動時に `configureAllowedOrigins` で入れた値を読む（`routes.ts` が
-   * 合言葉とポートしか渡さないため、そちらからも同じ許可が効くようにする）。
+   * 省略したときは、`port` のサーバーが `registerAllowedOrigins` で登録した値を読む（`routes.ts` は
+   * 合言葉とポートしか渡さないため、そのポートのサーバーの許可がそのまま効くようにする）。
    */
   allowedOrigins?: readonly string[];
 }
