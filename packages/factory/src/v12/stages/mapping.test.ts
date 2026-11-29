@@ -692,7 +692,8 @@ describe("初回の束（要件 5 件ごと。#627 で戻した束を、束の�
       // 捨てる前の合併（束 0 の先頭に余分な Y・W。束の順に並べる）
       const merged = mergeMappingBundles(bundleList.map((ids) => twoOutside(ids)));
       const preDropIds = merged.candidate.requirements.map((entry) => (entry as Entry)["requirementId"]);
-      // 捨てる前：Y・W を余計に書いた 2 件は先頭（添字 0・1）。持ち主の束の Y・W は一覧の位置（添字 7・10）にいる
+      // 捨てる前：Y・W を余計に書いた 2 件は先頭（捨てる前の合併の添字 0・1）。持ち主の束の Y・W は要件の一覧（sized.ids）では
+      // 添字 7・10 で、この合併では先頭の余分な 2 件の分だけ後ろへずれて 9・12 にいる（7・10 は一覧の添字で、合併の添字ではない）
       expect(preDropIds).toEqual([Y, W, ...sized.ids]);
       const { rejected, outcome } = await runScripted(twoOutside, [ofBundle(good, [X])], PROPERTY_LEDGER_VIEW_IDS);
       expect(rejected).toHaveLength(1);
