@@ -15,7 +15,7 @@ import { buildPlanCliRecord, createPlanTranscript, planStopReasonLine } from "..
 import { createFakeJudge } from "../judge-fake.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "../judge.js";
 import { createJevJudge, type JevFetch } from "../judge-jev.js";
-import { JudgeBudgetExceededError } from "../judge-budget.js";
+import { JudgeBudgetExceededError, JudgeCallLimitExceededError } from "../judge-budget.js";
 import { OpenAiAdapterError } from "../openai.js";
 import { AGENT_LIMITS } from "../limits.js";
 import type {
@@ -41,9 +41,11 @@ import {
   selectDiffRequirements,
   sessionCannotConfirmReason,
   surfaceAnswerLineage,
+  withPlanDiffInputSurface,
   type AcceptedClaimSnapshot,
   type PlanAnswerClosure,
   type PlanAnswerRequest,
+  type PlanDiffInputTrace,
   type PlanResponder,
   type PlanResult,
   type PlanRunInput,
@@ -10292,14 +10294,16 @@ describe("差分点検が目録と洗い出しへ渡した入力を、別の記�
     expect(trace.map((row) => row.check)).toEqual([2, 3]);
     // 1 往復目の目録は、その往復で増えた要件 R:A:Q1-1 だけを渡す
     expect(trace[0]?.catalogRequirements.map((requirement) => requirement.id)).toEqual(["R:A:Q1-1"]);
-    // 洗い出しの点検の対象も、その往復の差分だけ
-    expect(trace[0]?.surface.list.requirements.map((requirement) => requirement.id)).toEqual(["R:A:Q1-1"]);
-    expect(trace[0]?.surface.targetRequirementIds).toEqual(["R:A:Q1-1"]);
+    // 洗い出しの点検の対象も、その往復の差分だけ（確定した走りなので洗い出しの入力を持つ）
+    const firstSurface = trace[0]?.surface;
+    expect(firstSurface).toBeDefined();
+    expect(firstSurface?.list.requirements.map((requirement) => requirement.id)).toEqual(["R:A:Q1-1"]);
+    expect(firstSurface?.targetRequirementIds).toEqual(["R:A:Q1-1"]);
     // 2 往復目は R:A:Q2-1 だけ（前の往復の要件を点検し直さない）
     expect(trace[1]?.catalogRequirements.map((requirement) => requirement.id)).toEqual(["R:A:Q2-1"]);
-    expect(trace[1]?.surface.list.requirements.map((requirement) => requirement.id)).toEqual(["R:A:Q2-1"]);
+    expect(trace[1]?.surface?.list.requirements.map((requirement) => requirement.id)).toEqual(["R:A:Q2-1"]);
     // 参照用の文脈は、洗い出しへ渡した値のまま（全要件・決定・了承除外・問いと答え）
-    const context = trace[0]?.surface.context;
+    const context = firstSurface?.context;
     expect(context).toBeDefined();
     expect(context?.requirements.map((requirement) => requirement.id)).toEqual(
       expect.arrayContaining(["R-1", "R-2", "R:A:Q1-1"]),
@@ -10346,28 +10350,54 @@ describe("差分点検が目録と洗い出しへ渡した入力を、別の記�
     }
   });
 
-  it("写しから洗い出しの段を同じ口で直接呼ぶと、走りの差分の洗い出しの要求と同じになる", async () => {
-    const recording = createRecordingClient([...DIFF_TRACE_TWO_ROUNDS]);
-    const result = await runPlan(makePlanInput(recording.client, diffTraceTwoRoundsJudge(), ANSWER_FIRST_EACH_ROUND));
-    expect(result.kind).toBe("confirmed");
+  it("写しから洗い出しの段を同じ口で直接呼ぶと、走りの差分の洗い出しの要求列（再試行まで含む）と同じになる", async () => {
+    // 差分の洗い出しが、対象外（既存の要件 R-1）を指す応答を返し、再試行でも同じ誤りを返す組（Issue #484 の台本）。
+    // 実走は 1 回目（対象の照合で落ちる）・2 回目（やり直し。同じく落ちる）の 2 要求を送る。
+    const badDiff = {
+      ambiguities: [{ id: "OI-bad", requirementId: "R-1", text: "既存の要件を指す", critical: true }],
+      unwritable: [],
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(QUESTIONS_OUTPUT),
+      // 差分の洗い出し：1 試行目と 2 試行目（やり直し）の両方が対象外を指す（Issue #484）
+      structured(badDiff),
+      structured(badDiff),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ALL_RECOMMENDED));
+    expect(result.kind).toBe("stopped");
     const trace = result.diffInputTrace ?? [];
-    expect(trace).toHaveLength(2);
+    expect(trace).toHaveLength(1);
+    const entry = trace[0] as PlanDiffInputTrace;
+    expect(entry.surface).toBeDefined();
 
-    // 走りの中で送った差分の洗い出しの要求を、往復の順に拾う
-    const surfaceRequests = recording.structured.filter((request) => request.schemaName === SURFACE_DIFF_SCHEMA_NAME);
-    expect(surfaceRequests).toHaveLength(trace.length);
+    // 走りの中で送った差分の洗い出しの要求列（再試行まで。初回の洗い出しは除く）
+    const runSurfaceRequests = recording.structured
+      .filter((request) => request.schemaName === SURFACE_DIFF_SCHEMA_NAME)
+      .map((request) => JSON.stringify(withoutStructuredSignal(request)));
+    // 実走は 2 要求（1 回目・やり直し）。どちらも対象外を指すので停止する
+    expect(runSurfaceRequests).toHaveLength(2);
 
-    const documents = makePlanInput(recording.client, diffTraceTwoRoundsJudge(), ANSWER_FIRST_EACH_ROUND).documents;
-    for (const [index, entry] of trace.entries()) {
-      const replay = createRecordingClient([structured(SURFACE_OUTPUT_CLEAR)]);
-      const gateway = makeGateway(replay.client);
-      await runDiffSurfaceFromTrace({ trace: entry, documents, gateway });
-      expect(replay.structured).toHaveLength(1);
-      // 同じ要求（門の合図は走りの外で同じにならないので落として比べる）
-      expect(withoutStructuredSignal(replay.structured[0] as LlmStructuredRequest)).toEqual(
-        withoutStructuredSignal(surfaceRequests[index] as LlmStructuredRequest),
-      );
-    }
+    // 写しから**同じ誤りを返す**偽の client で洗い出しを再現する。実走と同じ照合・再申告除外が掛かるので、
+    // 対象外を受理せず、同じく 2 要求（1 回目・やり直し）を送る
+    const replayRecording = createRecordingClient([structured(badDiff), structured(badDiff)]);
+    const gateway = makeGateway(replayRecording.client);
+    const documents = makePlanInput(recording.client, judge, ALL_RECOMMENDED).documents;
+    const replay = await runDiffSurfaceFromTrace({ trace: entry, documents, gateway });
+    // 再現側も対象の照合で止まる（対象外を受理しない）
+    expect(replay.ok).toBe(false);
+    // 要求列（再試行まで含む）が、走りの列と**バイト列で同じ**
+    const replayRequests = replayRecording.structured.map((request) =>
+      JSON.stringify(withoutStructuredSignal(request)),
+    );
+    expect(replayRequests).toEqual(runSurfaceRequests);
   });
 
   it("写しを JSON の文字列にして読み戻しても、深く等しい", async () => {
@@ -10411,6 +10441,45 @@ describe("差分点検が目録と洗い出しへ渡した入力を、別の記�
       const live = result.plan.open_issues.find((issue) => issue.id === closed.issueId);
       if (live !== undefined) expect(live.status).toBe("resolved");
     }
+  });
+
+  it("差分の目録で止まった走りでも、写しの行・目録の入力・索引は残り、洗い出しの入力は無い", async () => {
+    // 差分の目録の判定の直前に、呼び出しの上限で止まる（差分の目録へ要件一覧を渡した後、洗い出しの直前）。
+    // 目録へ渡す要件の一覧と入口の事項索引・再申告除外の材料は、**目録を呼ぶ前**に写してあるので残る。
+    const innerJudge = diffTraceTwoRoundsJudge();
+    let calls = 0;
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        // 差分の目録の呼び出し（初回の目録ではない）で止める。初回の目録は R-1・R-2 を問いに持つ。
+        const isDiffCatalog =
+          Object.keys(request.questions).some((name) => name.startsWith("catalog-gate:")) &&
+          !Object.keys(request.questions).some((name) => name === catalogGateQuestionName("R-1"));
+        if (isDiffCatalog) throw new JudgeCallLimitExceededError(0);
+        calls += 1;
+        return innerJudge.judge(request);
+      },
+    };
+    const recording = createRecordingClient([...DIFF_TRACE_TWO_ROUNDS]);
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST_EACH_ROUND));
+
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.failure?.stage).toBe("catalog");
+    expect(result.failure?.kind).toBe("call-limit");
+    const trace = result.diffInputTrace ?? [];
+    // 差分点検 1 回ぶんの行は残る（既存の差分点検の記録が 1 件なのと一致する）
+    expect(result.diffReviews).toHaveLength(1);
+    expect(trace).toHaveLength(1);
+    const entry = trace[0] as PlanDiffInputTrace;
+    expect(entry.check).toBe(2);
+    // 目録へ渡した要件の一覧と、入口の事項索引を持つ
+    expect(entry.catalogRequirements.map((requirement) => requirement.id)).toEqual(["R:A:Q1-1"]);
+    expect(entry.issues.length).toBeGreaterThan(0);
+    // 洗い出しへは届いていないので、洗い出しの入力は無い
+    expect(entry.surface).toBeUndefined();
+    // 呼び出しは差分の目録で止まった（内部の ask は増えていない）
+    expect(calls).toBeGreaterThan(0);
   });
 
   it("差分点検が無い走りは空の並び、途中で止まった走りはそこまでの写しを持つ", async () => {
@@ -10474,15 +10543,29 @@ describe("差分点検が目録と洗い出しへ渡した入力を、別の記�
 // ── Issue #1008：差分点検の入力の写しを組む純粋な関数 ───────────────────────────
 
 describe("差分点検の入力の写しを組む（Issue #1008）", () => {
-  it("渡した値の深い写しを作り、元の配列を後から変えても写しは変わらない（JSON で往復して深く等しい）", () => {
+  it("入口の写しに洗い出しの入力を足し、深い写しを作る。元を後から変えても写しは変わらない（JSON で往復して深く等しい）", () => {
     const catalogRequirements = [{ id: "R:A:Q1-1", text: "全員を数える" }];
     const issues = [
       { issueId: "OI-1", status: "open", origin: "surface" as const, requirementId: "R-1", facetId: null },
     ];
-    const trace = buildPlanDiffInputTrace({
+    const requirement = {
+      id: "R:A:Q1-1",
+      text: "全員を数える",
+      kind: "existence" as const,
+      origin: { input_id: "A:Q1-1", quote: "全員" },
+      parts: [],
+    };
+    const head = buildPlanDiffInputTrace({
       round: 2,
       check: 2,
       catalogRequirements,
+      issues,
+      recheck: { requirements: [requirement], acceptedUnwritable: [], snapshots: [], docVersion: "v1" },
+    });
+    // 目録で止まった走りは洗い出しの入力を持たない
+    expect(head.surface).toBeUndefined();
+
+    const trace = withPlanDiffInputSurface(head, {
       list: {
         requirements: [{ id: "R:A:Q1-1", text: "全員を数える", quote: "全員", position: { start: 0, end: 2 } }],
         decisions: [],
@@ -10491,18 +10574,20 @@ describe("差分点検の入力の写しを組む（Issue #1008）", () => {
       catalog: { targets: [], openIssues: [], defaults: [] },
       targetRequirementIds: ["R:A:Q1-1"],
       shownIssueIds: { catalog: [], defaults: [], inherited: [], decisions: [] },
-      issues,
     });
 
     // 写しは値をそのまま持つ
     expect(trace.catalogRequirements).toEqual([{ id: "R:A:Q1-1", text: "全員を数える" }]);
-    expect(trace.surface.list.requirements[0]?.text).toBe("全員を数える");
+    expect(trace.surface?.list.requirements[0]?.text).toBe("全員を数える");
     expect(trace.issues[0]?.issueId).toBe("OI-1");
+    expect(trace.recheck.requirements[0]?.id).toBe("R:A:Q1-1");
     // 深い写し——元を後から変えても写しは変わらない
     catalogRequirements[0]!.text = "書き換え";
     issues[0]!.status = "resolved";
+    requirement.text = "書き換え";
     expect(trace.catalogRequirements[0]?.text).toBe("全員を数える");
     expect(trace.issues[0]?.status).toBe("open");
+    expect(trace.recheck.requirements[0]?.text).toBe("全員を数える");
     // JSON で往復して深く等しい（関数・undefined を含まない）
     expect(JSON.parse(JSON.stringify(trace))).toEqual(trace);
   });
