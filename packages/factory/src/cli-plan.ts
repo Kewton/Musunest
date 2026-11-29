@@ -330,6 +330,13 @@ export const PLAN_REVERSE_CHECK_TRACE_SCHEMA = "musunest-factory/plan-reverse-ch
 export const PLAN_SURFACE_RELATION_TRACE_FILE = "plan-surface-relation-trace.json" as const;
 /** 関係の trace の版 */
 export const PLAN_SURFACE_RELATION_TRACE_SCHEMA = "musunest-factory/plan-surface-relation-trace/v1" as const;
+/**
+ * 目録の判定の値と、答え由来の要件の系統の根を置くファイルの名前（`--out` の直下。`plan-record.json` とは
+ * **別**。Issue #1007）。ID・観点 ID・数・有限の分類だけを持ち、文は入れない。
+ */
+export const PLAN_CATALOG_TRACE_FILE = "plan-catalog-trace.json" as const;
+/** 目録と系統の trace の版 */
+export const PLAN_CATALOG_TRACE_SCHEMA = "musunest-factory/plan-catalog-trace/v1" as const;
 
 /** 記録に入れる問い（安定した形に写す） */
 export interface PlanCliQuestionRecord {
@@ -1342,6 +1349,77 @@ export function buildSurfaceRelationTraceDiagnostic(input: {
       check: row.check,
       text: row.text,
       critical: row.critical,
+    })),
+  };
+}
+
+/** 目録の行 1 つ（`plan-catalog-trace.json`。Issue #1007） */
+export interface PlanCliCatalogTraceRow {
+  readonly check: number;
+  readonly round: number;
+  readonly requirement_id: string;
+  readonly facet_id: string;
+  /** 集計の門の値（不明は `null`） */
+  readonly gate: number | null;
+  /** 「当てはまるか」の値（不明は `null`） */
+  readonly applies: number | null;
+  /** 「決まっているか」の値（不明は `null`） */
+  readonly specified: number | null;
+  readonly status: string;
+  /** 扱い（`opened`・`inherited`・`not-open`） */
+  readonly disposition: string;
+  /** 引き継いで開かなかった行だけが持つ、引き継ぎの種類 */
+  readonly inherit_kind?: string;
+}
+
+/** 系統の行 1 つ（`plan-catalog-trace.json`。Issue #1007） */
+export interface PlanCliAnswerLineageTraceRow {
+  readonly answer_id: string;
+  readonly requirement_id: string;
+  readonly parent_requirement_id: string | null;
+  readonly root_requirement_id: string | null;
+  readonly depth: number;
+}
+
+/** 目録と系統の trace（`--out` の `plan-catalog-trace.json`。Issue #1007） */
+export interface PlanCliCatalogTraceDiagnostic {
+  readonly schema_version: string;
+  readonly plan_id: string;
+  readonly catalog: readonly PlanCliCatalogTraceRow[];
+  readonly lineage: readonly PlanCliAnswerLineageTraceRow[];
+}
+
+/**
+ * 目録の判定の値と、答え由来の要件の系統の根を、別ファイルに書く形（snake_case）に組む（Issue #1007）。
+ * **ID・観点 ID・数・有限の分類だけ**を写し、文（要件・問い・答え・事項）は写さない。目録を 1 度も
+ * 呼ばなかった走り（P1・P2 で止まった）も、空の並びで書く。古い結果（欄を持たない録画）でも書ける。
+ */
+export function buildCatalogTraceDiagnostic(input: {
+  readonly result: PlanResult;
+  readonly planId: string;
+}): PlanCliCatalogTraceDiagnostic {
+  const trace = input.result.catalogTrace;
+  return {
+    schema_version: PLAN_CATALOG_TRACE_SCHEMA,
+    plan_id: input.planId,
+    catalog: (trace?.catalog ?? []).map((row) => ({
+      check: row.check,
+      round: row.round,
+      requirement_id: row.requirementId,
+      facet_id: row.facetId,
+      gate: row.gate,
+      applies: row.applies,
+      specified: row.specified,
+      status: row.status,
+      disposition: row.disposition,
+      ...(row.inheritKind === undefined ? {} : { inherit_kind: row.inheritKind }),
+    })),
+    lineage: (trace?.lineage ?? []).map((row) => ({
+      answer_id: row.answerId,
+      requirement_id: row.requirementId,
+      parent_requirement_id: row.parentRequirementId,
+      root_requirement_id: row.rootRequirementId,
+      depth: row.depth,
     })),
   };
 }

@@ -25,6 +25,7 @@ import {
   runCli,
 } from "./cli.js";
 import { costOfUsageUsd, type TokenRates } from "./budget.js";
+import { AGENT_LIMITS, type AgentLimits } from "./limits.js";
 import * as runModule from "./run.js";
 import * as planRunModule from "./plan/run-plan.js";
 import { BUNDLE_MANIFEST_FILE, VERIFICATION_FILE } from "./bundle.js";
@@ -3848,6 +3849,8 @@ async function runPlanOnly(input: {
   readonly deadlineMs?: number;
   /** 走りの単価（省けば受入の表から。直す前の単価を差し込む。Issue #829） */
   readonly rates?: TokenRates;
+  /** 上限（総呼び出し数の停止を作る。Issue #1007 の試験） */
+  readonly limits?: AgentLimits;
 }): Promise<{ readonly code: number; readonly lines: readonly string[] }> {
   const lines: string[] = [];
   const code = await runCli({
@@ -3867,6 +3870,7 @@ async function runPlanOnly(input: {
     terminal: input.terminal ?? fakeTerminal([...PLAN_ONLY_TERMINAL_LINES]),
     ...(input.deadlineMs === undefined ? {} : { deadlineMs: input.deadlineMs }),
     ...(input.rates === undefined ? {} : { rates: input.rates }),
+    ...(input.limits === undefined ? {} : { limits: input.limits }),
     log: (line) => lines.push(line),
   });
   return { code, lines };
@@ -5634,5 +5638,170 @@ describe("Plan の停止の記録に本文を入れない（Issue #957）", () =
       })),
     };
     expect(JSON.stringify(added)).not.toContain(mark);
+  });
+});
+
+// ── Issue #1007：目録の判定の値と、答え由来の要件の系統の根を、別ファイルに残す ──────────────
+//
+// **記録だけ**の直しである。新しいファイル 1 本に、目録の行と系統の行を書く。既存の記録（往復・結果・
+// 申告の診断・逆照合の診断・関係の記録）の中身は変えない。値（要件の文・問い・答え・事項の文）は入れない。
+
+/**
+ * Issue #1007 の新しいファイル名と版。**比較元の製品コードには無い**ので、試験では文字列で持つ——HEAD の
+ * 試験を比較元に当てたとき、ファイルの読み込み（import）で既存の試験まで落とさないためである。
+ */
+const CATALOG_TRACE_FILE = "plan-catalog-trace.json";
+const CATALOG_TRACE_SCHEMA = "musunest-factory/plan-catalog-trace/v1";
+
+interface PlanCatalogTraceShape {
+  readonly schema_version: string;
+  readonly plan_id: string;
+  readonly catalog: readonly Record<string, unknown>[];
+  readonly lineage: readonly Record<string, unknown>[];
+}
+
+async function readCatalogTrace(dir: string): Promise<PlanCatalogTraceShape> {
+  return JSON.parse(await fs.readFile(`${dir}/${CATALOG_TRACE_FILE}`, "utf8")) as PlanCatalogTraceShape;
+}
+
+describe("目録の判定の値と、答え由来の要件の系統の根を、別ファイルに残す（04 §7・Issue #1007）", () => {
+  it("確定した走りで、初回と差分の目録の行と、答えごとの系統の行が新しいファイルに出て、文は出ない", async () => {
+    const dir = `${directory}/catalog-trace-confirmed`;
+    const { code } = await runPlanOnly({ dir });
+    expect(code).toBe(EXIT_OK);
+
+    const trace = await readCatalogTrace(dir);
+    expect(trace.schema_version).toBe(CATALOG_TRACE_SCHEMA);
+    expect(trace.plan_id).toBe("local-plan-0");
+    // 初回 2 要件 × 6 観点 + 差分 3 要件 × 6 観点
+    expect(trace.catalog).toHaveLength(2 * CATALOG_FACETS.length + 3 * CATALOG_FACETS.length);
+    expect(trace.catalog.filter((row) => row["check"] === 1)).toHaveLength(2 * CATALOG_FACETS.length);
+    expect(trace.catalog.filter((row) => row["check"] === 2)).toHaveLength(3 * CATALOG_FACETS.length);
+    // 偽の判定はすべて「決まっている」なので、開いた観点は無い
+    expect(trace.catalog.every((row) => row["disposition"] === "not-open")).toBe(true);
+    // 系統の行：3 つの答えの親は、問いの主の事項の対象の要件（R-1・R-1・R-2）。どれも根は同じ
+    expect(trace.lineage).toEqual([
+      {
+        answer_id: "A:Q1-1",
+        requirement_id: "R:A:Q1-1",
+        parent_requirement_id: "R-1",
+        root_requirement_id: "R-1",
+        depth: 1,
+      },
+      {
+        answer_id: "A:Q1-2",
+        requirement_id: "R:A:Q1-2",
+        parent_requirement_id: "R-1",
+        root_requirement_id: "R-1",
+        depth: 1,
+      },
+      {
+        answer_id: "A:Q1-3",
+        requirement_id: "R:A:Q1-3",
+        parent_requirement_id: "R-2",
+        root_requirement_id: "R-2",
+        depth: 1,
+      },
+    ]);
+
+    // 台本の要件の文・問い・答え・事項の文が現れない（ID・観点 ID・数・有限の分類だけ）
+    const text = await fs.readFile(`${dir}/${CATALOG_TRACE_FILE}`, "utf8");
+    for (const requirement of REQUIREMENT_LIST_OUTPUT.requirements) expect(text).not.toContain(requirement.text);
+    for (const question of QUESTIONS_THREE.questions) expect(text).not.toContain(question.text);
+    for (const asked of QUESTIONS_THREE.questions) {
+      for (const option of asked.choices) expect(text).not.toContain(option.text);
+    }
+    expect(text).not.toContain("誰の分を数えるか");
+    expect(text).not.toContain("合計の丸め方");
+    expect(text).not.toContain("全員で数える");
+    expect(text).not.toContain('"text"');
+  });
+
+  it("差分点検が無い走りは、初回の目録の行だけを持つ（系統の行は空）", async () => {
+    const dir = `${directory}/catalog-trace-no-diff`;
+    const recording = planOnlyCleanRecording();
+    const { code } = await runPlanOnly({
+      dir,
+      recording: recording.client,
+      judge: cleanJudge(),
+      terminal: fakeTerminal([...CONFIRM_ONLY_TERMINAL_LINES]),
+    });
+    expect(code).toBe(EXIT_OK);
+
+    const trace = await readCatalogTrace(dir);
+    expect(trace.catalog).toHaveLength(2 * CATALOG_FACETS.length);
+    expect(trace.catalog.every((row) => row["check"] === 1 && row["round"] === 1)).toBe(true);
+    expect(trace.lineage).toEqual([]);
+  });
+
+  it("途中で止まった走り（予算・締切・段の失敗）でも、新しいファイルが書かれ、そこまでの行を持つ", async () => {
+    // 予算で止まる（目録を呼ぶ前）
+    const budgetDir = `${directory}/catalog-trace-budget`;
+    await runPlanOnly({ dir: budgetDir, extraArgs: ["--budget", "0.000001"] });
+    const budget = await readCatalogTrace(budgetDir);
+    expect(budget.schema_version).toBe(CATALOG_TRACE_SCHEMA);
+    expect(budget.catalog).toEqual([]);
+
+    // 初回の洗い出しで止まる（目録の行は書かれ、事項の登録に届いていない行は not-open のまま）
+    const surfaceFailedDir = `${directory}/catalog-trace-surface-failed`;
+    const surfaceFailedRecording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+    ]);
+    await runPlanOnly({
+      dir: surfaceFailedDir,
+      recording: surfaceFailedRecording.client,
+      judge: createFakeJudge(catalogUnspecifiedFor({ "R-1": ["aggregation"] })),
+    });
+    const surfaceFailed = await readCatalogTrace(surfaceFailedDir);
+    expect(surfaceFailed.catalog).toHaveLength(2 * CATALOG_FACETS.length);
+    expect(surfaceFailed.catalog.every((row) => row["disposition"] === "not-open")).toBe(true);
+    const unreflected = surfaceFailed.catalog.find(
+      (row) => row["requirement_id"] === "R-1" && row["facet_id"] === "aggregation",
+    );
+    expect(unreflected?.["status"]).toBe("開いている");
+
+    // 締切で止まる（P6 の判定の直前。目録は初回と差分の両方を終えている）
+    const deadlineDir = `${directory}/catalog-trace-deadline`;
+    let clock = 0;
+    const deadlineBase = planOnlyJudge();
+    const deadlineJudge: Judge = {
+      async judge(request) {
+        if (Object.keys(request.questions).some((name) => name.startsWith("cover:"))) clock = 1001;
+        return deadlineBase.judge(request);
+      },
+    };
+    await runPlanOnly({ dir: deadlineDir, judge: deadlineJudge, deadlineMs: 1000, now: () => clock });
+    const deadline = await readCatalogTrace(deadlineDir);
+    expect(deadline.catalog).toHaveLength(2 * CATALOG_FACETS.length + 3 * CATALOG_FACETS.length);
+    expect(deadline.lineage).toHaveLength(3);
+
+    // 総呼び出し数で止まる（P1・P2 と目録の判定のあと、洗い出しの呼び出しで止まる）
+    const callLimitDir = `${directory}/catalog-trace-call-limit`;
+    await runPlanOnly({ dir: callLimitDir, limits: { ...AGENT_LIMITS, callCount: 3 } });
+    const callLimit = await readCatalogTrace(callLimitDir);
+    expect(callLimit.catalog).toHaveLength(2 * CATALOG_FACETS.length);
+    expect(callLimit.lineage).toEqual([]);
+
+    // 段の失敗で止まる（問いの段。目録の初回だけを終えている）
+    const failedDir = `${directory}/catalog-trace-failed`;
+    const failedRecording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_THREE),
+      structured({ questions: "並びでない" }),
+      structured({ questions: "並びでない" }),
+    ]);
+    await runPlanOnly({
+      dir: failedDir,
+      extraArgs: ["--answers", "empty.json"],
+      readFile: async (path) => (path === "empty.json" ? JSON.stringify({}) : SOURCE_TEXT),
+      recording: failedRecording.client,
+      judge: createFakeJudge(catalogAnswers()),
+    });
+    const failed = await readCatalogTrace(failedDir);
+    expect(failed.catalog).toHaveLength(2 * CATALOG_FACETS.length);
+    expect(failed.catalog.every((row) => row["check"] === 1)).toBe(true);
+    expect(failed.lineage).toEqual([]);
   });
 });

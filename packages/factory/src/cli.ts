@@ -59,6 +59,7 @@ import { hasOwnRatesKey, type StageOutputLimits } from "./call.js";
 import { buildRejectedCandidateFiles, bundleFiles } from "./bundle.js";
 import {
   buildBuildCliRecord,
+  buildCatalogTraceDiagnostic,
   buildPlanCliRecord,
   buildPlanOnlyResult,
   buildReverseCheckTraceDiagnostic,
@@ -69,6 +70,7 @@ import {
   createPlanTranscript,
   parsePlanAnswers,
   parsePlanFile,
+  PLAN_CATALOG_TRACE_FILE,
   PLAN_CLI_RECORD_FILE,
   PLAN_ONLY_RESULT_FILE,
   PLAN_REVERSE_CHECK_TRACE_FILE,
@@ -1143,6 +1145,11 @@ async function writePlanRecords(
   // 空の `rows` で書く（組み立て関数は常に値を返す。書かない判定の材料を結果が持たない）。
   const surfaceRelationTrace = buildSurfaceRelationTraceDiagnostic({ result: input.result, planId: input.planId });
   await deps.writeFile(joinPath(outDir, PLAN_SURFACE_RELATION_TRACE_FILE), JSON.stringify(surfaceRelationTrace));
+  // 目録の判定の値と、答え由来の要件の系統の根を、**別のファイル**に置く（Issue #1007）。値（要件の文・
+  // 問い・答え・事項の文）は入れない。目録を 1 度も呼ばなかった走りも空の並びで書き、途中で止まった走りも
+  // そこまでの行を持つ。`plan-record.json` と `plan-result.json` は今のままにする。
+  const catalogTrace = buildCatalogTraceDiagnostic({ result: input.result, planId: input.planId });
+  await deps.writeFile(joinPath(outDir, PLAN_CATALOG_TRACE_FILE), JSON.stringify(catalogTrace));
 }
 
 /** Plan を 1 回流し、往復の記録と点検の診断を書く（`--plan`・`--plan-only` が共有する。Issue #495） */

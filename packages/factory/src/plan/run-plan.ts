@@ -79,6 +79,14 @@ import {
   type InheritedFacet,
   type UnspecifiedFacet,
 } from "./catalog.js";
+import {
+  buildAnswerLineageRows,
+  buildCatalogTraceRows,
+  surfaceAnswerLineage,
+  type CatalogTrace,
+  type CatalogTraceDisposition,
+  type CatalogTraceRow,
+} from "./catalog-trace.js";
 import { runConfirm, type ConfirmProblem, type ConfirmSentenceCoverage } from "./confirm.js";
 import { alsoClosesOf, assignQuestionIds, runQuestions, type PlanQuestion, type PlanSourceClosure, type QuestionCoverageRejection } from "./questions.js";
 import {
@@ -111,6 +119,8 @@ import {
 } from "./surface-check.js";
 
 export type { PlanOpenIssueConflicts, PlanOpenIssueSource } from "./open-issues.js";
+// 系統の導出は `catalog-trace.ts` に置く（Issue #1007）。既存の import 元を変えないよう、ここからも再輸出する。
+export { surfaceAnswerLineage } from "./catalog-trace.js";
 
 /** Plan の段（記録の `stage` に使う。生成の段とは別の一覧である） */
 export const PLAN_STAGE_IDS = [
@@ -994,6 +1004,13 @@ export interface PlanResultBase {
    * 写さない**（要件・事項の本文を持つ）。
    */
   readonly unfinished?: PlanUnfinished | null;
+  /**
+   * 目録の判定の値と、答え由来の要件の系統の根の記録（Issue #1007）。**値（要件の文・問い・答え・事項の文）
+   * を持たず、ID・観点 ID・数・有限の分類だけ**である。確定・確定できない・止まったの 3 つの結果に共通で、
+   * 途中で止まった走りもそこまでの行を持つ。**`plan-record.json`・`plan-result.json` には写さない**——
+   * 呼ぶ側（`cli.ts`）が別のファイル（`plan-catalog-trace.json`）にだけ書く。
+   */
+  readonly catalogTrace?: CatalogTrace;
 }
 
 /** 依頼文で閉じた事項から作る `decisions` の ID の頭（確認の画面が「依頼文で決めたこと」を見分ける） */
@@ -1071,45 +1088,6 @@ export interface PlanAnswerClosure {
   readonly revision: number;
   readonly answerRequirementId: string | null;
   readonly closed: readonly PlanAnswerClosureIssue[];
-}
-
-/**
- * 答え `answerId` の**親**の答えの ID を、`answerClosures` から引く（Issue #938）。親は、答え
- * `answerId` の行の閉じた事項のうち、閉じ方が主（`main`）の行の対象の要件 ID が `R:Y` のときの `Y` である。
- * **1 つに決まるときだけ**返す——主の行が無い・複数・対象の要件 ID が `null`・`R:` で始まらないなら
- * `undefined`（そこで辿るのをやめる）。**値の推測はしない**（要件 ID の字面と、コードが持つ閉じた記録だけ）。
- */
-function parentAnswerOf(
-  answerId: string,
-  answerClosures: readonly PlanAnswerClosure[],
-): string | undefined {
-  const mainRows = answerClosures
-    .filter((closure) => closure.answerId === answerId)
-    .flatMap((closure) => closure.closed.filter((issue) => issue.how === "main"));
-  if (mainRows.length !== 1) return undefined;
-  const requirementId = mainRows[0]?.requirementId ?? null;
-  if (requirementId === null || !requirementId.startsWith("R:")) return undefined;
-  return requirementId.slice(2);
-}
-
-/**
- * 要件 `R:X` の、答えの**系統**（`X` 自身と、`answerClosures` から一意にたどれる祖先）を返す（Issue #938）。
- * 行の要件が `R:X` でなければ空である。循環しても止まる（同じ答えを 2 度たどらない）。
- */
-export function surfaceAnswerLineage(
-  requirementId: string,
-  answerClosures: readonly PlanAnswerClosure[],
-): readonly string[] {
-  if (!requirementId.startsWith("R:")) return [];
-  const lineage: string[] = [];
-  const seen = new Set<string>();
-  let current: string | undefined = requirementId.slice(2);
-  while (current !== undefined && !seen.has(current)) {
-    lineage.push(current);
-    seen.add(current);
-    current = parentAnswerOf(current, answerClosures);
-  }
-  return lineage;
 }
 
 /**
@@ -1872,6 +1850,48 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
   const surfaceTargetAttempts: PlanSurfaceTargetAttempt[] = [];
   /** 差分の洗い出しが受理した行の、前の答えとの関係の記録（値（事項の文）を含む。Issue #938） */
   const surfaceRelationTrace: PlanSurfaceRelationTrace[] = [];
+  /** 目録の点検のたびの行（判定の値と扱い。値は入れない。Issue #1007） */
+  const catalogTraceRows: CatalogTraceRow[] = [];
+  /**
+   * 扱いを反映済みの目録の行の添字（Issue #1007）。同じ「点検の版・要件 ID・観点 ID」の行が複数ある
+   * （要件 ID が重複した入力）とき、**登録 1 件につき未反映の一致行を 1 行ずつ**消費するために持つ。
+   */
+  const reflectedCatalogTraceRows = new Set<number>();
+  /**
+   * 目録の行の扱いを、**実際の事項の登録・引き継ぎの反映に合わせて**更新する（Issue #1007）。
+   * 目録を点検した時点では、事項はまだ開いていない（初回・差分とも、洗い出しが成功した後に登録する）ので、
+   * 行は `not-open` で積む。登録・引き継ぎを反映した直後に、その版の行だけを `opened`／`inherited`
+   * （種類つき）へ変える。**洗い出しで止まった版の行は `not-open` のまま**残る。
+   */
+  const reflectCatalogTrace = (
+    check: number,
+    facets: readonly {
+      readonly requirementId: string;
+      readonly facetId: string;
+      readonly inheritKind?: InheritFacetKind;
+    }[],
+    disposition: CatalogTraceDisposition,
+  ): void => {
+    for (const facet of facets) {
+      // 一致する行のうち、**まだ反映していない先頭の 1 行**を消費する。同じ ID の行が複数あるとき、
+      // 登録 1 件につき 1 行ずつ更新する（先頭行だけを毎回更新しない）。
+      const index = catalogTraceRows.findIndex(
+        (row, candidate) =>
+          !reflectedCatalogTraceRows.has(candidate) &&
+          row.check === check &&
+          row.requirementId === facet.requirementId &&
+          row.facetId === facet.facetId,
+      );
+      if (index < 0) continue;
+      reflectedCatalogTraceRows.add(index);
+      const row = catalogTraceRows[index] as CatalogTraceRow;
+      catalogTraceRows[index] = {
+        ...row,
+        disposition,
+        ...(facet.inheritKind === undefined ? {} : { inheritKind: facet.inheritKind }),
+      };
+    }
+  };
   /** 形の検査に落ちた試行の記録（段・点検・往復・試行と、問題の欄・符号。Issue #957） */
   const shapeRetries: PlanShapeRetryEntry[] = [];
   /** 形の検査に届いた段（届かなかった段は「未観測」として残す。Issue #957） */
@@ -2362,6 +2382,11 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       shapeRetryUnobserved: (["surface", "questions"] as const).filter((stage) => !shapeObserved.has(stage)),
       questionCoverageMisses: questionCoverageMisses.slice(),
       unfinished,
+      // 目録の判定の値と、答え由来の要件の系統（Issue #1007）。途中で止まった走りも、そこまでの行を持つ。
+      catalogTrace: {
+        catalog: catalogTraceRows.slice(),
+        lineage: buildAnswerLineageRows(answerClosures),
+      },
     };
   };
 
@@ -2540,6 +2565,19 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     );
     // 目録の門の判定を、既定の適用条件の事実として組む（Issue #408・#434。初回と差分で同じ関数）。
     recordAggregates(catalog);
+    // 初回の目録の行を残す（Issue #1007）。点検の版は初回が 1（洗い出しの記録の版と同じ数え方）、往復の版は
+    // そのときの `revision`。**事項はまだ開いていない**ので、扱いはすべて `not-open` で積み、洗い出しが
+    // 成功して事項を登録した直後に `opened` へ変える。
+    const initialCatalogCheck = surfaceChecks.length + 1;
+    catalogTraceRows.push(
+      ...buildCatalogTraceRows({
+        targets: catalog.trace ?? [],
+        check: initialCatalogCheck,
+        round: revision,
+        opened: new Set(),
+        inherited: new Map(),
+      }),
+    );
     // P3 に渡す 3 つのデータを組む（Issue #419。初回と差分で同じ関数）。**ここでは決定も閉じた記録も
     // 作らない**——仮適用である。
     const catalogData: SurfaceCatalogData = buildCatalogData(catalog);
@@ -2596,6 +2634,9 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       addOpenIssue(issue, "catalog");
       catalogIssueFacets.set(issue.id, facet);
     }
+    // 事項を実際に登録したので、初回の目録の行の扱いを `opened` にする（Issue #1007）。洗い出しで止まった
+    // 走りはここへ来ないので、行は `not-open` のまま残る。
+    reflectCatalogTrace(initialCatalogCheck, catalog.unspecified, "opened");
 
     // ── surface-check（P3 の「書けない」の申告を、確認の前に判定の口で点検する。Issue #432）──
     // 申告 1 件ずつを仕分け・裏付けし、**裏付けの取れた語彙の穴だけ**を了承除外の候補にする。判定は助言で
@@ -3108,6 +3149,20 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       );
       const diffCatalogData = buildCatalogData({ ...diffCatalog, unspecified: effectiveUnspecified });
 
+      // 差分の目録の行を残す（Issue #1007）。点検の版は、この往復の洗い出しの記録と同じ数え方
+      // （`surfaceChecks.length + 1`）。**事項の登録と引き継ぎの反映は、洗い出しが成功した後**なので、
+      // 扱いはすべて `not-open` で積み、反映した直後に `opened`／`inherited`（種類つき）へ変える。
+      const diffCatalogCheck = surfaceChecks.length + 1;
+      catalogTraceRows.push(
+        ...buildCatalogTraceRows({
+          targets: diffCatalog.trace ?? [],
+          check: diffCatalogCheck,
+          round: revision,
+          opened: new Set(),
+          inherited: new Map(),
+        }),
+      );
+
       // 引き継いだ観点の**根拠の決定**を、この往復の P3 の参照用文脈にも載せる（Issue #461・F2）。
       // 決定の実体（事項の文・値・理由）はここで組み、diff の点検が終わってから `decisions` と
       // `openIssues` に足す——**この往復の P3 には参照用の文脈として渡す**（決定そのものはここで 1 つに組む）。
@@ -3289,6 +3344,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         addOpenIssue(issue, "catalog");
         catalogIssueFacets.set(issue.id, facet);
       }
+      // 開いた事項を実際に登録したので、差分の目録の行の扱いを `opened` にする（Issue #1007）。
+      reflectCatalogTrace(diffCatalogCheck, effectiveUnspecified, "opened");
       // 引き継いだ観点を、確定した仕様に**根拠つきで**残す（既定・依頼文で閉じる処理と同じ型。Issue #461）。
       // 根拠の決定を 1 つ作り（値は元の解決の値そのもの）、事項を状態 resolved で足す。行を足す経路
       // （`addOpenIssue`）を通すので、同じ ID の行が既にあれば畳まず、#460 の衝突として記録される。
@@ -3302,6 +3359,16 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         });
         addOpenIssue({ ...issue, status: "resolved", resolution: { decision_id: decisionId, reason } }, "catalog", "inherit");
       }
+      // 引き継ぎを実際に反映したので、差分の目録の行の扱いを `inherited`（種類つき）にする（Issue #1007）。
+      reflectCatalogTrace(
+        diffCatalogCheck,
+        inheritDecisions.map(({ facet, diffFacet }) => ({
+          requirementId: diffFacet.requirementId,
+          facetId: facet.facetId,
+          inheritKind: facet.kind,
+        })),
+        "inherited",
+      );
 
       // ── 差分の申告の点検（F1 と同じ条件・同じ規則で掛ける。Issue #432・#434）──────
       // 点検 1 回ぶんの記録を、開始時に積む（途中停止でも件数・診断が残る。Issue #434）
