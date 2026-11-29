@@ -5742,6 +5742,25 @@ describe("目録の判定の値と、答え由来の要件の系統の根を、�
     expect(budget.schema_version).toBe(CATALOG_TRACE_SCHEMA);
     expect(budget.catalog).toEqual([]);
 
+    // 初回の洗い出しで止まる（目録の行は書かれ、事項の登録に届いていない行は not-open のまま）
+    const surfaceFailedDir = `${directory}/catalog-trace-surface-failed`;
+    const surfaceFailedRecording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+    ]);
+    await runPlanOnly({
+      dir: surfaceFailedDir,
+      recording: surfaceFailedRecording.client,
+      judge: createFakeJudge(catalogUnspecifiedFor({ "R-1": ["aggregation"] })),
+    });
+    const surfaceFailed = await readCatalogTrace(surfaceFailedDir);
+    expect(surfaceFailed.catalog).toHaveLength(2 * CATALOG_FACETS.length);
+    expect(surfaceFailed.catalog.every((row) => row["disposition"] === "not-open")).toBe(true);
+    const unreflected = surfaceFailed.catalog.find(
+      (row) => row["requirement_id"] === "R-1" && row["facet_id"] === "aggregation",
+    );
+    expect(unreflected?.["status"]).toBe("開いている");
+
     // 締切で止まる（P6 の判定の直前。目録は初回と差分の両方を終えている）
     const deadlineDir = `${directory}/catalog-trace-deadline`;
     let clock = 0;

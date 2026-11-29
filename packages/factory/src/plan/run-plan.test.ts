@@ -10131,6 +10131,65 @@ describe("目録の判定の値と、答え由来の要件の系統の根を、�
     if (trace === undefined) throw new Error("catalogTrace が無い");
     expect(trace.catalog).toHaveLength(2 * CATALOG_FACETS.length);
     expect(trace.catalog.every((row) => row.check === 1 && row.round === 1)).toBe(true);
+    expect(trace.catalog.every((row) => row.disposition === "not-open")).toBe(true);
     expect(trace.lineage).toEqual([]);
+  });
+
+  it("初回の洗い出しで止まると、目録の行は残り、事項を登録していないので扱いは not-open のまま", async () => {
+    // 目録は R-1 の aggregation を未指定と判定するが、洗い出しの応答が無い（段の失敗）
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+    ]);
+    const judge = createFakeJudge({ ...catalogUnspecifiedFor({ "R-1": ["aggregation"] }) });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ALL_RECOMMENDED));
+
+    expect(result.kind).toBe("stopped");
+    const trace = result.catalogTrace;
+    if (trace === undefined) throw new Error("catalogTrace が無い");
+    expect(trace.catalog).toHaveLength(2 * CATALOG_FACETS.length);
+    // 未指定だった行も、事項の登録に届いていないので `opened` にしない
+    const aggregation = trace.catalog.find(
+      (row) => row.check === 1 && row.requirementId === "R-1" && row.facetId === "aggregation",
+    );
+    expect(aggregation?.status).toBe("開いている");
+    expect(aggregation?.disposition).toBe("not-open");
+    expect(trace.catalog.every((row) => row.disposition === "not-open")).toBe(true);
+  });
+
+  it("差分の洗い出しで止まると、引き継ぎ候補の行は not-open のまま残り、初回の反映済みの行は opened になる", async () => {
+    // 初回は R-1 の aggregation を開いて答え、差分は子 R:A:Q1-1 の同じ観点を引き継ぐ候補にする。
+    // そのあとの差分の洗い出しの応答が無い（段の失敗）
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor("OI:catalog:R-1:aggregation")),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["aggregation"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+
+    expect(result.kind).toBe("stopped");
+    const trace = result.catalogTrace;
+    if (trace === undefined) throw new Error("catalogTrace が無い");
+    // 初回は洗い出しが成功して事項を登録したので、開いた観点は opened
+    const initial = trace.catalog.find(
+      (row) => row.check === 1 && row.requirementId === "R-1" && row.facetId === "aggregation",
+    );
+    expect(initial?.disposition).toBe("opened");
+    // 差分は、引き継ぎの候補があっても、反映に届いていないので inherited にせず not-open のまま
+    const diff = trace.catalog.find(
+      (row) => row.check === 2 && row.requirementId === "R:A:Q1-1" && row.facetId === "aggregation",
+    );
+    expect(diff?.status).toBe("開いている");
+    expect(diff?.disposition).toBe("not-open");
+    expect(diff === undefined || !("inheritKind" in diff)).toBe(true);
+    expect(trace.catalog.filter((row) => row.check === 2)).toHaveLength(CATALOG_FACETS.length);
   });
 });
