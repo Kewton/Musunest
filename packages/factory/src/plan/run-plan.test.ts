@@ -9979,3 +9979,158 @@ describe("行き先は今までどおり（Issue #957）", () => {
     }
   });
 });
+
+// ── Issue #1007：目録の判定の値と、答え由来の要件の系統の根を、結果に残す ──────────────
+//
+// **記録だけ**の直しである。目録の行は、初回と差分の点検のたびに「要件 × 観点」で積み、事項として開いた
+// （`opened`）・親の観点を引き継いで開かなかった（`inherited`。種類つき）・開かなかった（`not-open`）を分ける。
+// 系統の行は、受理した答えごとに、親の要件 ID と根の要件 ID・深さを持つ。**要求と既存の記録は変えない**。
+
+/** 目録の行の鍵（broadcast しない。試験だけの小さな道具） */
+const catalogKey = (requirementId: string, facetId: string): string => `${requirementId}\u0000${facetId}`;
+
+describe("目録の判定の値と、答え由来の要件の系統の根を、結果に残す（04 §7・Issue #1007）", () => {
+  it("初回と差分の目録の行が、点検した要件 × 観点の数だけ積まれ、系統の行が親と根を持つ", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(questionsFor("OI-extra")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ALL_RECOMMENDED));
+
+    expect(result.kind).toBe("confirmed");
+    const trace = result.catalogTrace;
+    expect(trace).toBeDefined();
+    if (trace === undefined) return;
+    // 初回 2 要件 × 6 観点、差分 1 要件 × 6 観点（点検の版は初回 1・差分 2、往復の版も 1・2）
+    expect(trace.catalog).toHaveLength(2 * CATALOG_FACETS.length + CATALOG_FACETS.length);
+    expect(trace.catalog.slice(0, 2 * CATALOG_FACETS.length).every((row) => row.check === 1 && row.round === 1)).toBe(true);
+    expect(trace.catalog.slice(2 * CATALOG_FACETS.length).every((row) => row.check === 2 && row.round === 2)).toBe(true);
+    // 偽の判定はすべて「決まっている」なので、開いた観点は無い
+    expect(trace.catalog.every((row) => row.disposition === "not-open")).toBe(true);
+    // 受理した答え A:Q1-1 の系統は、主の事項（洗い出しの OI-extra）の対象の要件 R-1 を親とし、それが根である
+    expect(trace.lineage).toEqual([
+      {
+        answerId: "A:Q1-1",
+        requirementId: "R:A:Q1-1",
+        parentRequirementId: "R-1",
+        rootRequirementId: "R-1",
+        depth: 1,
+      },
+    ]);
+  });
+
+  it("差分の行で opened・inherited（種類つき）・not-open が分かれる", async () => {
+    // 親 R-1 の aggregation に答え、差分の目録が子 R:A:Q1-1 の同じ観点を未指定と返す → 引き継ぐ（a）
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(INHERIT_QUESTIONS),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["aggregation"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+
+    expect(result.kind).toBe("confirmed");
+    const trace = result.catalogTrace;
+    if (trace === undefined) throw new Error("catalogTrace が無い");
+    // 初回の R-1 の aggregation は開いた
+    const opened = trace.catalog.find(
+      (row) => row.check === 1 && row.requirementId === "R-1" && row.facetId === "aggregation",
+    );
+    expect(opened?.disposition).toBe("opened");
+    // 差分の R:A:Q1-1 の aggregation は、親の観点を引き継いで開かなかった（種類 a）
+    const inherited = trace.catalog.find(
+      (row) => row.check === 2 && row.requirementId === "R:A:Q1-1" && row.facetId === "aggregation",
+    );
+    expect(inherited).toMatchObject({ disposition: "inherited", inheritKind: "a" });
+    // 差分の行は、その往復で点検した 1 要件 × 6 観点だけ
+    expect(trace.catalog.filter((row) => row.check === 2)).toHaveLength(CATALOG_FACETS.length);
+    expect(
+      trace.catalog.filter((row) => row.check === 2 && row.facetId !== "aggregation").every(
+        (row) => row.disposition === "not-open",
+      ),
+    ).toBe(true);
+  });
+
+  it("差分の目録が開いた観点は opened になり、その答えの系統は親を辿って根に届く（深さ 2）", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(questionsFor("OI-extra")),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor("OI:catalog:R:A:Q1-1:aggregation")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogAnswersFor(["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+
+    expect(result.kind).toBe("confirmed");
+    const trace = result.catalogTrace;
+    if (trace === undefined) throw new Error("catalogTrace が無い");
+    const opened = trace.catalog.find(
+      (row) => row.check === 2 && row.requirementId === "R:A:Q1-1" && row.facetId === "aggregation",
+    );
+    expect(opened?.disposition).toBe("opened");
+    // A:Q2-1 は、目録の事項（対象 R:A:Q1-1）に答えた答えである。親は R:A:Q1-1、根は R-1、深さ 2
+    expect(trace.lineage).toEqual([
+      {
+        answerId: "A:Q1-1",
+        requirementId: "R:A:Q1-1",
+        parentRequirementId: "R-1",
+        rootRequirementId: "R-1",
+        depth: 1,
+      },
+      {
+        answerId: "A:Q2-1",
+        requirementId: "R:A:Q2-1",
+        parentRequirementId: "R:A:Q1-1",
+        rootRequirementId: "R-1",
+        depth: 2,
+      },
+    ]);
+    // 行の鍵が要件 ID と観点 ID で一意である（同じ ID の行を畳んでいない）
+    expect(new Set(trace.catalog.map((row) => catalogKey(row.requirementId, row.facetId))).size).toBe(
+      new Set(trace.catalog.map((row) => `${row.check}\u0000${catalogKey(row.requirementId, row.facetId)}`)).size,
+    );
+  });
+
+  it("段の失敗で途中停止した走りも、そこまでの目録の行を持つ（系統は無い）", async () => {
+    // P1・P2 のあとの洗い出しで台本が尽きる（段の失敗）。目録はその前に終えている
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+    ]);
+    const judge = createFakeJudge({ ...catalogAnswers() });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ALL_RECOMMENDED));
+
+    expect(result.kind).toBe("stopped");
+    const trace = result.catalogTrace;
+    if (trace === undefined) throw new Error("catalogTrace が無い");
+    expect(trace.catalog).toHaveLength(2 * CATALOG_FACETS.length);
+    expect(trace.catalog.every((row) => row.check === 1 && row.round === 1)).toBe(true);
+    expect(trace.lineage).toEqual([]);
+  });
+});

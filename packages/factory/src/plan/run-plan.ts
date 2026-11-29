@@ -79,6 +79,14 @@ import {
   type InheritedFacet,
   type UnspecifiedFacet,
 } from "./catalog.js";
+import {
+  buildAnswerLineageRows,
+  buildCatalogTraceRows,
+  catalogTargetKey,
+  surfaceAnswerLineage,
+  type CatalogTrace,
+  type CatalogTraceRow,
+} from "./catalog-trace.js";
 import { runConfirm, type ConfirmProblem, type ConfirmSentenceCoverage } from "./confirm.js";
 import { alsoClosesOf, assignQuestionIds, runQuestions, type PlanQuestion, type PlanSourceClosure, type QuestionCoverageRejection } from "./questions.js";
 import {
@@ -111,6 +119,8 @@ import {
 } from "./surface-check.js";
 
 export type { PlanOpenIssueConflicts, PlanOpenIssueSource } from "./open-issues.js";
+// 系統の導出は `catalog-trace.ts` に置く（Issue #1007）。既存の import 元を変えないよう、ここからも再輸出する。
+export { surfaceAnswerLineage } from "./catalog-trace.js";
 
 /** Plan の段（記録の `stage` に使う。生成の段とは別の一覧である） */
 export const PLAN_STAGE_IDS = [
@@ -994,6 +1004,13 @@ export interface PlanResultBase {
    * 写さない**（要件・事項の本文を持つ）。
    */
   readonly unfinished?: PlanUnfinished | null;
+  /**
+   * 目録の判定の値と、答え由来の要件の系統の根の記録（Issue #1007）。**値（要件の文・問い・答え・事項の文）
+   * を持たず、ID・観点 ID・数・有限の分類だけ**である。確定・確定できない・止まったの 3 つの結果に共通で、
+   * 途中で止まった走りもそこまでの行を持つ。**`plan-record.json`・`plan-result.json` には写さない**——
+   * 呼ぶ側（`cli.ts`）が別のファイル（`plan-catalog-trace.json`）にだけ書く。
+   */
+  readonly catalogTrace?: CatalogTrace;
 }
 
 /** 依頼文で閉じた事項から作る `decisions` の ID の頭（確認の画面が「依頼文で決めたこと」を見分ける） */
@@ -1071,45 +1088,6 @@ export interface PlanAnswerClosure {
   readonly revision: number;
   readonly answerRequirementId: string | null;
   readonly closed: readonly PlanAnswerClosureIssue[];
-}
-
-/**
- * 答え `answerId` の**親**の答えの ID を、`answerClosures` から引く（Issue #938）。親は、答え
- * `answerId` の行の閉じた事項のうち、閉じ方が主（`main`）の行の対象の要件 ID が `R:Y` のときの `Y` である。
- * **1 つに決まるときだけ**返す——主の行が無い・複数・対象の要件 ID が `null`・`R:` で始まらないなら
- * `undefined`（そこで辿るのをやめる）。**値の推測はしない**（要件 ID の字面と、コードが持つ閉じた記録だけ）。
- */
-function parentAnswerOf(
-  answerId: string,
-  answerClosures: readonly PlanAnswerClosure[],
-): string | undefined {
-  const mainRows = answerClosures
-    .filter((closure) => closure.answerId === answerId)
-    .flatMap((closure) => closure.closed.filter((issue) => issue.how === "main"));
-  if (mainRows.length !== 1) return undefined;
-  const requirementId = mainRows[0]?.requirementId ?? null;
-  if (requirementId === null || !requirementId.startsWith("R:")) return undefined;
-  return requirementId.slice(2);
-}
-
-/**
- * 要件 `R:X` の、答えの**系統**（`X` 自身と、`answerClosures` から一意にたどれる祖先）を返す（Issue #938）。
- * 行の要件が `R:X` でなければ空である。循環しても止まる（同じ答えを 2 度たどらない）。
- */
-export function surfaceAnswerLineage(
-  requirementId: string,
-  answerClosures: readonly PlanAnswerClosure[],
-): readonly string[] {
-  if (!requirementId.startsWith("R:")) return [];
-  const lineage: string[] = [];
-  const seen = new Set<string>();
-  let current: string | undefined = requirementId.slice(2);
-  while (current !== undefined && !seen.has(current)) {
-    lineage.push(current);
-    seen.add(current);
-    current = parentAnswerOf(current, answerClosures);
-  }
-  return lineage;
 }
 
 /**
@@ -1872,6 +1850,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
   const surfaceTargetAttempts: PlanSurfaceTargetAttempt[] = [];
   /** 差分の洗い出しが受理した行の、前の答えとの関係の記録（値（事項の文）を含む。Issue #938） */
   const surfaceRelationTrace: PlanSurfaceRelationTrace[] = [];
+  /** 目録の点検のたびの行（判定の値と扱い。値は入れない。Issue #1007） */
+  const catalogTraceRows: CatalogTraceRow[] = [];
   /** 形の検査に落ちた試行の記録（段・点検・往復・試行と、問題の欄・符号。Issue #957） */
   const shapeRetries: PlanShapeRetryEntry[] = [];
   /** 形の検査に届いた段（届かなかった段は「未観測」として残す。Issue #957） */
@@ -2362,6 +2342,11 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       shapeRetryUnobserved: (["surface", "questions"] as const).filter((stage) => !shapeObserved.has(stage)),
       questionCoverageMisses: questionCoverageMisses.slice(),
       unfinished,
+      // 目録の判定の値と、答え由来の要件の系統（Issue #1007）。途中で止まった走りも、そこまでの行を持つ。
+      catalogTrace: {
+        catalog: catalogTraceRows.slice(),
+        lineage: buildAnswerLineageRows(answerClosures),
+      },
     };
   };
 
@@ -2540,6 +2525,19 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     );
     // 目録の門の判定を、既定の適用条件の事実として組む（Issue #408・#434。初回と差分で同じ関数）。
     recordAggregates(catalog);
+    // 初回の目録の行を残す（Issue #1007）。点検の版は初回が 1（洗い出しの記録の版と同じ数え方）、往復の版は
+    // そのときの `revision`。初回は引き継がないので、未指定の観点をすべて `opened` にする。
+    catalogTraceRows.push(
+      ...buildCatalogTraceRows({
+        targets: catalog.trace ?? [],
+        check: surfaceChecks.length + 1,
+        round: revision,
+        opened: new Set(
+          catalog.unspecified.map((facet) => catalogTargetKey(facet.requirementId, facet.facetId)),
+        ),
+        inherited: new Map(),
+      }),
+    );
     // P3 に渡す 3 つのデータを組む（Issue #419。初回と差分で同じ関数）。**ここでは決定も閉じた記録も
     // 作らない**——仮適用である。
     const catalogData: SurfaceCatalogData = buildCatalogData(catalog);
@@ -3107,6 +3105,24 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         (facet) => !inheritedSkip.has(`${facet.requirementId}\u0000${facet.facetId}`),
       );
       const diffCatalogData = buildCatalogData({ ...diffCatalog, unspecified: effectiveUnspecified });
+
+      // 差分の目録の行を残す（Issue #1007）。点検の版は、この往復の洗い出しの記録と同じ数え方
+      // （`surfaceChecks.length + 1`）。引き継いで開かなかった観点は種類を添え、開いた観点と分ける。
+      const inheritedKinds = new Map<string, InheritFacetKind>();
+      for (const { facet, diffFacet } of appliedInheritance) {
+        inheritedKinds.set(catalogTargetKey(diffFacet.requirementId, facet.facetId), facet.kind);
+      }
+      catalogTraceRows.push(
+        ...buildCatalogTraceRows({
+          targets: diffCatalog.trace ?? [],
+          check: surfaceChecks.length + 1,
+          round: revision,
+          opened: new Set(
+            effectiveUnspecified.map((facet) => catalogTargetKey(facet.requirementId, facet.facetId)),
+          ),
+          inherited: inheritedKinds,
+        }),
+      );
 
       // 引き継いだ観点の**根拠の決定**を、この往復の P3 の参照用文脈にも載せる（Issue #461・F2）。
       // 決定の実体（事項の文・値・理由）はここで組み、diff の点検が終わってから `decisions` と
