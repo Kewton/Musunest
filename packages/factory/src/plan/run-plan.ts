@@ -73,6 +73,7 @@ import {
   catalogOpenIssue,
   inheritFacetsForAnswer,
   runCatalog,
+  type CatalogRequirement,
   type CatalogResult,
   type InheritFacetKind,
   type InheritFacetMissKind,
@@ -96,7 +97,7 @@ import {
   type PlanRemaining,
   type PlanTurn,
 } from "./session.js";
-import { SURFACE_RELATIONS, SURFACE_SHOWN_ID_SOURCES, runSurface, surfaceDuplicatedAmbiguityIdsOf, surfaceReusedAmbiguityIdsOf, type PlanUnwritable, type SurfaceCatalogData, type SurfaceContext, type SurfaceContextQuestionAnswer, type SurfaceIdReuseRejection, type SurfaceOutOfScopeRef, type SurfaceRelation, type SurfaceShownIdSource, type SurfaceShownIssueIds, type SurfaceTargetAttempt, type SurfaceTargetAttemptResult } from "./surface.js";
+import { SURFACE_RELATIONS, SURFACE_SHOWN_ID_SOURCES, runSurface, surfaceDuplicatedAmbiguityIdsOf, surfaceReusedAmbiguityIdsOf, type PlanSurface, type PlanUnwritable, type SurfaceCatalogData, type SurfaceContext, type SurfaceContextQuestionAnswer, type SurfaceIdReuseRejection, type SurfaceOutOfScopeRef, type SurfaceRelation, type SurfaceShownIdSource, type SurfaceShownIssueIds, type SurfaceTargetAttempt, type SurfaceTargetAttemptResult } from "./surface.js";
 import {
   PLAN_OPEN_ISSUE_ORIGINS,
   PLAN_OPEN_ISSUE_SOURCES,
@@ -1011,6 +1012,15 @@ export interface PlanResultBase {
    * 呼ぶ側（`cli.ts`）が別のファイル（`plan-catalog-trace.json`）にだけ書く。
    */
   readonly catalogTrace?: CatalogTrace;
+  /**
+   * 差分点検が目録と洗い出しへ**渡した入力**の写し（Issue #1008）。差分点検 1 回ごとに 1 行（往復の版・
+   * 点検の版・目録へ渡した要件の一覧・洗い出しへ渡したデータ・その時点の事項の索引）。**渡した値のまま**で、
+   * 欄の名前も付け替えない——探針がそのまま段の関数へ渡すためである。**値（要件の文・問い・答え・事項の文）
+   * を含む**ので、`plan-record.json`・`plan-result.json` には写さない——呼ぶ側（`cli.ts`）が別のファイル
+   * （`plan-diff-input-trace.json`）にだけ書く。差分点検が無い走りは空の並び、途中で止まった走りはそこまで
+   * の写しを持つ。
+   */
+  readonly diffInputTrace?: readonly PlanDiffInputTrace[];
 }
 
 /** 依頼文で閉じた事項から作る `decisions` の ID の頭（確認の画面が「依頼文で決めたこと」を見分ける） */
@@ -1107,6 +1117,243 @@ export function checkSurfaceAnswerLineage(input: {
   return surfaceAnswerLineage(input.requirementId, input.answerClosures).includes(input.answerId)
     ? "passed"
     : "failed";
+}
+
+// ── 差分点検が目録と洗い出しへ渡した入力の写し（Issue #1008）──────────────────────────
+//
+// 探針の入力を作るため、差分点検が**実際に渡した値**を、渡した値のまま残す（記録だけの直し。判定と
+// LLM・判定へ送る要求は変えない）。**欄の名前を付け替えない**——探針がそのまま段の関数へ渡すためである。
+// 写しは JSON にできる値だけにする（関数・`undefined` を入れない）。**新しく作るファイル
+// `plan-diff-input-trace.json` にだけ書き、既存の記録には写さない。**
+
+/**
+ * 差分点検の入口で控えた、事項の索引の 1 行（Issue #1008）。**値（事項の文）は持たない**——ID・状態・
+ * 由来・対象の要件 ID・観点 ID だけである。コードが対応を持たない欄は `null` にする。
+ */
+export interface PlanDiffInputIssueRow {
+  /** 事項 ID */
+  readonly issueId: string;
+  /** 状態（`open`・`resolved`） */
+  readonly status: string;
+  /** 由来（有限。`unresolved`・`surface`・`catalog`・`surface-check`・`contradiction`・`inherit`） */
+  readonly origin: PlanOpenIssueOrigin;
+  /** 対象の要件 ID（コードが対応を持たなければ `null`） */
+  readonly requirementId: string | null;
+  /** 目録の観点 ID（目録の行だけ。無ければ `null`） */
+  readonly facetId: string | null;
+}
+
+/** 洗い出しへ渡したデータ一式（渡した値のまま。Issue #1008） */
+export interface PlanDiffInputSurface {
+  /** 点検の対象の一覧（`runSurface` の `list`） */
+  readonly list: RequirementList;
+  /** 目録の点検の結果（`runSurface` の `catalog`） */
+  readonly catalog: SurfaceCatalogData;
+  /** 参照用の文脈（`runSurface` の `context`。初回の経路は無いので省く） */
+  readonly context?: SurfaceContext;
+  /** 出力に許す要件 ID（`runSurface` の `targetRequirementIds`） */
+  readonly targetRequirementIds: readonly string[];
+  /** データで見せた事項 ID（`runSurface` の `shownIssueIds`） */
+  readonly shownIssueIds: SurfaceShownIssueIds;
+}
+
+/** 差分点検 1 回ごとの写し（Issue #1008） */
+export interface PlanDiffInputTrace {
+  /** 往復の版（そのときの仕様の `revision`） */
+  readonly round: number;
+  /** 点検の版（初回の目録が 1。差分で増える。洗い出しの記録の版と同じ数え方） */
+  readonly check: number;
+  /** 目録へ渡した要件の一覧（ID と文。渡した値のまま） */
+  readonly catalogRequirements: readonly CatalogRequirement[];
+  /** 洗い出しへ渡したデータ（渡した値のまま） */
+  readonly surface: PlanDiffInputSurface;
+  /** 差分点検の入口の時点の事項の索引（深い写し。後の往復で閉じても書き換わらない） */
+  readonly issues: readonly PlanDiffInputIssueRow[];
+}
+
+/**
+ * 差分点検 1 回ぶんの写しを組む（**純粋な関数**。Issue #1008）。引数は、走りの中で段へ渡した値そのもので
+ * ある——ここで組み直さない。**JSON にできる値だけ**を写し、深い写し（配列と写像を作り直す）にする。
+ */
+export function buildPlanDiffInputTrace(input: {
+  readonly round: number;
+  readonly check: number;
+  readonly catalogRequirements: readonly CatalogRequirement[];
+  readonly list: RequirementList;
+  readonly catalog: SurfaceCatalogData;
+  readonly context?: SurfaceContext;
+  readonly targetRequirementIds: readonly string[];
+  readonly shownIssueIds: SurfaceShownIssueIds;
+  readonly issues: readonly PlanDiffInputIssueRow[];
+}): PlanDiffInputTrace {
+  return {
+    round: input.round,
+    check: input.check,
+    catalogRequirements: input.catalogRequirements.map((requirement) => ({
+      id: requirement.id,
+      text: requirement.text,
+    })),
+    surface: {
+      list: copyDiffRequirementList(input.list),
+      catalog: copyDiffCatalogData(input.catalog),
+      ...(input.context === undefined ? {} : { context: copyDiffContext(input.context) }),
+      targetRequirementIds: input.targetRequirementIds.slice(),
+      shownIssueIds: copyDiffShownIssueIds(input.shownIssueIds),
+    },
+    issues: input.issues.map((row) => ({
+      issueId: row.issueId,
+      status: row.status,
+      origin: row.origin,
+      requirementId: row.requirementId,
+      facetId: row.facetId,
+    })),
+  };
+}
+
+/** 要件の一覧の深い写し（Issue #1008） */
+function copyDiffRequirementList(list: RequirementList): RequirementList {
+  return {
+    requirements: list.requirements.map((requirement) => ({
+      id: requirement.id,
+      text: requirement.text,
+      quote: requirement.quote,
+      position: { start: requirement.position.start, end: requirement.position.end },
+      ...(requirement.parts === undefined
+        ? {}
+        : {
+            parts: requirement.parts.map((part) => ({
+              id: part.id,
+              text: part.text,
+              disposition: part.disposition,
+            })),
+          }),
+    })),
+    ...(list.framing === undefined
+      ? {}
+      : {
+          framing: list.framing.map((frame) => ({
+            quote: frame.quote,
+            position: { start: frame.position.start, end: frame.position.end },
+          })),
+        }),
+    decisions: list.decisions.slice(),
+    unresolved: list.unresolved.slice(),
+    ...(list.positionCorrections === undefined ? {} : { positionCorrections: list.positionCorrections }),
+  };
+}
+
+/** 目録の点検の結果の深い写し（Issue #1008） */
+function copyDiffCatalogData(catalog: SurfaceCatalogData): SurfaceCatalogData {
+  return {
+    targets: catalog.targets.map((target) => ({
+      requirementId: target.requirementId,
+      facetId: target.facetId,
+      status: target.status,
+    })),
+    openIssues: catalog.openIssues.map((issue) => ({
+      id: issue.id,
+      requirementId: issue.requirementId,
+      facetId: issue.facetId,
+      text: issue.text,
+    })),
+    defaults: catalog.defaults.map((entry) => ({
+      issueId: entry.issueId,
+      requirementId: entry.requirementId,
+      facetId: entry.facetId,
+      value: entry.value,
+      reason: entry.reason,
+    })),
+  };
+}
+
+/** 参照用の文脈の深い写し（Issue #1008） */
+function copyDiffContext(context: SurfaceContext): SurfaceContext {
+  return {
+    requirements: context.requirements.map((requirement) => ({
+      id: requirement.id,
+      text: requirement.text,
+      origin: requirement.origin,
+    })),
+    decisions: context.decisions.map((decision) => ({
+      id: decision.id,
+      subject: decision.subject,
+      value: decision.value,
+      reason: decision.reason,
+    })),
+    acceptedUnwritable: context.acceptedUnwritable.map((entry) => ({
+      part_id: entry.part_id,
+      alternative_id: entry.alternative_id,
+      basis: {
+        doc_version: entry.basis.doc_version,
+        location: entry.basis.location,
+        constraint_id: entry.basis.constraint_id,
+      },
+    })),
+    questionsAndAnswers: context.questionsAndAnswers.map((entry) => ({
+      questionId: entry.questionId,
+      question: entry.question,
+      answerId: entry.answerId,
+      answer: entry.answer,
+    })),
+  };
+}
+
+/** データで見せた事項 ID の深い写し（Issue #1008） */
+function copyDiffShownIssueIds(shown: SurfaceShownIssueIds): SurfaceShownIssueIds {
+  return {
+    catalog: shown.catalog.slice(),
+    defaults: shown.defaults.slice(),
+    inherited: shown.inherited.slice(),
+    decisions: shown.decisions.slice(),
+    ...(shown.existing === undefined ? {} : { existing: shown.existing.slice() }),
+  };
+}
+
+/**
+ * 差分点検の**写し**から、目録の段（`runCatalog`）をそのまま呼ぶ（Issue #1008）。探針が記録した入力から
+ * 同じ要求を再現できるかを、走りと同じ組み立てで確かめるための入口である。渡す口（判定・client）は呼ぶ側が
+ * 用意する——**この関数は判定の中身を決めない**。
+ */
+export async function runDiffCatalogFromTrace(input: {
+  readonly trace: PlanDiffInputTrace;
+  readonly judge: Judge;
+  readonly source: string;
+  readonly threshold: number;
+}): Promise<CatalogResult> {
+  return runCatalog({
+    requirements: input.trace.catalogRequirements,
+    judge: input.judge,
+    source: input.source,
+    threshold: input.threshold,
+  });
+}
+
+/**
+ * 差分点検の**写し**から、洗い出しの段（`runSurface`）をそのまま呼ぶ（Issue #1008）。渡した値のまま
+ * （欄の名前も付け替えない）を `runSurface` の入力に写す。文書・client は呼ぶ側が用意する。
+ */
+export async function runDiffSurfaceFromTrace(input: {
+  readonly trace: PlanDiffInputTrace;
+  readonly documents: readonly PromptDocument[];
+  readonly gateway: CallGateway;
+}): Promise<StageOutcome<PlanSurface>> {
+  const surface = input.trace.surface;
+  const targetIds = asTargetRequirementIds(surface.targetRequirementIds);
+  return runSurface({
+    list: surface.list,
+    documents: input.documents,
+    gateway: input.gateway,
+    catalog: surface.catalog,
+    ...(surface.context === undefined ? {} : { context: surface.context }),
+    ...(targetIds === undefined ? {} : { targetRequirementIds: targetIds }),
+    shownIssueIds: surface.shownIssueIds,
+  });
+}
+
+/** 出力に許す要件 ID の並びを、`runSurface` の型（空でない並び）へ写す（空なら省く） */
+function asTargetRequirementIds(ids: readonly string[]): readonly [string, ...string[]] | undefined {
+  const [first, ...rest] = ids;
+  return first === undefined ? undefined : [first, ...rest];
 }
 
 /** 問い 1 つぶんの照合の文脈（Issue #444）。`main` は主の事項、`alsoCloses` は一緒に閉じる事項 */
@@ -1853,6 +2100,12 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
   /** 目録の点検のたびの行（判定の値と扱い。値は入れない。Issue #1007） */
   const catalogTraceRows: CatalogTraceRow[] = [];
   /**
+   * 差分点検が目録と洗い出しへ渡した入力の写し（Issue #1008）。差分点検 1 回ごとに 1 行を積む。**渡した
+   * 値のまま**で、深い写しにする（後の往復で事項の文が変わっても、写しは変わらない）。差分点検が無い走りは
+   * 空の並び、途中で止まった走りはそこまでの写しを持つ。
+   */
+  const diffInputTraceRows: PlanDiffInputTrace[] = [];
+  /**
    * 扱いを反映済みの目録の行の添字（Issue #1007）。同じ「点検の版・要件 ID・観点 ID」の行が複数ある
    * （要件 ID が重複した入力）とき、**登録 1 件につき未反映の一致行を 1 行ずつ**消費するために持つ。
    */
@@ -2103,6 +2356,23 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     }
     return openIssues.flatMap((issue) => (shown.has(issue.id) ? [] : [issue.id]));
   };
+  /**
+   * 差分点検の**入口の時点**の事項の索引を組む（Issue #1008）。事項 ID・状態・由来・対象の要件 ID・観点 ID
+   * だけを写し、値（事項の文）は入れない。コードが対応を持たない欄は `null` にする——ID の字面や文から
+   * 推測しない。**深い写し**（行と ID を作り直す）なので、後の往復で事項を閉じても索引は変わらない。
+   */
+  const diffInputIssueIndex = (): readonly PlanDiffInputIssueRow[] =>
+    openIssues.map((issue, index) => {
+      const facet = catalogIssueFacets.get(issue.id);
+      const requirementId = facet?.requirementId ?? surfaceIssueRequirements.get(issue.id);
+      return {
+        issueId: issue.id,
+        status: issue.status,
+        origin: openIssueOrigins[index] ?? openIssueSources[index] ?? "unresolved",
+        requirementId: requirementId ?? null,
+        facetId: facet?.facetId ?? null,
+      };
+    });
   /**
    * 使い回しで断った応答を、点検の版（`check`）と試行ごとに記録する（Issue #464）。記録は**値を持たない**
    * ——件数と提示元の分類だけである。断ったあとに確定・停止しても、結果の別の欄に残る。
@@ -2387,6 +2657,9 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         catalog: catalogTraceRows.slice(),
         lineage: buildAnswerLineageRows(answerClosures),
       },
+      // 差分点検が目録と洗い出しへ渡した入力の写し（Issue #1008）。差分点検が無い走りは空の並び、
+      // 途中で止まった走りはそこまでの写しを持つ。
+      diffInputTrace: diffInputTraceRows.slice(),
     };
   };
 
@@ -3054,9 +3327,13 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         requirementTextWithQuestionContext(requirement, inputsNow, openIssues);
 
       // ── 差分の目録（対象は差分だけ。Issue #434）────────────────────────
+      const diffCatalogRequirements: readonly CatalogRequirement[] = diff.map((requirement) => ({
+        id: requirement.id,
+        text: textOf(requirement),
+      }));
       const diffCatalog = await runStage("catalog", () =>
         runCatalog({
-          requirements: diff.map((requirement) => ({ id: requirement.id, text: textOf(requirement) })),
+          requirements: diffCatalogRequirements,
           judge: judgeBudget,
           source: input.source,
           threshold,
@@ -3222,6 +3499,22 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       };
       // この往復の点検の版（初回 1 に続く番号。`surfaceChecks` は初回の分だけ積んである）
       const diffCheckNumber = surfaceChecks.length + 1;
+      // 差分点検が目録と洗い出しへ**渡した入力**を、渡した値のまま写して残す（Issue #1008）。事項の索引は
+      // **ここ（差分点検の入口）の時点**で組む——後の反映で事項を閉じても、索引は深い写しのまま変わらない。
+      // 段を呼ぶ**前に**積むので、途中で止まった走りも、そこまでの写しを持つ。
+      diffInputTraceRows.push(
+        buildPlanDiffInputTrace({
+          round: revision,
+          check: diffCheckNumber,
+          catalogRequirements: diffCatalogRequirements,
+          list: diffList,
+          catalog: diffCatalogData,
+          context,
+          targetRequirementIds: diffRequirementIds,
+          shownIssueIds: diffShownIds,
+          issues: diffInputIssueIndex(),
+        }),
+      );
       // 対象外の照合と記録は、**形が正しい応答**について、制約 ID の裏付けの検査より前に済ませる
       // ——制約検査で失敗を返すときも、対象外の集合・分類・識別済みの件数を記録に残す（D1）。対象外の
       // 「書けない」の申告は、**受理済みの申告の正確な再申告だけ**を重複として除く（曖昧さは除かない。
