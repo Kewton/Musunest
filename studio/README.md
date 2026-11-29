@@ -23,6 +23,37 @@ STUDIO_PORT=4500 pnpm --filter @musunest/studio start
 `pnpm start` は `node --env-file-if-exists=../.env` で環境ファイルを読む。
 **工房のコード自身は環境ファイルを開かない。**
 
+## CommandMate の外部アプリとして開く
+
+工房を CommandMate の外部アプリの口（`http://127.0.0.1:60301/proxy/<名前>/`）の下でも開ける（Issue #994）。
+口は経路を削らずにそのまま工房へ渡し、工房の画面は静的ファイルと API を相対の経路で読むため、
+同じ束が直接開いたときと口の下で開いたときの両方で動く。
+
+CommandMate 側（所有者が画面で登録する）:
+
+| 項目 | 値 |
+|---|---|
+| 名前 | `musubi-builder` |
+| 前置き | `musubi-builder`（口は `/proxy/musubi-builder/` になる） |
+| 宛先 | `localhost:4318`（工房の既定のポート。`STUDIO_PORT` を変えたときは合わせる） |
+
+工房側は、前置きと、口の画面の Origin を環境変数で受ける。
+
+```bash
+STUDIO_BASE_PATH=/proxy/musubi-builder \
+STUDIO_ALLOWED_ORIGINS=http://127.0.0.1:60301 \
+pnpm --filter @musunest/studio start
+```
+
+| 変数 | 意味 |
+|---|---|
+| `STUDIO_BASE_PATH` | 前置き。`/` で始まり、英数字・`-`・`_`・`/` だけの経路（例 `/proxy/musubi-builder`）。この前置きで始まる要求は前置きを外して今の経路で捌く。前置きの無い要求（直接 `127.0.0.1:<port>` で開く使い方）は今までどおり通る |
+| `STUDIO_ALLOWED_ORIGINS` | POST の Origin の検査で、今の 2 つ（`http://127.0.0.1:<port>`・`http://localhost:<port>`）に加えて許す Origin。`,` 区切り。`http://127.0.0.1:<port>` か `http://localhost:<port>` の形だけ |
+
+どちらの値も形が違えば（外の host・`*`・`/` で始まらない前置き・https など）**起動を断る**。
+**2 つとも設定していなければ、今までの振る舞いのまま**である。合言葉（`x-studio-token`）・Host・
+Origin の 3 つの守りは外さない。足すのは前置きを外すことと、明示した Origin の許可だけである。
+
 ## 画面と口
 
 - `GET /` … 束ねた画面（`dist/client/index.html`）。起動ごとの合言葉を HTML に埋める
@@ -65,6 +96,8 @@ adapter も門の判定も持たず、手元の公開の入口 `infra/scripts/pu
 | `STUDIO_HOME` | 記録の置き場所（既定 `~/.musunest-studio`） |
 | `STUDIO_PORT` | listen するポート（既定 `4318`） |
 | `STUDIO_STAGING_ORIGIN` | 画面の HTML に埋める staging のオリジン（`/api/` の応答・記録・標準出力には出さない） |
+| `STUDIO_BASE_PATH` | 口の下で開くときの前置き（上の「CommandMate の外部アプリとして開く」） |
+| `STUDIO_ALLOWED_ORIGINS` | 口の画面の Origin を POST で許す（同上） |
 
 `STUDIO_HOME` がリポジトリの中を指すときは、起動を断る（`.gitignore` は触らない）。
 

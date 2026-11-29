@@ -2,7 +2,17 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFactoryRunner } from "./factory-runner.js";
-import { createToken } from "./guard.js";
+import {
+  basePathRedirect,
+  createToken,
+  headerValue,
+  isAllowedHost,
+  parseAllowedOrigins,
+  parseBasePath,
+  registerAllowedOrigins,
+  stripBasePath,
+  StudioConfigError,
+} from "./guard.js";
 import { resolveStudioHome } from "./home.js";
 import { BIND_HOST, DEFAULT_PORT, createRequestHandler, listen } from "./http.js";
 import { Jobs } from "./jobs.js";
@@ -33,6 +43,10 @@ export interface StudioAppOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** 公開の口（既定は子プロセスで publish-bundle を起こす本物。試験は偽物を差し込む） */
   readonly publisher?: StudioPublisher;
+  /** 前置き（`STUDIO_BASE_PATH` を正規化したもの。既定は前置き無し） */
+  readonly basePath?: string;
+  /** 明示して許した Origin（`STUDIO_ALLOWED_ORIGINS` を正規化したもの） */
+  readonly allowedOrigins?: readonly string[];
 }
 
 export interface StudioApp {
@@ -56,18 +70,35 @@ export function createStudioAppServer(options: StudioAppOptions): StudioApp {
     ...(options.now === undefined ? {} : { now: options.now }),
   });
   const publisher = options.publisher ?? createStudioPublisher({ home: options.home, env });
+  const basePath = options.basePath ?? "";
+  const allowedOrigins = options.allowedOrigins ?? [];
 
   let staticHandler: ((request: IncomingMessage, response: ServerResponse) => void) | null = null;
 
   const server = createServer((request, response) => {
     const address = server.address();
     const port = typeof address === "object" && address !== null ? address.port : DEFAULT_PORT;
+
+    // 前置きは、合成するここで一度だけ外す（`routes.ts` の `isApiPath` は前置きを知らない）。
+    // 前置きそのものへの到来だけは、末尾の `/` つきへ移す（移さないと、画面の相対の参照が
+    // 1 つ上の階層を指す）。移すかどうかも Host の照合の内側で決める（違う Host は今までどおり 421）。
+    const rawUrl = request.url ?? "/";
+    const redirect = basePathRedirect(request.method ?? "GET", rawUrl, basePath);
+    if (redirect !== null && isAllowedHost(headerValue(request.headers, "host"), port)) {
+      response.writeHead(302, { location: redirect, "cache-control": "no-store" });
+      response.end();
+      return;
+    }
+    request.url = stripBasePath(rawUrl, basePath);
+
     if (staticHandler === null) {
+      // ここでは前置きを外し終えているので、`basePath` は渡さない（二度外さない）。
       staticHandler = createRequestHandler({
         staticDir: options.staticDir,
         token: options.token,
         pageValues: options.pageValues ?? {},
         port,
+        allowedOrigins,
       });
     }
     const fallback = staticHandler;
@@ -85,6 +116,16 @@ export function createStudioAppServer(options: StudioAppOptions): StudioApp {
       });
   });
 
+  // `routes.ts` は合言葉とポートだけで守りの文脈を作る（この Issue の対象ファイルの外）。
+  // そのため、明示して許した Origin を**実際に listen しているポート**に結び付けて覚える。
+  // プロセス全体で 1 つにすると、同じプロセスで 2 つ目のサーバーを作ったときに 1 つ目の許可が
+  // 上書きされる（#994 のレビューで実測）。listen が済んでから、そのサーバーのポートで登録する。
+  server.on("listening", () => {
+    const address = server.address();
+    const listeningPort = typeof address === "object" && address !== null ? address.port : DEFAULT_PORT;
+    registerAllowedOrigins(listeningPort, allowedOrigins);
+  });
+
   return { server, jobs };
 }
 
@@ -98,11 +139,25 @@ export async function main(): Promise<void> {
     return;
   }
 
+  let basePath: string;
+  let allowedOrigins: readonly string[];
+  try {
+    basePath = parseBasePath(process.env.STUDIO_BASE_PATH);
+    allowedOrigins = parseAllowedOrigins(process.env.STUDIO_ALLOWED_ORIGINS);
+  } catch (error) {
+    if (!(error instanceof StudioConfigError)) throw error;
+    console.error(error.message);
+    process.exitCode = 1;
+    return;
+  }
+
   const token = createToken();
   const { server } = createStudioAppServer({
     staticDir,
     token,
     home,
+    basePath,
+    allowedOrigins,
     pageValues: {
       STUDIO_TOKEN: token,
       STUDIO_STAGING_ORIGIN: process.env.STUDIO_STAGING_ORIGIN ?? "",

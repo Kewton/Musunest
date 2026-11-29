@@ -104,6 +104,47 @@ describe("createApiClient", () => {
     expect(calls[2]?.init.body).toBe(JSON.stringify({ outcome: "build" }));
   });
 
+  it("画面の場所から相対の経路で呼ぶ（前置きの下でも同じ束が動く）", async () => {
+    const calls: RecordedCall[] = [];
+    const client = createApiClient({ token: () => "t", fetchImpl: recordingFetch(calls) });
+
+    await client.getBudget();
+    await client.startJob("依頼です");
+    expect(calls[0]?.url).toBe("/api/budget");
+    expect(calls[1]?.url).toBe("/api/jobs");
+
+    document.head.innerHTML = `<base href="/proxy/musubi-builder/" />`;
+    const prefixedCalls: RecordedCall[] = [];
+    const prefixed = createApiClient({ token: () => "t", fetchImpl: recordingFetch(prefixedCalls) });
+
+    await prefixed.getBudget();
+    await prefixed.listJobs();
+    await prefixed.startJob("依頼です");
+
+    expect(prefixedCalls[0]?.url).toBe("/proxy/musubi-builder/api/budget");
+    expect(prefixedCalls[1]?.url).toBe("/proxy/musubi-builder/api/jobs");
+    expect(prefixedCalls[2]?.url).toBe("/proxy/musubi-builder/api/jobs");
+  });
+
+  it("明示の baseUrl は境界の / 一つでつなぐ（末尾の / の有無・経路つき URL）", async () => {
+    for (const baseUrl of [
+      "https://studio.invalid",
+      "https://studio.invalid/",
+      "https://host/proxy/studio",
+      "https://host/proxy/studio/",
+    ]) {
+      const calls: RecordedCall[] = [];
+      const client = createApiClient({ baseUrl, token: () => "t", fetchImpl: recordingFetch(calls) });
+
+      await client.getBudget();
+
+      const joined = baseUrl.endsWith("/") ? `${baseUrl}api/budget` : `${baseUrl}/api/budget`;
+      expect(calls[0]?.url).toBe(joined);
+      expect(calls[0]?.url).not.toContain("invalidapi");
+      expect(calls[0]?.url).not.toContain("studioapi");
+    }
+  });
+
   it("400・409 の応答をコードつきの誤りにし、直し方を返す", async () => {
     const fetchImpl = vi.fn(async () => json({ error: "budget", message: "今日の費用の上限に達している" }, 409));
     const client = createApiClient({ token: () => "t", fetchImpl });
