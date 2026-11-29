@@ -169,12 +169,14 @@ import {
   danglingRowReferences,
   deriveCarryOver,
   deriveUnwritableClaims,
+  deriveUnwritableForWriter,
   pruneForCarryOver,
   type CarryOver,
   type CarryOverReason,
   type DeclJudgment,
   type PrunedForCarryOver,
   type SemanticJudgment,
+  type UnwritableForWriter,
 } from "./carry-over.js";
 import { identityMappings, toV1 } from "./convert.js";
 import { lostCoverage } from "./coverage.js";
@@ -605,8 +607,15 @@ interface RejectedCandidateSlot {
   readonly bundle?: TestSpecRejectedBundle;
 }
 
+/**
+ * 断った候補の出力行（`BundleRejectedCandidate` に、N-map-04 で捨てた応答の位置を足した形。Issue #980）。`bundle.ts` の
+ * `BundleRejectedCandidate` は変えず、旗 `v12.ids` の C2 の形の拒否で非空のときだけ欄を持つ（捨てた件が無い回は欄を持たない）。
+ * 書き出す欄の名前は、同じ JSON のほかの欄に合わせて snake_case にする（内部の TypeScript の名前は `droppedResponsePositions` のまま。Issue #1009）
+ */
+type BundleRejectedCandidateWithDropped = BundleRejectedCandidate & { readonly dropped_response_positions?: readonly number[] };
+
 /** 断った候補に、対象・raw・一覧の SHA-256 と、問題ごとの参照元の SHA-256 を付ける（v1 と同じ形） */
-async function toBundleRejectedCandidate(slot: RejectedCandidateSlot): Promise<BundleRejectedCandidate> {
+async function toBundleRejectedCandidate(slot: RejectedCandidateSlot): Promise<BundleRejectedCandidateWithDropped> {
   const { candidate } = slot;
   const response = jsonValue(candidate.response);
   const responseSha256 = await materialDigest(response);
@@ -629,9 +638,13 @@ async function toBundleRejectedCandidate(slot: RejectedCandidateSlot): Promise<B
   if (candidate.kind === "shape") {
     // C2 の初回の形のやり直しを落ちた要件だけの書き直しにした回は、書き直した要件と保持した要件の数を足す（ID の値は書かない。Issue #660）
     const rewrite = (candidate as MappingRejectedCandidate).rewrite;
+    // N-map-04 で捨てた応答の位置は、非空のときだけ拒否の出力行へ引き継ぐ（捨てた件が無い回は欄を持たない。Issue #980）。
+    // 書き出す欄は snake_case にする（内部の名前は camelCase のまま。Issue #1009）
+    const droppedResponsePositions = (candidate as MappingRejectedCandidate).droppedResponsePositions;
     return {
       ...head,
       ...(rewrite === undefined ? {} : { rewritten_requirements: rewrite.rewritten, kept_requirements: rewrite.kept }),
+      ...(droppedResponsePositions === undefined || droppedResponsePositions.length === 0 ? {} : { dropped_response_positions: droppedResponsePositions }),
       response,
       response_sha256: responseSha256,
       problems: candidate.problems.map((problem) => ({ ...problem, reference_sha256: responseSha256 })),
@@ -1068,7 +1081,7 @@ async function runV11a(
     (candidate: RejectedCandidate, bundle?: TestSpecRejectedBundle): void => {
       rejectedCandidates.push({ stage, operation: null, call, candidate, ...(bundle === undefined ? {} : { bundle }) });
     };
-  const rejectedCandidateRows = (): Promise<readonly BundleRejectedCandidate[]> =>
+  const rejectedCandidateRows = (): Promise<readonly BundleRejectedCandidateWithDropped[]> =>
     Promise.all(rejectedCandidates.map(toBundleRejectedCandidate));
   const acceptSlot = async <T>(value: T, stageIndex: number): Promise<MaterialSlot<T>> => ({
     value,
@@ -1705,6 +1718,8 @@ async function runV11a(
           rule: entry.rule,
           target_id: entry.targetId,
           removed_row_ids: entry.removedRowIds,
+          ...(entry.removedReasons === undefined ? {} : { removed_reasons: entry.removedReasons }),
+          ...(entry.droppedResponses === undefined ? {} : { dropped_responses: entry.droppedResponses }),
         }));
         // 旗 `v12.ids` の C3 の 2 回目は、1 回目の表と 2 回目の表・C2 が書き直した要件から再点検の部分を導き、
         // 部分の外の要件は 1 回目の判定を保つ（Issue #805）。部分が 0 件でも合成は完全になる
@@ -1980,6 +1995,22 @@ async function runV11a(
      */
     const requiredValidationsFor = (suite: TestSuite): { readonly requiredValidations?: readonly RequiredValidation[] } =>
       flags.ids ? { requiredValidations: requiredValidationsOf(table, suite, testSpec.observes) } : {};
+    /**
+     * 旗 `v12.ids` の走りだけ、その時点の持ち越しと採用した表から「書けないと判断した要件」を導く（Issue #976）。
+     * 条件は申告の了承済みでない側と同じ。0 件なら欄を渡さない（今の要求とバイト列で同じ）。初回・作り直し・段の走りの
+     * B1 が同じ関数を使う
+     */
+    const unwritableForWriter = (current: CarryOver): { readonly unwritable?: readonly UnwritableForWriter[] } => {
+      if (!flags.ids) return {};
+      const found = deriveUnwritableForWriter({
+        table,
+        documents: input.documents,
+        entries: current.entries,
+        excludedRowIds: current.excludedRowIds,
+        acceptedParts,
+      });
+      return found.length === 0 ? {} : { unwritable: found };
+    };
     // 初回の B1 の時点の有効な組（残る要件の試験。棄却はまだ無い）
     const remainingNow = new Set(carry.remainingRequirementIds);
     const written = await runStageOk("write", () =>
@@ -1992,6 +2023,7 @@ async function runV11a(
         gateway: gateway.forStage("write"),
         ...withLedger,
         ...requiredValidationsFor({ tests: testSpec.suite.tests.filter((test) => remainingNow.has(test.target.requirementId)) }),
+        ...unwritableForWriter(carry),
       }),
     );
 
@@ -2538,6 +2570,7 @@ async function runV11a(
               ...withLedger,
               rewrite: { failures },
               ...requiredValidationsFor(contextNow().suite),
+              ...unwritableForWriter(carry),
             }),
           );
           await consider(
