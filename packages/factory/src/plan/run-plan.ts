@@ -1177,13 +1177,28 @@ export interface PlanDiffInputRecheckClaim {
 }
 
 /**
+ * 差分点検の入口の時点の、**再申告除外の判定に要る要件の写し**（**JSON にできる値だけ**。Issue #1008）。
+ * `isAcceptedUnwritableDuplicate` と `diffChangeKey` が読む欄だけを持つ——`id`・要件の文・部分・変更の情報
+ * である。**`origin.quote`（原文の引用）は写さない**——要件 1 件が依頼全体を引用することがあり、依頼文を
+ * 新しいファイルへ持ち込むためである（`origin` と `kind` は再申告除外の判定に使わない）。
+ */
+export interface PlanDiffInputRecheckRequirement {
+  readonly id: string;
+  /** 要件の文（`snapshot.requirementText` と照らす） */
+  readonly text: string;
+  readonly parts: readonly PlanPart[];
+  /** 変更の情報（`diffChangeKey` と照らす。無ければ省く） */
+  readonly change?: PlanChange;
+}
+
+/**
  * 差分点検の入口の時点の、**再申告除外の判定材料**（**JSON にできる値だけ**。Issue #1008）。実走の
  * `dropClaim`（`isAcceptedUnwritableDuplicate`）を、写しから同じように組み立てるために持つ。値（要件の
- * 文・部分の文）を含むが、**新しいファイルにだけ書く**。
+ * 文・部分の文）を含むが、**新しいファイルにだけ書く**。**原文の引用（`origin.quote`）と依頼文は写さない。**
  */
 export interface PlanDiffInputRecheck {
-  /** 差分点検の入口の時点の全要件（受理済みの再申告の判定に使う） */
-  readonly requirements: readonly PlanRequirement[];
+  /** 差分点検の入口の時点の全要件（再申告の判定に要る欄だけ） */
+  readonly requirements: readonly PlanDiffInputRecheckRequirement[];
   /** その時点の了承除外 */
   readonly acceptedUnwritable: readonly PlanAcceptedUnwritable[];
   /** 受理した申告の控え */
@@ -1270,7 +1285,7 @@ export function withPlanDiffInputSurface(
 /** 再申告除外の判定材料の深い写し（**JSON にできる値だけ**。Issue #1008） */
 function copyDiffRecheck(recheck: PlanDiffInputRecheck): PlanDiffInputRecheck {
   return {
-    requirements: recheck.requirements.map(copyDiffPlanRequirement),
+    requirements: recheck.requirements.map((requirement) => narrowDiffRequirementFields(requirement)),
     acceptedUnwritable: recheck.acceptedUnwritable.map(copyDiffAcceptedUnwritable),
     snapshots: recheck.snapshots.map((snapshot) => ({
       requirementId: snapshot.requirementId,
@@ -1288,14 +1303,26 @@ function copyDiffRecheck(recheck: PlanDiffInputRecheck): PlanDiffInputRecheck {
   };
 }
 
-/** 要件の深い写し（任意の欄を `undefined` のまま持たない。Issue #1008） */
-function copyDiffPlanRequirement(requirement: PlanRequirement): PlanRequirement {
+/**
+ * 要件から再申告除外の判定に要る欄だけを取り出す（Issue #1008）。**`origin` と `kind` は写さない**——
+ * 再申告除外の判定に使わず、`origin.quote` が依頼文を持ち込むためである。`undefined` の欄は持たない。
+ */
+function narrowDiffRequirementFields(requirement: {
+  readonly id: string;
+  readonly text: string;
+  readonly parts: readonly PlanPart[];
+  readonly change?: PlanChange;
+}): PlanDiffInputRecheckRequirement {
   const change = requirement.change;
   return {
     id: requirement.id,
     text: requirement.text,
-    kind: requirement.kind,
-    origin: { input_id: requirement.origin.input_id, quote: requirement.origin.quote },
+    parts: requirement.parts.map((part) => ({
+      id: part.id,
+      text: part.text,
+      disposition: part.disposition,
+      ...(part.alternative_id === undefined ? {} : { alternative_id: part.alternative_id }),
+    })),
     ...(change === undefined
       ? {}
       : {
@@ -1305,12 +1332,6 @@ function copyDiffPlanRequirement(requirement: PlanRequirement): PlanRequirement 
             answer_id: change.answer_id,
           },
         }),
-    parts: requirement.parts.map((part) => ({
-      id: part.id,
-      text: part.text,
-      disposition: part.disposition,
-      ...(part.alternative_id === undefined ? {} : { alternative_id: part.alternative_id }),
-    })),
   };
 }
 
@@ -1474,9 +1495,19 @@ export async function runDiffSurfaceFromTrace(input: {
 
 /**
  * 再申告除外の判定材料（JSON にできる値だけ）から、実走と同じ `dropClaim` を組み立てる（Issue #1008）。
- * **純粋な関数 `isAcceptedUnwritableDuplicate` をそのまま使う**——写しの中の値だけで判定する。
+ * **純粋な関数 `isAcceptedUnwritableDuplicate` をそのまま使う**——写しの中の値だけで判定する。写しには
+ * `origin`・`kind` が無い（依頼文を持ち込まないため）ので、判定に使わない欄は空の値で補う。
  */
 function acceptedDuplicateClaimOf(recheck: PlanDiffInputRecheck): (claim: PlanUnwritable) => boolean {
+  const requirements: readonly PlanRequirement[] = recheck.requirements.map((requirement) => ({
+    id: requirement.id,
+    text: requirement.text,
+    // 判定に使わない欄。`origin` の引用は空にする（依頼文を写しへ持ち込まない）
+    kind: "existence",
+    origin: { input_id: "", quote: "" },
+    ...(requirement.change === undefined ? {} : { change: requirement.change }),
+    parts: requirement.parts,
+  }));
   const snapshots: readonly AcceptedClaimSnapshot[] = recheck.snapshots.map((snapshot) => ({
     ...snapshot,
     changeKey: snapshot.changeKey === null ? undefined : snapshot.changeKey,
@@ -1484,7 +1515,7 @@ function acceptedDuplicateClaimOf(recheck: PlanDiffInputRecheck): (claim: PlanUn
   return (claim: PlanUnwritable): boolean =>
     isAcceptedUnwritableDuplicate({
       claim,
-      requirements: recheck.requirements,
+      requirements,
       acceptedUnwritable: recheck.acceptedUnwritable,
       snapshots,
       docVersion: recheck.docVersion,

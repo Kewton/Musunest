@@ -10443,6 +10443,49 @@ describe("差分点検が目録と洗い出しへ渡した入力を、別の記�
     }
   });
 
+  it("要件が依頼全体を引用していても、依頼全文は写しに現れない（再申告除外の材料から origin.quote を除く）", async () => {
+    // R-1 の引用を**依頼全文**にする（要件 1 件が依頼全体を引用する台本）。前の実装は再申告除外の材料に
+    // 全要件の origin.quote を写していたので、依頼全文が新しいファイルに入っていた（codex の実測）。
+    const wholeQuoteList = {
+      requirements: [
+        { id: "R-1", text: "タスクを記録できる", quote: SOURCE_TEXT, position: { start: 0, end: SOURCE_TEXT.length } },
+        { id: "R-2", text: "件数を合計できる", quote: "件数を合計する", position: { start: 9, end: 16 } },
+      ],
+      decisions: ["記録の形は 1 行とした"],
+      unresolved: [],
+    };
+    const recording = createRecordingClient([
+      structured(wholeQuoteList),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_MIX),
+      structured(ROUND_1_QUESTION),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(ROUND_2_QUESTION),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const result = await runPlan(makePlanInput(recording.client, diffTraceTwoRoundsJudge(), ANSWER_FIRST_EACH_ROUND));
+    expect(result.kind).toBe("confirmed");
+    const trace = result.diffInputTrace ?? [];
+    expect(trace.length).toBeGreaterThan(0);
+
+    // 再申告除外の材料に、全要件が入る（R-1 を含む）——ただし origin.quote は写さない
+    const recheckRequirements = trace.flatMap((entry) => entry.recheck.requirements);
+    expect(recheckRequirements.some((requirement) => requirement.id === "R-1")).toBe(true);
+    for (const requirement of recheckRequirements) {
+      expect(requirement).not.toHaveProperty("origin");
+      expect(requirement).not.toHaveProperty("kind");
+    }
+    // **依頼全文（R-1 の引用）は、写しのどこにも現れない**
+    const traceText = JSON.stringify(trace);
+    expect(traceText).not.toContain(SOURCE_TEXT);
+    // 再申告除外の材料には、原引用（`quote`）の欄そのものが無い
+    expect(JSON.stringify(recheckRequirements)).not.toContain('"quote"');
+    // 再申告除外の判定に要る欄（ID・要件の文・部分・変更）は残る
+    const r1 = recheckRequirements.find((requirement) => requirement.id === "R-1");
+    expect(r1?.text).toBe("タスクを記録できる");
+    expect(Array.isArray(r1?.parts)).toBe(true);
+  });
+
   it("差分の目録で止まった走りでも、写しの行・目録の入力・索引は残り、洗い出しの入力は無い", async () => {
     // 差分の目録の判定の直前に、呼び出しの上限で止まる（差分の目録へ要件一覧を渡した後、洗い出しの直前）。
     // 目録へ渡す要件の一覧と入口の事項索引・再申告除外の材料は、**目録を呼ぶ前**に写してあるので残る。
