@@ -8,6 +8,9 @@
 - リクエスト経路は **TypeScript のみ**
 - Cloudflare 固有APIは adapter 層に閉じ込める（`packages/app-do` を除く）
 - **CommandAgent のコードをこのリポジトリに持ち込まない。** CommandAgent との接点は headless契約 と `pins/` のみ
+  - 例外の 1 本（2026-11-23 所有者が決定。#987）：手元の工房（`studio/`）は、所有者の手元にある musubi-ca-pack の CLI
+    （`bin/build.mjs`・`bin/verify-install.mjs`・`bin/run.mjs`・`bin/check-result.mjs`。出力 `musubi-ca-pack/result/v3`）を
+    子プロセスとして呼んでよい。pack のコードは持ち込まず、場所は環境変数で受ける。配らない
 - **プロダクト内の工場（宣言だけを作る）は持ってよい**（2026-10-09 所有者が決定。工場は 2 つ・契約は 1 つ。#273）。ただし次の 3 つを守る
   1. CommandAgent と同じ納品物の形で出し、門（照合・受け入れ・静的チェック。`packages/control-plane` の bundle-publish）を必ず通す。**工場どうしの近道を作らない**
   2. LLM の呼び出しは adapter 層に閉じ込める（モデルを入れ替えられるようにする）
@@ -107,11 +110,11 @@ sdk・spec-engine・app-do・connector → appspec-schema
 ## 開発の進め方（Issue ごとの並列開発。2026-09-16 所有者が決定）
 
 - **1 Issue = 1 worker。Issue ごとに並列で進める。**
-- 体制は次の 4 層である。**窓口は main の Claude、ワーカーの管理は main の Command Code** と分ける。
+- 体制は次の 4 層である。**窓口は main の Claude（instance `claude-4`）、ワーカーの管理は main の Command Code** と分ける（CommandMate の役割は下の「チーム」の節）。
 
 ```
 人
-└─ main の Claude（worktree musubi / instance claude）      ← 窓口。開発を推進する
+└─ main の Claude（worktree musubi / instance claude-4）    ← 窓口。開発を推進する
    └─ main の Command Code（worktree musubi / instance command-code）  ← ワーカーの管理（cmate-orchestrate）
       ├─ feat/<issue> の Command Code   ← ワーカー（1 Issue に 1 人）
       ├─ feat/<issue> の Command Code
@@ -167,7 +170,7 @@ sdk・spec-engine・app-do・connector → appspec-schema
     commandmate auto-yes <worktree-id> --enable --instance command-code --duration 8h
     ```
 
-    **`--instance` も必ず付ける**（付けないと worktree の既定インスタンス＝窓口自身に効く）
+    **`--instance` も必ず付ける**（付けないと worktree の既定インスタンス `claude` に効く）
   - **`--duration` を付けても、送る前の確認はやめない。** `commandmate sync` が worktree ごとの設定を
     初期化する（2026-09-20 に `cliToolId` で実証。#118）。**期限とは別の経路なので、`--duration` では防げない**
   - auto-yes が効くのは**ワーカーのプロンプトだけ**である。**merge は別のゲート**で、auto-yes では決まらない（merge runner を使うときは `--approve` が無ければ何も mutate しない）
@@ -191,6 +194,29 @@ sdk・spec-engine・app-do・connector → appspec-schema
   推論された依存が宣言依存と閉路を作って plan 自体が出なくなる
 - **`## 完了条件`**（機械で判定できる受入条件）を必ず書く
 - 人がやる Issue には `human-only` ラベルを付け、**dispatch の対象から外す**
+
+## チーム（CommandMate の役割。2026-11-21 所有者が決定。#981）
+
+上の 4 層の体制を、CommandMate の役割（`commandmate roles`）で次のように割り当てる。役割は起動したときに渡る文で、権限ではない。役割の文は CommandMate のサーバにあり（`commandmate roles show <名前>`）、直すのは人である。
+
+| 役割 | instance（worktree `musubi`） | CLI | 話す相手 | 4 層での名前 |
+|---|---|---|---|---|
+| PM | `claude-4` | Claude Code | 人・開発リーダー | 窓口 |
+| 開発リーダー | `command-code` | Command Code | PM・ワーカー・レビュー役 | 管理 |
+| ワーカー | Issue ごとの worktree の `command-code`（このリポジトリの既定の役割 `worker`） | Command Code | 開発リーダー | ワーカー |
+| レビュー役 | `codex` | Codex | 開発リーダー | ワーカーの差分を読む |
+| 審判 | `claude-2` | Claude Code | PM | wave の統合候補の独立レビューと、Issue ごとの GO/NO-GO |
+
+- 起動したら `commandmate whoami` を流し、表で自分の役割を 1 行で言う。表に無ければそう言って止まる（`claude`・`claude-3` は役割を持たない）
+- 人は PM とだけ話す。PM はワーカーへ送らない。開発リーダーは人に直接聞かない。質問と了承は PM を通す
+- チームのセッションへ送るときは `--role` を付ける（例 `commandmate send musubi "…" --instance command-code --role dev-lead`）。exit 32 は違う役割で起動しているという意味で、送られていない。止めて人に返す
+- Auto Yes・merge・scope の扱いは上の「開発の進め方」に従う。CommandMate の手引き team-setup の「Auto Yes を使わない」「merge は人だけ」は、このリポジトリでは採らない
+- auto-yes が答えない質問で止まったセッションには、人が画面で答える。開発リーダーが `respond` で答えられない質問は、`tmux send-keys` で答えず、止めて PM へ返す
+- Antigravity（agy）には、どのエージェントも送らない。auto-yes も入れない
+- PM の依頼には 5 つを必ず書く：Issue／人が了承したこと（変えてよいファイル・commit してよいか）／merge してよい範囲（「統合 branch まで・main は人」のように毎回書く）／止まる条件／最後の行（`DONE: <要約>` か `STOP: <理由>`）。6 欄（`docs/parallel-development.md` §1）の中に書く
+- 開発リーダーの報告の最後の行は `DONE:` か `STOP:`。どちらも無ければ途中かもしれないとして扱う
+- PM が人へ出す報告の 1 行目は、人がすることがあるかどうか（「今お願いすることはありません」か「判断が N 件待っています」）。続けて判断ごとに選択肢を書き、推奨を先に置く
+- 1 つの wave（統合 branch）は 1 つの Milestone の中に収める。審判は wave ごとに統合候補を、Milestone の終わりに main を、Issue ごとの完了条件と照らして GO/NO-GO を出す。Milestone を閉じるのは人で、閉じたら PM が tag `milestone/<番号>` を打つ（`v*` は使わない。`workspace/mvp/roadmap.md` §8.3）
 
 ## 記憶の書き場所（2026-11-18。#968）
 

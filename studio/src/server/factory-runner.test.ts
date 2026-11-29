@@ -84,6 +84,31 @@ describe("子に渡す環境", () => {
     expect(env["CLOUDFLARE_API_TOKEN"]).toBeUndefined();
     expect(env["CLOUDFLARE_ACCOUNT_ID"]).toBeUndefined();
   });
+
+  it("pack の接点の 5 つだけを足し、Cloudflare の変数は渡さない", () => {
+    const env = factoryChildEnv({
+      STUDIO_BUILD_ARM: "ca-pack",
+      MUSUBI_PACK_ROOT: "/pack",
+      MUSUBI_PACK_NODE: "/node",
+      MUSUBI_PACK_COMMANDAGENT: "/commandagent",
+      MUSUBI_PACK_MUSUNEST: "/musunest",
+      CLOUDFLARE_API_TOKEN: "cf-token",
+      CF_ACCOUNT_ID: "cf-account",
+    });
+
+    for (const key of [
+      "STUDIO_BUILD_ARM",
+      "MUSUBI_PACK_ROOT",
+      "MUSUBI_PACK_NODE",
+      "MUSUBI_PACK_COMMANDAGENT",
+      "MUSUBI_PACK_MUSUNEST",
+    ]) {
+      expect(env[key]).toBeDefined();
+      expect(FACTORY_CHILD_ENV_KEYS).toContain(key);
+    }
+    expect(env["CLOUDFLARE_API_TOKEN"]).toBeUndefined();
+    expect(env["CF_ACCOUNT_ID"]).toBeUndefined();
+  });
 });
 
 describe("工場の走らせる役", () => {
@@ -290,5 +315,42 @@ describe("子の止まり方をジョブに写す（Issue #886）", () => {
     expect(planFailure.view?.state).toBe("failed");
     expect(planFailure.view?.stopReason).toBe("factory-failure");
     expect(planFailure.view?.stopReasonLabel).toBe("工場の失敗");
+  });
+
+  it("Plan の段の失敗も、理由のコードを記録に残す", () => {
+    const { stored } = runOutcome({
+      kind: "stopped",
+      reason: "factory-failure",
+      spentUsd: 0.6,
+      codes: ["open_critical"],
+    });
+
+    expect(stored?.stopReasonCodes).toEqual(["open_critical"]);
+  });
+
+  it("pack の失敗の理由のコードを、ジョブの記録に残す（理由の文字列は今のまま）", () => {
+    const { view, stored } = runOutcome({
+      kind: "failed",
+      reason: "internal-fail",
+      codes: ["stage.not-sealed"],
+      spentUsd: 0.6,
+    });
+
+    expect(view?.state).toBe("failed");
+    expect(view?.stopReason).toBe("factory-failure");
+    expect(view?.note).toBe("internal-fail: stage.not-sealed");
+    expect(stored?.stopReasonCodes).toEqual(["stage.not-sealed"]);
+  });
+
+  it("pack の取り消しは、理由のコード cancelled を記録に残す", () => {
+    const { view, stored } = runOutcome({
+      kind: "failed",
+      reason: "cancelled",
+      codes: ["cancelled"],
+      spentUsd: 0.4,
+    });
+
+    expect(view?.state).toBe("failed");
+    expect(stored?.stopReasonCodes).toEqual(["cancelled"]);
   });
 });

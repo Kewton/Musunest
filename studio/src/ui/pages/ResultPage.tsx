@@ -6,6 +6,18 @@ import type { JobView, PublishRecord } from "../../shared/api";
 import { PartialReview } from "../components/PartialReview";
 import { PublishPanel } from "../components/PublishPanel";
 
+/**
+ * こちらの処理が途中で失敗した分類（Issue #996）。`server/view.ts` の
+ * `CONFIRM_CATEGORY_LABELS[0]` と同じ文。`view.ts` は Node の組み込みを使うので画面からは読めない。
+ */
+const OUR_FAILURE_CATEGORY = "こちらの処理が途中で失敗しました";
+
+/**
+ * こちらの処理の失敗では依頼を直す必要がないので、ボタンも直しを促さない（Issue #996）。
+ * このボタンがすることは、元の依頼を入力欄へ戻して依頼の画面を開くこと。
+ */
+const OUR_FAILURE_RETRY_LABEL = "同じ依頼を開く";
+
 export interface ResultPageProps {
   readonly job: JobView;
   readonly publish?: PublishRecord | null;
@@ -37,11 +49,18 @@ export function ResultPage({
 
   if (result === null) {
     if (job.stopReason === "cannot-confirm") {
+      const category = job.stopReasonCategory ?? "理由を分類できませんでした";
+      // こちらの処理の失敗は依頼と無関係なので、依頼を書き足させない（Issue #996）。
+      const ourFailure = category === OUR_FAILURE_CATEGORY;
+      const advice = ourFailure
+        ? "依頼を直す必要はありません。もう一度お試しください。"
+        : "決めてほしいことを依頼に書き足すと、固めやすくなります。";
       return (
         <TerminalPage
           job={job}
           title={job.stopReasonLabel ?? "要件を固めきれませんでした"}
-          reason={`${job.stopReasonCategory ?? "理由を分類できませんでした"} 決めてほしいことを依頼に書き足すと、固めやすくなります。`}
+          reason={`${category} ${advice}`}
+          {...(ourFailure ? { retryLabel: OUR_FAILURE_RETRY_LABEL } : {})}
           error={error}
           onRetry={onRetry}
         />
@@ -105,13 +124,19 @@ export function ResultPage({
     );
   }
 
+  // manifest の無い結果（pack の Build）は門の束ではないので公開できない（Issue #992）。
+  // 欄の無い古い記録は、今までどおり公開できるものとして扱う。
+  const publishable = job.publishable ?? true;
+
   return (
     <section className="page" aria-labelledby="result-title">
       <div className="page__head">
         <h2 className="page__title" id="result-title">
           {result.verdictLabel}
         </h2>
-        <p className="page__lead">作ったものを staging へ公開できます。</p>
+        <p className="page__lead">
+          {publishable ? "作ったものを staging へ公開できます。" : "この結果は公開の対象ではありません"}
+        </p>
       </div>
 
       {result.content.length === 0 ? null : (
@@ -122,14 +147,16 @@ export function ResultPage({
         </ul>
       )}
 
-      <PublishPanel
-        publish={publish}
-        publishing={publishing}
-        error={error}
-        origin={origin}
-        onPublish={onPublish}
-        label="公開する"
-      />
+      {publishable ? (
+        <PublishPanel
+          publish={publish}
+          publishing={publishing}
+          error={error}
+          origin={origin}
+          onPublish={onPublish}
+          label="公開する"
+        />
+      ) : null}
     </section>
   );
 }
@@ -146,11 +173,15 @@ interface TerminalPageProps {
   readonly job: JobView;
   readonly title: string;
   readonly reason: string;
+  /** やり直しのボタンの文言（Issue #996。渡さなければ今までどおり） */
+  readonly retryLabel?: string;
   readonly error: string | null;
   readonly onRetry: () => void;
 }
 
-function TerminalPage({ job, title, reason, error, onRetry }: TerminalPageProps) {
+const DEFAULT_RETRY_LABEL = "依頼を直してやり直す";
+
+function TerminalPage({ job, title, reason, retryLabel = DEFAULT_RETRY_LABEL, error, onRetry }: TerminalPageProps) {
   return (
     <section className="page" aria-labelledby="result-title">
       <div className="page__head">
@@ -173,7 +204,7 @@ function TerminalPage({ job, title, reason, error, onRetry }: TerminalPageProps)
 
       <div className="page__actions">
         <button type="button" className="button button--primary" onClick={onRetry}>
-          依頼を直してやり直す
+          {retryLabel}
         </button>
       </div>
     </section>

@@ -2333,7 +2333,8 @@ describe("差分点検でも、受理・未点検・途中停止の記録を pla
       ...catalogAnswers(),
       ...coverAnswers(["A:Q1-1", "A:Q1-2", "A:Q1-3"]),
       [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      // 裏付けが「書いていない」→ 落とし先（Luna）が無いので未点検
+      // 裏付けが「書いていない」→ 再点検へ回す。落とし先（Luna）の問いには答えが無いので、
+      // 再点検の呼び出しは例外で返る（Issue #995：符号を judge-call-failed にする）
       [surfaceSupportQuestionName(0)]: choice("not-stated", 0.9),
     });
     const dir = `${directory}/diff-unchecked`;
@@ -2363,9 +2364,11 @@ describe("差分点検でも、受理・未点検・途中停止の記録を pla
     expect(record.outcome).toBe("cannot-confirm");
     expect(record.surface_check.unchecked).toBe(1);
     expect(record.surface_check.accepted).toBe(0);
-    // 差分点検は 2 回目の点検（初回は申告 0 件）なので、点検の番号は 2
+    // 差分点検は 2 回目の点検（初回は申告 0 件）なので、点検の番号は 2。
+    // 再点検の呼び出しが（申告ごとの聞き直しでも）例外で返ったので、符号は判定の「不明」と分けた
+    // judge-call-failed（Issue #995）
     expect(record.cannot_confirm).toEqual([
-      { source: "surface-check", code: "unknown", path: "unwritable[0]", check: 2 },
+      { source: "surface-check", code: "judge-call-failed", path: "unwritable[0]", check: 2 },
     ]);
   });
 

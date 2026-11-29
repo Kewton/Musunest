@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { PLAN_TABLE_OUTCOMES, planBuildTables, ABSENT_REASONS, ACCEPTANCE_STATUSES, CATALOG_FACET_IDS, CONDITIONS_SCHEMAS, DEFAULT_SET_PATH, EVAL_SET_SCHEMA, JUDGEMENTS, PLAN_SCRIPT_SCHEMA, PLAN_SPEC_SCHEMA, SCORING_FILES, SCRIPT_MODE, SCRIPT_RUN_STATUSES, UNVERIFIED_SOURCES, VERDICT_UNEVALUATED, WRONG_ACCEPTANCE_EVALUATION, acceptanceMatcher, anonymize, applyScript, observedExclusions, fingerprintDir, judgeDisposition, loadEvalSet, loadPlan, loadScript, planTexts, questionFacets, readAcceptance, reconcile, scoringFingerprint, scriptSummary, scriptsFingerprint, sha256, validatePlanShape, validatePlanned, validateScript } from "./score-agent.mjs";
 import { BUILD_RECORD_PATH, ENVELOPE_REASONS, checkPlanResult, EXIT_CLASSES, PLAN_ONLY_RESULT_SCHEMA, PLAN_RESULT_PATH, SCRIPT_MATCH_STATES, evaluationOf, frozenProblem, stat4 } from "./score-agent.mjs";
+import { PLAN_DIAGNOSIS_CODES } from "./score-agent.mjs";
 import { DEFAULT_ALLOWED, finalVerdict, scoreClaims } from "../score-claims.mjs";
 import { loadDef, score } from "../engine.mjs";
 
@@ -6188,4 +6189,13 @@ test("#876 r1 v2: --set の採点は 10 本を全充足し、分母は全体 76�
     assert.equal(rowOf(failed, "P8-r1").claims.false_claims.length, 1);
     startsWith(failed.fulfillment.v2.all, "68/76（");
   });
+});
+
+test("確定できない理由の符号の既知の一覧は、工場の PLAN_DIAGNOSIS_CODES と同じ集合（#1003。工場が符号を足したらここで気づく）", async () => {
+  // packages/factory の dist から読む（先に pnpm build）。一覧に無い符号は止まり方の分類で unknown に写り、判定が答えた「不明」と混ざる
+  const plan = await import(pathToFileURL(join(repo, "packages/factory/dist/plan/run-plan.js")).href);
+  assert.deepEqual([...PLAN_DIAGNOSIS_CODES].sort(), [...plan.PLAN_DIAGNOSIS_CODES].sort());
+  assert.equal(new Set(PLAN_DIAGNOSIS_CODES).size, PLAN_DIAGNOSIS_CODES.length);
+  // #995 の呼び出しの失敗と #887 の事項 ID の重複は、unknown と別の符号として数える
+  for (const code of ["judge-call-failed", "issue-id-duplicated"]) assert.ok(PLAN_DIAGNOSIS_CODES.includes(code), code);
 });

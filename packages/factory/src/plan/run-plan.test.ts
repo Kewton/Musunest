@@ -15,6 +15,7 @@ import { buildPlanCliRecord, createPlanTranscript, planStopReasonLine } from "..
 import { createFakeJudge } from "../judge-fake.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "../judge.js";
 import { createJevJudge, type JevFetch } from "../judge-jev.js";
+import { JudgeBudgetExceededError } from "../judge-budget.js";
 import { OpenAiAdapterError } from "../openai.js";
 import { AGENT_LIMITS } from "../limits.js";
 import type {
@@ -3379,6 +3380,174 @@ describe("判定も、生成と共有する締切・総呼び出し数の門を�
     if (result.kind !== "cannot-confirm") return;
     expect(result.surfaceCheck.accepted).toBe(0);
     expect(result.reasons).toEqual([{ source: "surface-check", code: "unknown", path: "unwritable[0]", check: 1 }]);
+  });
+});
+
+// ── Issue #995：再点検の呼び出しが例外で返ったら、申告ごとに 1 回聞き直し、なお失敗すれば
+//    judge-call-failed で止まる ──────────────────────────────────────────────────
+
+describe("再点検の呼び出しの失敗を、judge-call-failed で止める（Issue #995）", () => {
+  /** 仕分けが確信度不明で再点検へ回る 1 件の申告を持つ P3 の出力 */
+  const ONE_PENDING = {
+    ambiguities: [],
+    unwritable: [
+      { id: "U-0", requirementId: "R-1", part: "部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+    ],
+  };
+
+  it("再点検の束も聞き直しも例外なら、cannot-confirm の理由に judge-call-failed が載る（unknown と混ぜない）", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(ONE_PENDING),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole"),
+    });
+    let lunaCalls = 0;
+    const recheckJudge: Judge = {
+      async judge() {
+        lunaCalls += 1;
+        throw new Error("落とし先が失敗した");
+      },
+    };
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE, { recheckJudge }));
+
+    expect(result.kind).toBe("cannot-confirm");
+    if (result.kind !== "cannot-confirm") return;
+    // 理由の符号は新しい符号そのもの（`planDiagnosisCode` が `other` に落とさない）
+    expect(result.reasons).toEqual([
+      { source: "surface-check", code: "judge-call-failed", path: "unwritable[0]", check: 1 },
+    ]);
+    // 段は走って止まってはいない（判定の失敗は段の失敗にしない）。P4 へは進まない
+    expect(result.stages.some((stage) => stage.stage === "surface-check")).toBe(true);
+    expect(result.surfaceCheck.unchecked).toBe(1);
+    expect(result.surfaceCheck.accepted).toBe(0);
+    // 束 1 回 + 申告ごとの聞き直し（申告 1 件なので 1 回）
+    expect(lunaCalls).toBe(2);
+  });
+
+  it("束が例外でも聞き直しで答えが返れば、受理して確定まで進む（一時的な失敗で止めない）", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(ONE_PENDING),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole"),
+    });
+    let lunaCalls = 0;
+    const recheckJudge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        lunaCalls += 1;
+        if (lunaCalls === 1) throw new Error("束の失敗");
+        return createFakeJudge(
+          {
+            [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+            [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
+          },
+          { model: "fake-luna" },
+        ).judge(request);
+      },
+    };
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ALL_RECOMMENDED, { recheckJudge }));
+
+    // 受理して了承除外に加わる（申告の失敗で止めない）
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    expect(result.surfaceCheck.accepted).toBe(1);
+    expect(result.surfaceCheck.unchecked).toBe(0);
+    expect(lunaCalls).toBe(2);
+  });
+
+  it("束が例外で返らないなら、聞き直さず今までどおり 1 回だけ呼ぶ", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(ONE_PENDING),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole"),
+    });
+    let lunaCalls = 0;
+    const recheckJudge = createFakeJudge({
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
+    });
+    const counting: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        lunaCalls += 1;
+        return recheckJudge.judge(request);
+      },
+    };
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ALL_RECOMMENDED, { recheckJudge: counting }));
+
+    expect(result.kind).toBe("confirmed");
+    expect(lunaCalls).toBe(1);
+  });
+
+  it("個別の聞き直しの途中で予算が尽きても、1 件目に得た judge-call-failed がジョブの診断に残る", async () => {
+    // 申告 2 件。束は例外、1 件目の聞き直しは adapter の timeout、2 件目で予算の停止（投げ直す）
+    const TWO_PENDING = {
+      ambiguities: [],
+      unwritable: [
+        { id: "U-0", requirementId: "R-1", part: "部分 0", constraintIds: ["記録"], reason: "理由 0", alternative: "代案 0" },
+        { id: "U-1", requirementId: "R-1", part: "部分 1", constraintIds: ["記録"], reason: "理由 1", alternative: "代案 1" },
+      ],
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(TWO_PENDING),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole"),
+      [surfaceTriageQuestionName(1)]: choice("vocabulary-hole"),
+    });
+    const recheckJudge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        const names = Object.keys(request.questions);
+        // 束は例外
+        if (names.length > 2) throw new Error("束の失敗");
+        // 1 件目は adapter の timeout（llm/timeout）→ judge-call-failed の診断になる
+        if (names.some((name) => name.endsWith(":0"))) throw new OpenAiAdapterError("timeout", "秘密の文");
+        // 2 件目の聞き直しで予算の停止
+        throw new JudgeBudgetExceededError(1, 0);
+      },
+    };
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE, { recheckJudge }));
+
+    // 停止例外は今までどおり段の失敗（budget）として止まる
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.reason).toBe("budget");
+    expect(result.failure?.stage).toBe("surface-check");
+    // 1 件目に得た診断がジョブの診断に残る（進捗を 1 件ごとに渡す修正。Issue #995 の直し・指摘 2）。
+    // 2 件目は停止で診断が更新されないので、仕分けの段階のまま残る。
+    expect(result.surfaceCheckDiagnostics[0]).toMatchObject({
+      index: 0,
+      stage: "recheck",
+      classification: "judge-call-failed",
+      uncheckedOrigin: "llm",
+      uncheckedKind: "timeout",
+    });
+    // 件数も途中までの記録が残る（未実行の 0 件と区別できる）
+    expect(result.surfaceCheck.completed).toBe(false);
+    expect(result.surfaceCheck.unchecked).toBe(1);
   });
 });
 
