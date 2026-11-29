@@ -767,6 +767,19 @@ export interface PlanCliSurfaceClaimRecord {
   readonly unchecked_origin?: string;
   /** 同じく、例外の種類（adapter の有限の `kind` か `other`。文・状態コードは持たない。Issue #957） */
   readonly unchecked_kind?: string;
+  /**
+   * 束の呼び出しが例外で返った**段の一覧**（Issue #1006。救われた印）。仕分け・裏付け・再点検の 3 段とも、
+   * 束が例外で返った申告にだけ載る。申告ごとの聞き直しで答えが返った申告にも載る。複数の段で失敗すれば
+   * 失敗した段の数だけ並び、束が例外で返らなかった申告は欄を持たない。文・状態コードは持たない。
+   */
+  readonly bundle_failures?: readonly PlanCliSurfaceBundleFailure[];
+}
+
+/** 束が例外で返った段 1 件（段・出どころ・種類だけ。文・状態コードは持たない。Issue #1006） */
+export interface PlanCliSurfaceBundleFailure {
+  readonly stage: string;
+  readonly origin: string;
+  readonly kind: string;
 }
 
 /** 別ファイルの診断（`--out` の診断。Issue #432）。`plan-record.json` とは別に置く */
@@ -1081,6 +1094,16 @@ export function buildSurfaceCheckDiagnostic(input: {
       // 例外で未点検にしたときだけ、出どころと種類を添える（Issue #957）。例外でなければ欄を置かない。
       ...(claim.uncheckedOrigin === undefined ? {} : { unchecked_origin: claim.uncheckedOrigin }),
       ...(claim.uncheckedKind === undefined ? {} : { unchecked_kind: claim.uncheckedKind }),
+      // 束が例外で返った申告にだけ、失敗した段の一覧を添える（Issue #1006。救われた印）。
+      ...(claim.bundleFailures === undefined
+        ? {}
+        : {
+            bundle_failures: claim.bundleFailures.map((failure) => ({
+              stage: failure.stage,
+              origin: failure.origin,
+              kind: failure.kind,
+            })),
+          }),
     })),
   };
 }

@@ -66,6 +66,8 @@ import {
 import { createCallHash } from "./claim-recorded-judge.js";
 import {
   SURFACE_RECHECK_NO_EVIDENCE,
+  SURFACE_SUPPORT_QUESTION_PREFIX,
+  SURFACE_TRIAGE_QUESTION_PREFIX,
   surfaceRecheckEvidenceQuestionName,
   surfaceRecheckKindQuestionName,
   surfaceSupportQuestionName,
@@ -3548,6 +3550,101 @@ describe("再点検の呼び出しの失敗を、judge-call-failed で止める�
     // 件数も途中までの記録が残る（未実行の 0 件と区別できる）
     expect(result.surfaceCheck.completed).toBe(false);
     expect(result.surfaceCheck.unchecked).toBe(1);
+  });
+});
+
+// ── Issue #1006：仕分けと裏付けの呼び出しが例外で返ったら、申告ごとに 1 回聞き直し、
+//    なお失敗すれば judge-call-failed で止まる ──────────────────────────────────────
+
+describe("仕分け・裏付けの呼び出しの失敗を、judge-call-failed で止める（Issue #1006）", () => {
+  /** 1 件の申告を持つ P3 の出力 */
+  const ONE = {
+    ambiguities: [],
+    unwritable: [
+      { id: "U-0", requirementId: "R-1", part: "部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+    ],
+  };
+
+  it("仕分けの束も聞き直しも例外なら、cannot-confirm の理由に judge-call-failed が載る（stage triage）", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(ONE),
+    ]);
+    // 目録の問いには答え、仕分けの問いだけ例外にする（束も、申告ごとの聞き直しも失敗する）
+    const base = createFakeJudge({ ...catalogAnswers() });
+    let triageCalls = 0;
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (Object.keys(request.questions).some((name) => name.startsWith(SURFACE_TRIAGE_QUESTION_PREFIX))) {
+          triageCalls += 1;
+          throw new Error("仕分けの失敗");
+        }
+        return base.judge(request);
+      },
+    };
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE));
+
+    expect(result.kind).toBe("cannot-confirm");
+    if (result.kind !== "cannot-confirm") return;
+    // 理由の符号は判定の「不明」ではなく、呼び出しの失敗そのもの
+    expect(result.reasons).toEqual([
+      { source: "surface-check", code: "judge-call-failed", path: "unwritable[0]", check: 1 },
+    ]);
+    expect(result.surfaceCheck.unchecked).toBe(1);
+    expect(result.surfaceCheckDiagnostics[0]).toMatchObject({
+      stage: "triage",
+      classification: "judge-call-failed",
+      adapter: "none",
+      uncheckedOrigin: "other",
+      uncheckedKind: "other",
+      bundleFailures: [{ stage: "triage", origin: "other", kind: "other" }],
+    });
+    // 束 1 回 + 申告ごとの聞き直し 1 回
+    expect(triageCalls).toBe(2);
+  });
+
+  it("裏付けの束も聞き直しも例外なら、cannot-confirm の理由に judge-call-failed が載る（stage support）", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(ONE),
+    ]);
+    // 目録と仕分けには答え、裏付けの問いだけ例外にする
+    const base = createFakeJudge({
+      ...catalogAnswers(),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+    });
+    let supportCalls = 0;
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (Object.keys(request.questions).some((name) => name.startsWith(SURFACE_SUPPORT_QUESTION_PREFIX))) {
+          supportCalls += 1;
+          throw new Error("裏付けの失敗");
+        }
+        return base.judge(request);
+      },
+    };
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE));
+
+    expect(result.kind).toBe("cannot-confirm");
+    if (result.kind !== "cannot-confirm") return;
+    expect(result.reasons).toEqual([
+      { source: "surface-check", code: "judge-call-failed", path: "unwritable[0]", check: 1 },
+    ]);
+    expect(result.surfaceCheck.unchecked).toBe(1);
+    expect(result.surfaceCheckDiagnostics[0]).toMatchObject({
+      stage: "support",
+      classification: "judge-call-failed",
+      adapter: "none",
+      uncheckedOrigin: "other",
+      uncheckedKind: "other",
+      bundleFailures: [{ stage: "support", origin: "other", kind: "other" }],
+    });
+    // 裏付けの束 1 回 + 申告ごとの聞き直し 1 回
+    expect(supportCalls).toBe(2);
   });
 });
 
@@ -9559,11 +9656,13 @@ const BASE_190F550: Readonly<Record<string, {
       "7268b00da8ac7e18ebffe675491a91777c339958ff940cad84a431de024dcf65",
       "0d299f38666a704cc52837b487f24903f783a6cd593896fa4b2d29f025a0f5fe",
     ],
-    judgeRequests: ["4e1a5ac8cfe50393f710192670d8348fc452c86234ac12fbc41076b935ef8709","ba6320ab7e9ba530250fd780268893302dfcf8e12e0bfaf831ea9e055a948f1d"],
+    // Issue #1006：束が例外で返ったので、申告ごとの聞き直し（同じ 1 問なので同じハッシュ）が 1 回増える
+    judgeRequests: ["4e1a5ac8cfe50393f710192670d8348fc452c86234ac12fbc41076b935ef8709","ba6320ab7e9ba530250fd780268893302dfcf8e12e0bfaf831ea9e055a948f1d","ba6320ab7e9ba530250fd780268893302dfcf8e12e0bfaf831ea9e055a948f1d"],
     kind: "cannot-confirm",
-    stop: ["surface-check:unknown:unwritable[0]"],
+    // 例外で未点検にした符号は、判定の「不明」ではなく呼び出しの失敗（Issue #1006）
+    stop: ["surface-check:judge-call-failed:unwritable[0]"],
     failure: null,
-    judgeCalls: 2,
+    judgeCalls: 3,
     plan: null,
     planSha256: null,
   },
@@ -9791,7 +9890,8 @@ describe("行き先は今までどおり（Issue #957）", () => {
         }),
       },
       {
-        // 判定の口が例外を投げて unknown で止まる経路（`safeJudge` の例外。Issue #957 の低-6）
+        // 判定の口が例外を投げて judge-call-failed で止まる経路（`safeJudge` の例外。Issue #957 の低-6。
+        // Issue #1006 で申告ごとの聞き直し 1 回と、符号の分離を足した）
         name: "judge-throw",
         make: () => ({
           recording: createRecordingClient([
