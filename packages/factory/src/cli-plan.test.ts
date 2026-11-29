@@ -5805,3 +5805,138 @@ describe("目録の判定の値と、答え由来の要件の系統の根を、�
     expect(failed.lineage).toEqual([]);
   });
 });
+
+// ── Issue #1008：差分点検が目録と洗い出しへ渡した入力を、別ファイルに写して残す ──────────────
+//
+// **記録だけ**の直しである。新しいファイル 1 本に、差分点検 1 回ごとの入力を、渡した値のまま書く。既存の
+// 記録（往復・結果・申告の診断・逆照合の診断・関係の記録・目録の trace）と、納品物・manifest の中身は
+// 変えない。差分点検が無い走りは空の並び。
+
+/**
+ * Issue #1008 の新しいファイル名と版。**比較元の製品コードには無い**ので、試験では文字列で持つ——HEAD の
+ * 試験を比較元に当てたとき、ファイルの読み込み（import）で既存の試験まで落とさないためである。
+ */
+const DIFF_INPUT_TRACE_FILE = "plan-diff-input-trace.json";
+const DIFF_INPUT_TRACE_SCHEMA = "musunest-factory/plan-diff-input-trace/v1";
+
+interface PlanDiffInputTraceShape {
+  readonly schema_version: string;
+  readonly plan_id: string;
+  readonly diffs: readonly Record<string, unknown>[];
+}
+
+async function readDiffInputTrace(dir: string): Promise<PlanDiffInputTraceShape> {
+  return JSON.parse(await fs.readFile(`${dir}/${DIFF_INPUT_TRACE_FILE}`, "utf8")) as PlanDiffInputTraceShape;
+}
+
+describe("差分点検が目録と洗い出しへ渡した入力を、別ファイルに残す（04 §7・Issue #1008）", () => {
+  it("確定した走りで、差分点検 1 回ごとの写しが新しいファイルに出て、渡した値（要件の文・事項の文）を含む", async () => {
+    const dir = `${directory}/diff-input-trace-confirmed`;
+    const { code } = await runPlanOnly({ dir });
+    expect(code).toBe(EXIT_OK);
+
+    const trace = await readDiffInputTrace(dir);
+    expect(trace.schema_version).toBe(DIFF_INPUT_TRACE_SCHEMA);
+    expect(trace.plan_id).toBe("local-plan-0");
+    // 3 問に答えたあとの差分点検 1 回（往復の版 2・点検の版 2）。差分は答え由来の 3 要件
+    expect(trace.diffs).toHaveLength(1);
+    const diff = trace.diffs[0] as {
+      readonly round: number;
+      readonly check: number;
+      readonly catalogRequirements: readonly { readonly id: string; readonly text: string }[];
+      readonly surface: {
+        readonly list: { readonly requirements: readonly { readonly id: string }[] };
+        readonly targetRequirementIds: readonly string[];
+        readonly context?: unknown;
+      };
+      readonly issues: readonly Record<string, unknown>[];
+    };
+    expect(diff.round).toBe(2);
+    expect(diff.check).toBe(2);
+    expect(diff.catalogRequirements.map((requirement) => requirement.id)).toEqual([
+      "R:A:Q1-1",
+      "R:A:Q1-2",
+      "R:A:Q1-3",
+    ]);
+    expect(diff.surface.targetRequirementIds).toEqual(["R:A:Q1-1", "R:A:Q1-2", "R:A:Q1-3"]);
+    expect(diff.surface.context).toBeDefined();
+
+    // 渡した値のまま（要件の文・事項の文）を含む——探針がそのまま段へ渡せる
+    const text = await fs.readFile(`${dir}/${DIFF_INPUT_TRACE_FILE}`, "utf8");
+    for (const requirement of REQUIREMENT_LIST_OUTPUT.requirements) {
+      // 初回の要件は文脈と索引に現れる（点検の対象ではない）
+      expect(text).toContain(requirement.text);
+    }
+    // 答え由来の要件の文（選択肢の文）も、渡した値として入る
+    expect(text).toContain("全員");
+    // 事項の索引は ID・状態・由来・対象の要件 ID・観点 ID だけ（事項の文は持たない）
+    const issueRowKeys = ["facetId", "issueId", "origin", "requirementId", "status"];
+    for (const row of diff.issues) {
+      expect(Object.keys(row)).toHaveLength(issueRowKeys.length);
+      expect(Object.keys(row)).toEqual(expect.arrayContaining(issueRowKeys));
+    }
+  });
+
+  it("差分点検が無い走りは空の並びで書く", async () => {
+    const dir = `${directory}/diff-input-trace-no-diff`;
+    const recording = planOnlyCleanRecording();
+    const { code } = await runPlanOnly({
+      dir,
+      recording: recording.client,
+      judge: cleanJudge(),
+      terminal: fakeTerminal([...CONFIRM_ONLY_TERMINAL_LINES]),
+    });
+    expect(code).toBe(EXIT_OK);
+
+    const trace = await readDiffInputTrace(dir);
+    expect(trace.schema_version).toBe(DIFF_INPUT_TRACE_SCHEMA);
+    expect(trace.diffs).toEqual([]);
+  });
+
+  it("予算で止まる走りでも、新しいファイルが書かれ、空の並びを持つ（差分点検に届かない）", async () => {
+    const dir = `${directory}/diff-input-trace-budget`;
+    await runPlanOnly({ dir, extraArgs: ["--budget", "0.000001"] });
+    const trace = await readDiffInputTrace(dir);
+    expect(trace.schema_version).toBe(DIFF_INPUT_TRACE_SCHEMA);
+    expect(trace.diffs).toEqual([]);
+  });
+
+  it("新しいファイルは納品物と manifest に入らず、既存の記録（plan-record・plan-result）の中身も変えない", async () => {
+    // `--plan`（Plan→Build）を、差分点検の無い組で通しで流す（納品物の manifest まで作る）
+    const dir = `${directory}/diff-input-trace-bundle`;
+    const recording = planThenBuildCleanRecording();
+    const code = await runCli({
+      argv: ["--", "request.txt", "--out", dir, "--plan"],
+      env: { [API_KEY_ENV]: "sk-FAKE" },
+      ...realFileDeps(),
+      loadDocuments: async () => [],
+      makeClient: () => recording.client,
+      makeLlmJudge: () => cleanJudge(),
+      now: () => 0,
+      terminal: fakeTerminal([...CONFIRM_ONLY_TERMINAL_LINES]),
+      log: () => {},
+    });
+    expect(code).toBe(EXIT_OK);
+
+    // `--out` の直下に新しいファイルができる（差分点検が無い組なので空の並び）
+    const trace = await readDiffInputTrace(dir);
+    expect(trace.schema_version).toBe(DIFF_INPUT_TRACE_SCHEMA);
+    expect(trace.diffs).toEqual([]);
+
+    // 納品物の manifest に、この新しいファイルは入らない（納品物のファイルだけを載せる）
+    const manifest = JSON.parse(await fs.readFile(`${dir}/${BUNDLE_MANIFEST_FILE}`, "utf8")) as {
+      readonly files: readonly { readonly path: string }[];
+    };
+    expect(manifest.files.map((file) => file.path)).not.toContain(DIFF_INPUT_TRACE_FILE);
+    // 納品物の直下（`artifacts/`）に、新しいファイルは無い（置き場は `--out` の直下で、`artifacts/` の外）
+    await expect(fs.readFile(`${dir}/artifacts/${DIFF_INPUT_TRACE_FILE}`, "utf8")).rejects.toThrow();
+
+    // plan-record.json に、この欄は現れない（別ファイルにだけ書く）
+    const recordText = await fs.readFile(`${dir}/${PLAN_CLI_RECORD_FILE}`, "utf8");
+    expect(recordText).not.toContain("plan-diff-input-trace");
+    expect(recordText).not.toContain('"diffInputTrace"');
+    expect(recordText).not.toContain('"diff_input_trace"');
+    // plan-result.json にも現れない（`--plan` は plan-result を書かないが、念のため無いことを確かめる）
+    await expect(fs.readFile(`${dir}/${PLAN_ONLY_RESULT_FILE}`, "utf8")).rejects.toThrow();
+  });
+});

@@ -33,6 +33,7 @@ import {
   type PlanAnswerOutcome,
   type PlanAnswerRequest,
   type PlanConfirmOutcome,
+  type PlanDiffInputTrace,
   type PlanFailure,
   type PlanResponder,
   type PlanResult,
@@ -337,6 +338,14 @@ export const PLAN_SURFACE_RELATION_TRACE_SCHEMA = "musunest-factory/plan-surface
 export const PLAN_CATALOG_TRACE_FILE = "plan-catalog-trace.json" as const;
 /** 目録と系統の trace の版 */
 export const PLAN_CATALOG_TRACE_SCHEMA = "musunest-factory/plan-catalog-trace/v1" as const;
+/**
+ * 差分点検が目録と洗い出しへ渡した入力の写しを置くファイルの名前（`--out` の直下。`plan-record.json` とは
+ * **別**。Issue #1008）。渡した値のまま（欄の名前も付け替えない）を持ち、値（要件・問い・答え・事項の文）を
+ * 含むので、`plan-record.json`・`plan-result.json` には写さない。差分点検が無い走りは空の並び。
+ */
+export const PLAN_DIFF_INPUT_TRACE_FILE = "plan-diff-input-trace.json" as const;
+/** 差分点検の入力の写しの版 */
+export const PLAN_DIFF_INPUT_TRACE_SCHEMA = "musunest-factory/plan-diff-input-trace/v1" as const;
 
 /** 記録に入れる問い（安定した形に写す） */
 export interface PlanCliQuestionRecord {
@@ -1421,6 +1430,33 @@ export function buildCatalogTraceDiagnostic(input: {
       root_requirement_id: row.rootRequirementId,
       depth: row.depth,
     })),
+  };
+}
+
+/** 差分点検が目録と洗い出しへ渡した入力の写し（`--out` の `plan-diff-input-trace.json`。Issue #1008） */
+export interface PlanCliDiffInputTraceDiagnostic {
+  readonly schema_version: string;
+  readonly plan_id: string;
+  /**
+   * 差分点検 1 回ごとの写し。**渡した値のまま**（欄の名前も付け替えない）——探針がそのまま段の関数
+   * （`runCatalog`・`runSurface`）へ渡すためである。差分点検が無い走りは空の並び。
+   */
+  readonly diffs: readonly PlanDiffInputTrace[];
+}
+
+/**
+ * 差分点検が目録と洗い出しへ渡した入力の写しを、別ファイルに書く形に組む（Issue #1008）。**値を含む**が、
+ * 欄の名前は `run-plan.ts` の写しのまま（付け替えない）——探針がそのまま段へ渡すためである。
+ * `plan-record.json`・`plan-result.json` には写さない。差分点検を 1 度も行わなかった走りも、空の並びで書く。
+ */
+export function buildDiffInputTraceDiagnostic(input: {
+  readonly result: PlanResult;
+  readonly planId: string;
+}): PlanCliDiffInputTraceDiagnostic {
+  return {
+    schema_version: PLAN_DIFF_INPUT_TRACE_SCHEMA,
+    plan_id: input.planId,
+    diffs: (input.result.diffInputTrace ?? []).slice(),
   };
 }
 
