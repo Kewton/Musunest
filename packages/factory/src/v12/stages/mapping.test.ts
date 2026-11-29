@@ -599,21 +599,21 @@ describe("初回の束（要件 5 件ごと。#627 で戻した束を、束の�
       }
     });
 
-    it("(4) 書き直しの記録：束の外の応答を捨てたうえで残った問題が帰属でき、部分の書き直しが通ると、normalized の先頭に N-map-04 の件がある（Issue #980）", async () => {
-      const { outcome, requests } = await runScripted(attributableOutside, [ofBundle(good, [X])], PROPERTY_LEDGER_VIEW_IDS);
+    it("(4) 書き直しの記録：束の外の応答を捨てたうえで残った問題が帰属でき、部分の書き直しが通ると、normalized が [N-map-04, N-map-05] の順になる（Issue #980）", async () => {
+      // 書き直しの応答の X に、同じ所属を 2 回書いて N-map-05 を起こす（N-map-04 の後ろに並ぶことを等値で照らす）
+      const xEntry = (ofBundle(good, [X])["requirements"] as Entry[])[0] as Entry;
+      const xRoles = xEntry["roles"] as Entry[];
+      const rewriteWithDuplicate = withEntries([{ ...xEntry, roles: [...xRoles, xRoles[0] as Entry] }]);
+      const { outcome, requests } = await runScripted(attributableOutside, [rewriteWithDuplicate], PROPERTY_LEDGER_VIEW_IDS);
       // 要求は k 本（束）＋1 本（部分の書き直し）。全要件の作り直しへは進まない
       expect(requests).toHaveLength(k + 1);
       expect(outcome.ok).toBe(true);
       if (!outcome.ok) return;
-      // 初回で門を通ったときと同じ並び：N-map-04（捨てた束の応答）→ 表の整える手
-      expect(outcome.value.normalized[0]).toEqual({
-        requirementId: Y,
-        rule: "N-map-04",
-        targetId: null,
-        removedRowIds: [],
-        droppedResponses: 1,
-      });
-      expect(outcome.value.normalized.filter((entry) => entry.rule === "N-map-04")).toHaveLength(1);
+      // 初回で門を通ったときと同じ並び：N-map-04（捨てた束の応答）→ 表の整える手（N-map-05）
+      expect(outcome.value.normalized).toEqual([
+        { requirementId: Y, rule: "N-map-04", targetId: null, removedRowIds: [], droppedResponses: 1 },
+        { requirementId: X, rule: "N-map-05", targetId: null, removedRowIds: [xRoles[0]?.["id"]] },
+      ]);
     });
 
     it.each([
@@ -655,13 +655,15 @@ describe("初回の束（要件 5 件ごと。#627 で戻した束を、束の�
       expect(rewrite.rejected[0]?.response).toEqual(rewritePre.candidate);
       expect((rewrite.rejected[0] as { readonly droppedResponsePositions?: readonly number[] } | undefined)?.droppedResponsePositions).toEqual(rewritePre.positions);
       expect(rewritePre.positions).toHaveLength(1);
-      // 作り直しへ進む台本：捨てた件があり、一覧に無い ID が残る
+      // 作り直しへ進む台本：捨てた件があり、一覧に無い ID が残る。添字は拒否の記録に残し、採用結果には N-map-04 を積まない
       const rebuildPre = preDrop(unknownAndOutside);
       const rebuild = await runScripted(unknownAndOutside, [good], PROPERTY_LEDGER_VIEW_IDS);
       expect(rebuild.rejected).toHaveLength(1);
       expect(rebuild.rejected[0]?.response).toEqual(rebuildPre.candidate);
       expect((rebuild.rejected[0] as { readonly droppedResponsePositions?: readonly number[] } | undefined)?.droppedResponsePositions).toEqual(rebuildPre.positions);
       expect(rebuildPre.positions).toHaveLength(1);
+      expect(rebuild.outcome.ok).toBe(true);
+      if (rebuild.outcome.ok) expect(rebuild.outcome.value.normalized.filter((entry) => entry.rule === "N-map-04")).toEqual([]);
       // 捨てた件が無い台本は欄を持たない（今までと同じ記録）
       const noDrop = await runScripted(attributableOnly, [ofBundle(good, [X])], PROPERTY_LEDGER_VIEW_IDS);
       expect(noDrop.rejected).toHaveLength(1);

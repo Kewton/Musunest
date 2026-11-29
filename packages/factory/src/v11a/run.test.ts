@@ -21,6 +21,7 @@ import {
   UNWRITABLE_FILE,
   VERIFICATION_FILE,
   bundleFiles,
+  buildRejectedCandidateFiles,
   type AssembledBundle,
 } from "../bundle.js";
 import { STOP_DIAGNOSTICS_FILE } from "../v12/stop-diagnostics.js";
@@ -2170,6 +2171,95 @@ describe("旗 v12.ids：C1 語彙（3 束）→ C2 要件の写像 → J4 → C3
     expect(outcome.tableRounds?.[0]?.normalized).toEqual([
       { requirement_id: "R6", rule: "N-map-04", target_id: null, removed_row_ids: [], dropped_responses: 1 },
     ]);
+  });
+
+  /**
+   * 要件 6 件（R1〜R6。束は [5,1]）の C2 で、束の外の R6 を余計に書く台本を流し、rejected-mapping の実 JSON を返す
+   * （Issue #980）。`outside` が rewrite なら捨てた後に R1 の帰属できる問題が残り部分の書き直しへ、rebuild なら一覧に無い
+   * 要件 ID が残り全要件の作り直しへ、none なら束の外を書かず捨てない。捨てる R6 は束 0 の 6 件目（添字 5）
+   */
+  const outsideBundleRun = async (outside: "rewrite" | "rebuild" | "none") => {
+    const list = fixtureDefaultValueList();
+    const table = withCodeIds(withAggregates(fixtureDefaultValueTable()));
+    const goodResponses = idsResponsesOf(list, table, PROPERTY_LEDGER_VIEW_IDS);
+    const entries = goodResponses.mapping["requirements"] as readonly Record<string, unknown>[];
+    const entryOf = (id: string) => entries.find((entry) => entry["requirementId"] === id) as Record<string, unknown>;
+    const bundles = mappingBundlesOf(list);
+    const r1 = entryOf("R1");
+    const r1WithUnknown = { ...r1, roles: [...(r1["roles"] as readonly unknown[]), { id: "E99.F1", basis: "stated", reason: null }] };
+    const own = (ids: readonly string[]) => entries.filter((entry) => ids.includes(entry["requirementId"] as string));
+    // 束 0：自分の要件（R1 は表に無い所属つき）。束の外の R6 は余計に書く。rebuild は一覧に無い要件 ID も混ぜる
+    const firstBundle = {
+      requirements: [
+        ...own(bundles[0] ?? []).map((entry) => (entry["requirementId"] === "R1" ? r1WithUnknown : entry)),
+        ...(outside === "none" ? [] : [entryOf("R6")]),
+        ...(outside === "rebuild" ? [{ ...(entries[0] as Record<string, unknown>), requirementId: "R99" }] : []),
+      ],
+    };
+    const lastBundle = { requirements: [entryOf("R6")] };
+    const mappingRequests: LlmStructuredRequest[] = [];
+    const client: LlmClient = {
+      async callStructured<T>(request: LlmStructuredRequest): Promise<LlmStructuredResponse<T>> {
+        if (request.schemaName === MAPPING_SCHEMA_NAME) {
+          mappingRequests.push(request);
+          if (request.input.includes('<data name="書き直す要件">')) return { output: { requirements: [entryOf("R1")] } as T, usage: undefined };
+          if (request.input.includes(`<data name="${SHAPE_PROBLEMS_DATA_NAME}">`)) {
+            if (outside !== "rebuild") throw new Error("台本に無い全要件の作り直し");
+            return { output: goodResponses.mapping as T, usage: undefined };
+          }
+          const ids = requestListedIds(request);
+          return { output: (ids.length === (bundles[1]?.length ?? -1) ? lastBundle : firstBundle) as T, usage: undefined };
+        }
+        const outputs: Readonly<Record<string, unknown>> = {
+          [VOCABULARY_SCHEMA_NAMES.entities]: goodResponses.entities,
+          [VOCABULARY_SCHEMA_NAMES.fields]: goodResponses.fields,
+          [VOCABULARY_SCHEMA_NAMES.behaviors]: goodResponses.behaviors,
+          [SEMANTIC_CHECK_SCHEMA_NAME]: acceptAll(["R1", "R2", "R3", "R4", "R6"]),
+        };
+        const output = outputs[request.schemaName];
+        if (output === undefined) throw new Error(`台本に無い要求: ${String(request.schemaName)}`);
+        return { output: output as T, usage: undefined };
+      },
+      async callWithTools(): Promise<LlmToolResponse> {
+        throw new Error("台本に無い道具の要求");
+      },
+    };
+    const outcome = await runStageRangeV11a({
+      ...inputOf(client, { plan: planOf(list) }),
+      flags: IDS_FLAGS,
+      range: { start: "name-table", end: "semantic-check" },
+    });
+    const file = buildRejectedCandidateFiles(outcome.rejected ?? []).find((artifact) => artifact.path === DIAGNOSTICS_REJECTED_MAPPING_FILE);
+    const candidates = file === undefined ? [] : ((JSON.parse(file.text) as { readonly candidates?: readonly Record<string, unknown>[] }).candidates ?? []);
+    return { outcome, candidates, mappingRequests };
+  };
+
+  it("部分書き直しへ進む走り：rejected-mapping の実 JSON の第 1 回に、N-map-04 で捨てた応答の位置（[5]）が残る（Issue #980）", async () => {
+    const { outcome, candidates } = await outsideBundleRun("rewrite");
+    expect(outcome.stopped).toBeNull();
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({ stage: "mapping", call: 1, round: 1, attempt: 1, kind: "shape", droppedResponsePositions: [5] });
+    // 応答は捨てる前の合併（R6 が束 0 の余分と持ち主の 2 件）で、添字 5 は束 0 の余分の R6
+    const response = candidates[0]?.["response"] as { readonly requirements: readonly { readonly requirementId: string }[] };
+    expect(response.requirements.map((entry) => entry.requirementId)).toEqual(["R1", "R2", "R3", "R4", "R5", "R6", "R6"]);
+  });
+
+  it("全要件の作り直しへ進む走り：rejected-mapping の実 JSON の第 1 回に、N-map-04 で捨てた応答の位置（[5]）が残る（Issue #980）", async () => {
+    const { outcome, candidates, mappingRequests } = await outsideBundleRun("rebuild");
+    expect(outcome.stopped).toBeNull();
+    // 束 2 本＋全要件の作り直し 1 本
+    expect(mappingRequests).toHaveLength(3);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({ stage: "mapping", call: 1, round: 1, attempt: 1, kind: "shape", droppedResponsePositions: [5] });
+    const response = candidates[0]?.["response"] as { readonly requirements: readonly { readonly requirementId: string }[] };
+    expect(response.requirements.map((entry) => entry.requirementId)).toEqual(["R1", "R2", "R3", "R4", "R5", "R6", "R99", "R6"]);
+  });
+
+  it("捨てない走り：rejected-mapping の実 JSON の候補は、捨てた位置の欄を持たない（Issue #980）", async () => {
+    const { outcome, candidates } = await outsideBundleRun("none");
+    expect(outcome.stopped).toBeNull();
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).not.toHaveProperty("droppedResponsePositions");
   });
 
   it("C2' の負例：要件の欠落が 2 回続けば段 mapping・unmet で止まる。C1 は 3 束 1 回ずつ", async () => {
