@@ -678,10 +678,12 @@ const rowStageIds = (withPending) => BUILD_STAGE_IDS.filter((id) => withPending 
 export const FAILURE_KINDS = ["limit", "deadline", "budget", "call-limit", "timeout", "network", "http", "balance", "malformed", "refused", "tool-arguments", "invalid-request", "unmet", "incomplete", "unknown"];
 /** 確定できない理由の出どころ（packages/factory の CANNOT_CONFIRM_SOURCES） */
 export const CANNOT_CONFIRM_SOURCES = ["confirm", "plan-check", "reverse-check", "surface-check", "session"];
-/** 確定できない理由・段の失敗の問題の符号（packages/factory の PLAN_DIAGNOSIS_CODES） */
+/** 確定できない理由・段の失敗の問題の符号（packages/factory の PLAN_DIAGNOSIS_CODES。集合が同じことを score-agent.test.mjs が工場の dist と照らす。#1003） */
 export const PLAN_DIAGNOSIS_CODES = [
   "shape", "quote-not-found", "position-mismatch", "uncovered-source", "constraint-id-missing", "constraint-id-unknown", "requirement-id-unknown", "issue-id-reused",
-  "not-stated", "low-confidence", "unknown", "question-count", "choices-count", "recommendation", "free-text", "issue-mapping", "duplicate-issue", "duplicate-question-id",
+  // issue-id-duplicated は #887、judge-call-failed は #995 で工場に足された（#1003 で写した。それまでは unknown に写っていた）
+  "issue-id-duplicated",
+  "not-stated", "low-confidence", "unknown", "judge-call-failed", "question-count", "choices-count", "recommendation", "free-text", "issue-mapping", "duplicate-issue", "duplicate-question-id",
   "also-closes", "source-closure", "source-closure-quote", "source-closure-quote-whitespace", "question-coverage", "unknown-question", "unknown-choice", "stale-revision",
   "free-text-length", "uncovered-answer", "origin-not-answer", "unknown_reference", "accepted_outside_parts", "accepted_not_removal", "resolution_without_basis", "open_issue",
   "open_critical", "confirmation_expired", "invalid_json_schema", "invalid_request_error", "max_output_tokens", "content_filter", "limit-request-text", "limit-declaration-bytes",
