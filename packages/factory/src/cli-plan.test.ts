@@ -61,6 +61,7 @@ import {
 } from "./cli-plan.js";
 import { createFakeJudge } from "./judge-fake.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "./judge.js";
+import { OpenAiAdapterError } from "./openai.js";
 import type {
   LlmClient,
   LlmStructuredRequest,
@@ -694,6 +695,13 @@ interface PlanSurfaceCheckShape {
     readonly adapter: string;
     readonly confidence: number | null;
     readonly evidence_id: string | null;
+    readonly unchecked_origin?: string;
+    readonly unchecked_kind?: string;
+    readonly bundle_failures?: readonly {
+      readonly stage: string;
+      readonly origin: string;
+      readonly kind: string;
+    }[];
   }[];
 }
 
@@ -1939,6 +1947,72 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
       },
     ]);
     // 確定したので Build が流れる
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("仕分けの束が例外でも、聞き直しで答えが返れば確定し、診断に救われた印（束の例外）が残る", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_ONE_CLAIM),
+      ...recordedRunFromPlan(),
+    ]);
+    const answering = createFakeJudge({
+      ...catalogAnswers(),
+      ...coverAnswers([]),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+    });
+    // 仕分けの束（1 回目）だけ例外で返し、申告ごとの聞き直し（2 回目）は答える（Issue #1006）
+    let triageCalls = 0;
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (Object.keys(request.questions).some((name) => name.startsWith("plan-triage:"))) {
+          triageCalls += 1;
+          if (triageCalls === 1) throw new OpenAiAdapterError("timeout", "秘密の文");
+        }
+        return answering.judge(request);
+      },
+    };
+    const dir = `${directory}/surface-check-retried`;
+    const answersPath = "surface-check-retried-answers.json";
+    const spy = vi.spyOn(runModule, "runGeneration");
+
+    await runCli({
+      argv: ["--", "request.txt", "--out", dir, "--plan", "--answers", answersPath],
+      env: { [API_KEY_ENV]: "sk-FAKE" },
+      readFile: async (path) => (path === answersPath ? JSON.stringify({}) : SOURCE_TEXT),
+      writeFile: async (path, text) => {
+        await fs.writeFile(path, text, "utf8");
+      },
+      makeDirectory: async (path) => {
+        await fs.mkdir(path, { recursive: true });
+      },
+      loadDocuments: async () => SAMPLE_DOCUMENTS,
+      makeClient: () => recording.client,
+      makeLlmJudge: () => judge,
+      now: () => 0,
+      log: () => {},
+    });
+
+    // 一時的な失敗で止めず、聞き直しで受理事項として確定まで進む
+    const record = await readPlanRecord(dir);
+    expect(record.outcome).toBe("confirmed");
+    expect(record.surface_check.accepted).toBe(1);
+    expect(record.surface_check.unchecked).toBe(0);
+    expect(triageCalls).toBe(2);
+    // 診断ファイルには、束の例外の段・出どころ・種類（救われた印）が残る
+    const diagnostic = await readSurfaceCheck(dir);
+    expect(diagnostic.claims[0]).toMatchObject({
+      index: 0,
+      stage: "support",
+      classification: "supports",
+      bundle_failures: [{ stage: "triage", origin: "llm", kind: "timeout" }],
+    });
+    // 答えが返ったので、未点検の例外の欄は持たない。文も載らない
+    expect(diagnostic.claims[0]).not.toHaveProperty("unchecked_origin");
+    expect(diagnostic.claims[0]).not.toHaveProperty("unchecked_kind");
+    expect(JSON.stringify(diagnostic)).not.toContain("秘密の文");
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
@@ -5379,7 +5453,7 @@ describe("Plan の停止の記録（記録の写しと古い形。Issue #957）"
     expect(read["outcome"]).toBe(record.outcome);
   });
 
-  it("申告の診断に、例外の出どころと種類を、例外で未点検にしたときだけ載せる", () => {
+  it("申告の診断に、例外の出どころと種類と、束が失敗した段を、その欄があるときだけ載せる", () => {
     const base = {
       check: 1,
       requirementId: "R-1",
@@ -5396,13 +5470,36 @@ describe("Plan の停止の記録（記録の写しと古い形。Issue #957）"
     const result = {
       surfaceCheckDiagnostics: [
         { ...base, index: 0, uncheckedOrigin: "jev", uncheckedKind: "network" },
-        { ...base, index: 1 },
+        // 束が失敗した段は、失敗した順に 3 段とも並べる（救われた印。未点検の例外は無い）
+        {
+          ...base,
+          index: 1,
+          classification: "vocabulary-hole",
+          bundleFailures: [
+            { stage: "triage", origin: "llm", kind: "timeout" },
+            { stage: "support", origin: "jev", kind: "network" },
+            { stage: "recheck", origin: "other", kind: "other" },
+          ],
+        },
+        { ...base, index: 2 },
       ],
     } as unknown as PlanResult;
     const diagnostic = buildSurfaceCheckDiagnostic({ result, planId: "plan-1" });
     expect(diagnostic.claims[0]).toMatchObject({ unchecked_origin: "jev", unchecked_kind: "network" });
+    expect(diagnostic.claims[0]).not.toHaveProperty("bundle_failures");
+    // 束の失敗（救われた印）は、未点検の例外とは別の欄で、段・出どころ・種類の並びとして載る（Issue #1006）
+    expect(diagnostic.claims[1]).toMatchObject({
+      bundle_failures: [
+        { stage: "triage", origin: "llm", kind: "timeout" },
+        { stage: "support", origin: "jev", kind: "network" },
+        { stage: "recheck", origin: "other", kind: "other" },
+      ],
+    });
     expect(diagnostic.claims[1]).not.toHaveProperty("unchecked_origin");
     expect(diagnostic.claims[1]).not.toHaveProperty("unchecked_kind");
+    expect(diagnostic.claims[2]).not.toHaveProperty("unchecked_origin");
+    expect(diagnostic.claims[2]).not.toHaveProperty("unchecked_kind");
+    expect(diagnostic.claims[2]).not.toHaveProperty("bundle_failures");
     // 文・状態コードは載らない（出どころと種類だけ）
     const text = JSON.stringify(diagnostic);
     expect(text).not.toContain("秘密の文");
