@@ -5450,6 +5450,13 @@ describe("同じ ID の開いている事項の行を畳まず、衝突は問い
     expect(result.openIssueConflicts.ids).toBe(1);
     expect(result.openIssueConflicts.rows).toEqual([{ existing: "catalog", added: "catalog", count: 1 }]);
     expect(result.stages.some((stage) => stage.stage === "questions")).toBe(false);
+    // 同じ「点検の版・要件 ID・観点 ID」の行が 2 行あり、登録も 2 件ある。**先頭行だけを更新せず**、
+    // 登録 1 件につき未反映の一致行を 1 行ずつ消費して、2 行とも opened にする（Issue #1007）
+    const periodRows = result.catalogTrace?.catalog.filter(
+      (row) => row.check === 1 && row.requirementId === "R-1" && row.facetId === "period",
+    );
+    expect(periodRows).toHaveLength(2);
+    expect(periodRows?.every((row) => row.disposition === "opened")).toBe(true);
   });
 
   it("差分の点検が往復ごとに作る申告点検の曖昧さの ID は衝突せず、既定で閉じる事項も変わらない", async () => {

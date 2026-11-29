@@ -1853,6 +1853,11 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
   /** 目録の点検のたびの行（判定の値と扱い。値は入れない。Issue #1007） */
   const catalogTraceRows: CatalogTraceRow[] = [];
   /**
+   * 扱いを反映済みの目録の行の添字（Issue #1007）。同じ「点検の版・要件 ID・観点 ID」の行が複数ある
+   * （要件 ID が重複した入力）とき、**登録 1 件につき未反映の一致行を 1 行ずつ**消費するために持つ。
+   */
+  const reflectedCatalogTraceRows = new Set<number>();
+  /**
    * 目録の行の扱いを、**実際の事項の登録・引き継ぎの反映に合わせて**更新する（Issue #1007）。
    * 目録を点検した時点では、事項はまだ開いていない（初回・差分とも、洗い出しが成功した後に登録する）ので、
    * 行は `not-open` で積む。登録・引き継ぎを反映した直後に、その版の行だけを `opened`／`inherited`
@@ -1868,10 +1873,17 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     disposition: CatalogTraceDisposition,
   ): void => {
     for (const facet of facets) {
+      // 一致する行のうち、**まだ反映していない先頭の 1 行**を消費する。同じ ID の行が複数あるとき、
+      // 登録 1 件につき 1 行ずつ更新する（先頭行だけを毎回更新しない）。
       const index = catalogTraceRows.findIndex(
-        (row) => row.check === check && row.requirementId === facet.requirementId && row.facetId === facet.facetId,
+        (row, candidate) =>
+          !reflectedCatalogTraceRows.has(candidate) &&
+          row.check === check &&
+          row.requirementId === facet.requirementId &&
+          row.facetId === facet.facetId,
       );
       if (index < 0) continue;
+      reflectedCatalogTraceRows.add(index);
       const row = catalogTraceRows[index] as CatalogTraceRow;
       catalogTraceRows[index] = {
         ...row,
