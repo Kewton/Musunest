@@ -511,6 +511,20 @@ describe("初回の束（要件 5 件ごと。#627 で戻した束を、束の�
     /** 束の外の要件を余計に書いた束（持ち主の束もその要件を 1 件書く。N-map-04 が余分な応答を捨てる。Issue #975） */
     const extraOutside = (ids: readonly string[]) =>
       ids.includes(X) ? withEntries([...(ofBundle(good, ids)["requirements"] as Entry[]), goodEntries()[sized.ids.indexOf(Y)] as Entry]) : ofBundle(good, ids);
+    /** 束の外の応答を余計に書き、その束の自分の要件 X に帰属できる問題（表に無い所属）もある台本（Issue #980） */
+    const attributableOutside = (ids: readonly string[]): unknown => {
+      const base = ofBundle(good, ids)["requirements"] as Entry[];
+      if (!ids.includes(X)) return withEntries(base);
+      return withEntries([...withUnknownRole(base, [X]), goodEntries()[sized.ids.indexOf(Y)] as Entry]);
+    };
+    /** 束の外の応答を余計に書き、帰属できない問題（一覧に無い要件 ID）も残る台本（Issue #980） */
+    const unknownAndOutside = (ids: readonly string[]): unknown => {
+      const base = ofBundle(good, ids)["requirements"] as Entry[];
+      if (!ids.includes(X)) return withEntries(base);
+      return withEntries([...base, { ...(goodEntries()[0] as Entry), requirementId: "R99" }, goodEntries()[sized.ids.indexOf(Y)] as Entry]);
+    };
+    /** 捨てた件が無い台本（X に帰属できる問題だけ。Issue #980） */
+    const attributableOnly = (ids: readonly string[]): unknown => withEntries(withUnknownRole(ofBundle(good, ids)["requirements"] as Entry[], [X]));
 
     it.each(mixtures)("(4) 帰属しない問題（$label）が 1 つでも混ざると、全要件を今の規則で 1 要求で作り直す（前回の応答＝合併した候補・前回の形の問題）。通れば表", async ({ bundle, message }) => {
       const raw = (ids: readonly string[]) => {
@@ -583,6 +597,77 @@ describe("初回の束（要件 5 件ごと。#627 で戻した束を、束の�
       if (outcome.ok) {
         expect(outcome.value.normalized.some((entry) => entry.rule === "N-map-05")).toBe(true);
       }
+    });
+
+    it("(4) 書き直しの記録：束の外の応答を捨てたうえで残った問題が帰属でき、部分の書き直しが通ると、normalized が [N-map-04, N-map-05] の順になる（Issue #980）", async () => {
+      // 書き直しの応答の X に、同じ所属を 2 回書いて N-map-05 を起こす（N-map-04 の後ろに並ぶことを等値で照らす）
+      const xEntry = (ofBundle(good, [X])["requirements"] as Entry[])[0] as Entry;
+      const xRoles = xEntry["roles"] as Entry[];
+      const rewriteWithDuplicate = withEntries([{ ...xEntry, roles: [...xRoles, xRoles[0] as Entry] }]);
+      const { outcome, requests } = await runScripted(attributableOutside, [rewriteWithDuplicate], PROPERTY_LEDGER_VIEW_IDS);
+      // 要求は k 本（束）＋1 本（部分の書き直し）。全要件の作り直しへは進まない
+      expect(requests).toHaveLength(k + 1);
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) return;
+      // 初回で門を通ったときと同じ並び：N-map-04（捨てた束の応答）→ 表の整える手（N-map-05）
+      expect(outcome.value.normalized).toEqual([
+        { requirementId: Y, rule: "N-map-04", targetId: null, removedRowIds: [], droppedResponses: 1 },
+        { requirementId: X, rule: "N-map-05", targetId: null, removedRowIds: [xRoles[0]?.["id"]] },
+      ]);
+    });
+
+    it.each([
+      { label: "持ち主の束で重なる（持ち主が 2 件書く）", bundle: mixtures[2]?.bundle as (ids: readonly string[]) => unknown },
+      { label: "束の外の要件を同じ束で重ねて書く", bundle: mixtures[3]?.bundle as (ids: readonly string[]) => unknown },
+    ])(
+      "(4) 束の外の負の台本（$label）：ids on でも N-map-04 は捨てず、normalized に N-map-04 が無く、全要件の作り直しへ進む（Issue #980）",
+      async ({ bundle }) => {
+        const { outcome, requests } = await runScripted(bundle, [good], PROPERTY_LEDGER_VIEW_IDS);
+        // 全要件の作り直しへ進む（束 k 本＋作り直し 1 本）
+        expect(requests).toHaveLength(k + 1);
+        const problems = blockOf(requests[k]?.input, SHAPE_PROBLEMS_DATA_NAME) as readonly { message: string }[];
+        expect(problems.map((problem) => problem.message)).toContain("同じ要件の項目が重なっている");
+        // N-map-04 は捨てない：作り直しへ渡す前回の応答（捨てる前の合併）に、合併したままの Y の件数が残る
+        const preDrop = mergeMappingBundles(mappingBundlesOf(sized.list).map((ids) => bundle(ids)));
+        const expectedY = preDrop.candidate.requirements.filter((entry) => (entry as Entry)["requirementId"] === Y).length;
+        const previous = blockOf(requests[k]?.input, PREVIOUS_RESPONSE_DATA_NAME) as { readonly requirements?: readonly Entry[] } | null;
+        expect((previous?.requirements ?? []).filter((entry) => entry["requirementId"] === Y)).toHaveLength(expectedY);
+        expect(outcome.ok).toBe(true);
+        if (outcome.ok) expect(outcome.value.normalized.filter((entry) => entry.rule === "N-map-04")).toEqual([]);
+      },
+    );
+
+    it("(4) 拒否の記録：捨てた件がある束の合併から書き直し・作り直しへ進むとき、1 回目の拒否の記録の応答は捨てる前の合併で、捨てた位置の欄がその添字を持つ。捨てた件が無い台本では欄を持たない（Issue #980）", async () => {
+      const bundleList = mappingBundlesOf(sized.list);
+      const writerBundle = bundleList.findIndex((ids) => ids.includes(X));
+      /** 捨てる前の合併と、N-map-04 が捨てる位置（書き手の束の余分な Y の添字） */
+      const preDrop = (script: (ids: readonly string[]) => unknown) => {
+        const merged = mergeMappingBundles(bundleList.map((ids) => script(ids)));
+        const positions = merged.candidate.requirements.flatMap((entry, index) =>
+          (entry as Entry)["requirementId"] === Y && merged.origins[index]?.bundle === writerBundle ? [index] : [],
+        );
+        return { candidate: merged.candidate, positions };
+      };
+      // 書き直しへ進む台本：捨てた件があり、残った問題が帰属できる
+      const rewritePre = preDrop(attributableOutside);
+      const rewrite = await runScripted(attributableOutside, [ofBundle(good, [X])], PROPERTY_LEDGER_VIEW_IDS);
+      expect(rewrite.rejected).toHaveLength(1);
+      expect(rewrite.rejected[0]?.response).toEqual(rewritePre.candidate);
+      expect((rewrite.rejected[0] as { readonly droppedResponsePositions?: readonly number[] } | undefined)?.droppedResponsePositions).toEqual(rewritePre.positions);
+      expect(rewritePre.positions).toHaveLength(1);
+      // 作り直しへ進む台本：捨てた件があり、一覧に無い ID が残る。添字は拒否の記録に残し、採用結果には N-map-04 を積まない
+      const rebuildPre = preDrop(unknownAndOutside);
+      const rebuild = await runScripted(unknownAndOutside, [good], PROPERTY_LEDGER_VIEW_IDS);
+      expect(rebuild.rejected).toHaveLength(1);
+      expect(rebuild.rejected[0]?.response).toEqual(rebuildPre.candidate);
+      expect((rebuild.rejected[0] as { readonly droppedResponsePositions?: readonly number[] } | undefined)?.droppedResponsePositions).toEqual(rebuildPre.positions);
+      expect(rebuildPre.positions).toHaveLength(1);
+      expect(rebuild.outcome.ok).toBe(true);
+      if (rebuild.outcome.ok) expect(rebuild.outcome.value.normalized.filter((entry) => entry.rule === "N-map-04")).toEqual([]);
+      // 捨てた件が無い台本は欄を持たない（今までと同じ記録）
+      const noDrop = await runScripted(attributableOnly, [ofBundle(good, [X])], PROPERTY_LEDGER_VIEW_IDS);
+      expect(noDrop.rejected).toHaveLength(1);
+      expect(noDrop.rejected[0]).not.toHaveProperty("droppedResponsePositions");
     });
 
     it("(4) 全体の作り直しの要求は、共通の窓口の形のやり直し（公開の callStructuredChecked が組む 2 本目）と、同じ前回の応答・同じ問題でバイト列が同じ（判断 3 の複製の照合）", async () => {

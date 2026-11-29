@@ -607,8 +607,14 @@ interface RejectedCandidateSlot {
   readonly bundle?: TestSpecRejectedBundle;
 }
 
+/**
+ * 断った候補の出力行（`BundleRejectedCandidate` に、N-map-04 で捨てた応答の位置を足した形。Issue #980）。`bundle.ts` の
+ * `BundleRejectedCandidate` は変えず、旗 `v12.ids` の C2 の形の拒否で非空のときだけ欄を持つ（捨てた件が無い回は欄を持たない）
+ */
+type BundleRejectedCandidateWithDropped = BundleRejectedCandidate & { readonly droppedResponsePositions?: readonly number[] };
+
 /** 断った候補に、対象・raw・一覧の SHA-256 と、問題ごとの参照元の SHA-256 を付ける（v1 と同じ形） */
-async function toBundleRejectedCandidate(slot: RejectedCandidateSlot): Promise<BundleRejectedCandidate> {
+async function toBundleRejectedCandidate(slot: RejectedCandidateSlot): Promise<BundleRejectedCandidateWithDropped> {
   const { candidate } = slot;
   const response = jsonValue(candidate.response);
   const responseSha256 = await materialDigest(response);
@@ -631,9 +637,12 @@ async function toBundleRejectedCandidate(slot: RejectedCandidateSlot): Promise<B
   if (candidate.kind === "shape") {
     // C2 の初回の形のやり直しを落ちた要件だけの書き直しにした回は、書き直した要件と保持した要件の数を足す（ID の値は書かない。Issue #660）
     const rewrite = (candidate as MappingRejectedCandidate).rewrite;
+    // N-map-04 で捨てた応答の位置は、非空のときだけ拒否の出力行へ引き継ぐ（捨てた件が無い回は欄を持たない。Issue #980）
+    const droppedResponsePositions = (candidate as MappingRejectedCandidate).droppedResponsePositions;
     return {
       ...head,
       ...(rewrite === undefined ? {} : { rewritten_requirements: rewrite.rewritten, kept_requirements: rewrite.kept }),
+      ...(droppedResponsePositions === undefined || droppedResponsePositions.length === 0 ? {} : { droppedResponsePositions }),
       response,
       response_sha256: responseSha256,
       problems: candidate.problems.map((problem) => ({ ...problem, reference_sha256: responseSha256 })),
@@ -1070,7 +1079,7 @@ async function runV11a(
     (candidate: RejectedCandidate, bundle?: TestSpecRejectedBundle): void => {
       rejectedCandidates.push({ stage, operation: null, call, candidate, ...(bundle === undefined ? {} : { bundle }) });
     };
-  const rejectedCandidateRows = (): Promise<readonly BundleRejectedCandidate[]> =>
+  const rejectedCandidateRows = (): Promise<readonly BundleRejectedCandidateWithDropped[]> =>
     Promise.all(rejectedCandidates.map(toBundleRejectedCandidate));
   const acceptSlot = async <T>(value: T, stageIndex: number): Promise<MaterialSlot<T>> => ({
     value,
