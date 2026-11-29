@@ -2234,31 +2234,35 @@ describe("旗 v12.ids：C1 語彙（3 束）→ C2 要件の写像 → J4 → C3
     return { outcome, candidates, mappingRequests };
   };
 
-  it("部分書き直しへ進む走り：rejected-mapping の実 JSON の第 1 回に、N-map-04 で捨てた応答の位置（[5]）が残る（Issue #980）", async () => {
+  it("部分書き直しへ進む走り：rejected-mapping の実 JSON の第 1 回に、N-map-04 で捨てた応答の位置（[5]）が dropped_response_positions として残る（Issue #980・#1009）", async () => {
     const { outcome, candidates } = await outsideBundleRun("rewrite");
     expect(outcome.stopped).toBeNull();
     expect(candidates).toHaveLength(1);
-    expect(candidates[0]).toMatchObject({ stage: "mapping", call: 1, round: 1, attempt: 1, kind: "shape", droppedResponsePositions: [5] });
+    expect(candidates[0]).toMatchObject({ stage: "mapping", call: 1, round: 1, attempt: 1, kind: "shape", dropped_response_positions: [5] });
+    // 書き出す欄は snake_case（同じ JSON のほかの欄に揃える）で、camelCase の欄は持たない（Issue #1009）
+    expect(candidates[0]).not.toHaveProperty("droppedResponsePositions");
     // 応答は捨てる前の合併（R6 が束 0 の余分と持ち主の 2 件）で、添字 5 は束 0 の余分の R6
     const response = candidates[0]?.["response"] as { readonly requirements: readonly { readonly requirementId: string }[] };
     expect(response.requirements.map((entry) => entry.requirementId)).toEqual(["R1", "R2", "R3", "R4", "R5", "R6", "R6"]);
   });
 
-  it("全要件の作り直しへ進む走り：rejected-mapping の実 JSON の第 1 回に、N-map-04 で捨てた応答の位置（[5]）が残る（Issue #980）", async () => {
+  it("全要件の作り直しへ進む走り：rejected-mapping の実 JSON の第 1 回に、N-map-04 で捨てた応答の位置（[5]）が dropped_response_positions として残る（Issue #980・#1009）", async () => {
     const { outcome, candidates, mappingRequests } = await outsideBundleRun("rebuild");
     expect(outcome.stopped).toBeNull();
     // 束 2 本＋全要件の作り直し 1 本
     expect(mappingRequests).toHaveLength(3);
     expect(candidates).toHaveLength(1);
-    expect(candidates[0]).toMatchObject({ stage: "mapping", call: 1, round: 1, attempt: 1, kind: "shape", droppedResponsePositions: [5] });
+    expect(candidates[0]).toMatchObject({ stage: "mapping", call: 1, round: 1, attempt: 1, kind: "shape", dropped_response_positions: [5] });
+    expect(candidates[0]).not.toHaveProperty("droppedResponsePositions");
     const response = candidates[0]?.["response"] as { readonly requirements: readonly { readonly requirementId: string }[] };
     expect(response.requirements.map((entry) => entry.requirementId)).toEqual(["R1", "R2", "R3", "R4", "R5", "R6", "R99", "R6"]);
   });
 
-  it("捨てない走り：rejected-mapping の実 JSON の候補は、捨てた位置の欄を持たない（Issue #980）", async () => {
+  it("捨てない走り：rejected-mapping の実 JSON の候補は、捨てた位置の欄（snake_case・camelCase とも）を持たない（Issue #980・#1009）", async () => {
     const { outcome, candidates } = await outsideBundleRun("none");
     expect(outcome.stopped).toBeNull();
     expect(candidates).toHaveLength(1);
+    expect(candidates[0]).not.toHaveProperty("dropped_response_positions");
     expect(candidates[0]).not.toHaveProperty("droppedResponsePositions");
   });
 
