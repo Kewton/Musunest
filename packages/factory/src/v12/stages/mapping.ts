@@ -540,9 +540,13 @@ export interface MappingRewriteCounts {
 
 /**
  * C2 が断った候補（初回の形のやり直しを落ちた要件だけの書き直しにした回と、C3 の拒否のあとの 2 回目は、書き直した要件と保持した
- * 要件の数を持つ。Issue #660・#661）
+ * 要件の数を持つ。Issue #660・#661）。束の合併から書き直し・作り直しへ進む回の 1 回目の記録だけ、N-map-04 で捨てた応答の位置
+ * （捨てる前の合併の `requirements` の添字の並び）を持ち、捨てた件が無い回は欄を持たない（Issue #980）
  */
-export type MappingRejectedCandidate = RejectedCandidate & { readonly rewrite?: MappingRewriteCounts };
+export type MappingRejectedCandidate = RejectedCandidate & {
+  readonly rewrite?: MappingRewriteCounts;
+  readonly droppedResponsePositions?: readonly number[];
+};
 
 /** C2 の結果（整えた表・その SHA-256・整える前の raw の応答・整えた中身）。参照の照合の数は成否によらず返す */
 export type MappingOutcome =
@@ -1460,7 +1464,9 @@ export async function runMapping(input: MappingInput): Promise<MappingOutcome> {
 /**
  * 初回の応答の問題が全部帰属できたときの形のやり直し（Issue #660）。落ちた要件だけを書き直させ（部分専用の規則・前回の写像・書き直す
  * 要件・その問題。schema と前置きの文書は初回と同じ）、応答の要件 ID の集合を照らし、前回の応答の残りと一覧の順に合併して C2' を
- * 全部掛ける。どこかで落ちれば追加の要求なく `unmet`（骨組みの形なら `malformed`）。試行の数は窓口の形のやり直しと同じ 2
+ * 全部掛ける。どこかで落ちれば追加の要求なく `unmet`（骨組みの形なら `malformed`）。試行の数は窓口の形のやり直しと同じ 2。
+ * 束の合併から進んだ回は、N-map-04 で捨てた件を `droppedResponses` に受け、通ったときの `normalized` の先頭に積む（初回で
+ * 通ったときと同じ並び。Issue #980）。捨てた位置は 1 回目の拒否の記録にだけ添える
  */
 async function rewriteFailedRequirements(
   input: MappingInput,
@@ -1469,12 +1475,22 @@ async function rewriteFailedRequirements(
   first: Extract<FirstCheck, { readonly kind: "rewrite" }>,
   tally: ReferenceTally,
   rejectionResponse: unknown = previous,
+  droppedResponses: readonly MappingNormalization[] = [],
+  droppedResponsePositions: readonly number[] = [],
 ): Promise<MappingOutcome> {
   const rewrite = first.groups.map((group) => group.requirementId);
   const counts: MappingRewriteCounts = { rewritten: rewrite.length, kept: input.list.requirements.length - rewrite.length };
-  const reject = (attempt: number, response: unknown, problems: readonly Problem[]): void =>
-    input.onRejected?.({ kind: "shape", round: 1, attempt, response, problems: withReference(problems, "response"), rewrite: counts });
-  reject(1, rejectionResponse, first.problems);
+  const reject = (attempt: number, response: unknown, problems: readonly Problem[], positions: readonly number[] = []): void =>
+    input.onRejected?.({
+      kind: "shape",
+      round: 1,
+      attempt,
+      response,
+      problems: withReference(problems, "response"),
+      rewrite: counts,
+      ...(positions.length === 0 ? {} : { droppedResponsePositions: positions }),
+    });
+  reject(1, rejectionResponse, first.problems, droppedResponsePositions);
   // 形が合わなかったので 1 回だけやり直す。この**やり直し**を共通の口へ告げる（窓口の形のやり直しと同じ数え方。Issue #446）
   input.gateway.noteRetry("shape");
   const accepted = (input.acceptedParts?.requirements.length ?? 0) > 0;
@@ -1520,7 +1536,12 @@ async function rewriteFailedRequirements(
   }
   return {
     ok: true,
-    value: { table: inspected.table, tableSha256: await nameTableSha256(inspected.table), response: merged, normalized: inspected.normalized },
+    value: {
+      table: inspected.table,
+      tableSha256: await nameTableSha256(inspected.table),
+      response: merged,
+      normalized: [...droppedResponses, ...inspected.normalized],
+    },
     references: tally.counts,
   };
 }
@@ -1594,7 +1615,8 @@ const candidateRequirementIdOf = (entry: unknown): string | undefined =>
  * 束の応答のうち、束の外の要件を書いた entry を候補から外す（純粋。N-map-04。Issue #975）。一覧にあり、その束の要件でない
  * 要件の entry を、**持ち主の束**の応答にその要件がちょうど 1 件あり、**書いた束**にもその要件がちょうど 1 件あるときだけ外す。
  * 持ち主の束に無い・持ち主の束で重なる・一覧に無い ID・同じ束の中の重なりは外さない（今までどおり C2' と帰属が落とす）。
- * 捨てた応答は要件ごとに `normalized` の N-map-04 の件に数える
+ * 捨てた応答は要件ごとに `normalized` の N-map-04 の件に数え、`droppedResponsePositions` に捨てた位置（捨てる前の候補の
+ * `requirements` の添字の並び。昇順）を返す（Issue #980）
  */
 export function dropOutsideBundleResponses(
   list: RequirementList,
@@ -1605,6 +1627,7 @@ export function dropOutsideBundleResponses(
   readonly candidate: { readonly requirements: readonly unknown[] };
   readonly origins: readonly MappingBundleOrigin[];
   readonly normalized: readonly MappingNormalization[];
+  readonly droppedResponsePositions: readonly number[];
 } {
   const listed = new Set(list.requirements.map((requirement) => requirement.id));
   const ownerOf = new Map<string, number>();
@@ -1631,7 +1654,7 @@ export function dropOutsideBundleResponses(
     if ((counts.get(id)?.get(origin.bundle) ?? 0) !== 1) return;
     dropped.add(index);
   });
-  if (dropped.size === 0) return { candidate, origins, normalized: [] };
+  if (dropped.size === 0) return { candidate, origins, normalized: [], droppedResponsePositions: [] };
   const requirements: unknown[] = [];
   const keptOrigins: MappingBundleOrigin[] = [];
   const droppedByRequirement = new Map<string, number>();
@@ -1652,7 +1675,12 @@ export function dropOutsideBundleResponses(
     removedRowIds: [],
     droppedResponses,
   }));
-  return { candidate: { requirements }, origins: keptOrigins, normalized };
+  return {
+    candidate: { requirements },
+    origins: keptOrigins,
+    normalized,
+    droppedResponsePositions: [...dropped],
+  };
 }
 
 /**
@@ -1733,9 +1761,9 @@ async function runBundledMapping(
   // N-map-04：束の外の応答を、持ち主の束の応答がちょうど 1 件あるときだけ候補から外す（旗 v12.ids の C2 だけ。Issue #975）。
   // 判別は ids の見方だけが持つ `t1IdsRuleTexts` で行う（ids off の v1.2 も台帳は渡る）
   const idsOn = ledger?.t1IdsRuleTexts !== undefined;
-  const { candidate, origins, normalized: droppedResponses } = idsOn
+  const { candidate, origins, normalized: droppedResponses, droppedResponsePositions } = idsOn
     ? dropOutsideBundleResponses(input.list, bundles, merged, mergedOrigins)
-    : { candidate: merged, origins: mergedOrigins, normalized: [] as const };
+    : { candidate: merged, origins: mergedOrigins, normalized: [] as const, droppedResponsePositions: [] as const };
   countMappingReferences(input.list, input.rows, candidate, tally);
   const inspected = (input.inspect ?? inspectMappingSourced)(
     input.list,
@@ -1778,15 +1806,16 @@ async function runBundledMapping(
   }
   const groups = inspected.ok || outside.length > 0 ? null : attributeMappingProblems(input.list, candidate, inspected).groups;
   if (groups !== null) {
-    return rewriteFailedRequirements(input, maxOutputTokens, candidate, { kind: "rewrite", problems, groups }, tally, merged);
+    return rewriteFailedRequirements(input, maxOutputTokens, candidate, { kind: "rewrite", problems, groups }, tally, merged, droppedResponses, droppedResponsePositions);
   }
-  return rebuildAllRequirements(input, maxOutputTokens, candidate, problems, tally, merged);
+  return rebuildAllRequirements(input, maxOutputTokens, candidate, problems, tally, merged, droppedResponsePositions);
 }
 
 /**
  * 初回の束の合併に帰属できない問題があったときの全体の作り直し（Issue #736）。今の規則・全要件の初回の要求に前回の応答（合併した
  * 候補）と問題を足して 1 回だけ呼ぶ（形の再試行として共通の口へ告げる。共通の窓口の形のやり直しと同じ数え方）。最後の応答の骨組みが
- * 合わなければ `malformed`、C2' に落ちれば `unmet`（どちらも試行 2。追加の要求をしない）
+ * 合わなければ `malformed`、C2' に落ちれば `unmet`（どちらも試行 2。追加の要求をしない）。束の合併から進んだ回は、N-map-04 で
+ * 捨てた応答の位置を 1 回目の拒否の記録に添える（Issue #980）
  */
 async function rebuildAllRequirements(
   input: MappingInput,
@@ -1795,10 +1824,14 @@ async function rebuildAllRequirements(
   problems: readonly Problem[],
   tally: ReferenceTally,
   rejectionResponse: unknown = previous,
+  droppedResponsePositions: readonly number[] = [],
 ): Promise<MappingOutcome> {
-  const reject = (attempt: number, response: unknown, rejected: readonly Problem[]): void =>
-    input.onRejected?.(shapeRejectedCandidate(1, { attempt, output: response, problems: rejected }));
-  reject(1, rejectionResponse, problems);
+  const reject = (attempt: number, response: unknown, rejected: readonly Problem[], positions: readonly number[] = []): void =>
+    input.onRejected?.({
+      ...(shapeRejectedCandidate(1, { attempt, output: response, problems: rejected }) as MappingRejectedCandidate),
+      ...(positions.length === 0 ? {} : { droppedResponsePositions: positions }),
+    });
+  reject(1, rejectionResponse, problems, droppedResponsePositions);
   input.gateway.noteRetry("shape");
   const request = withRebuildData({ ...mappingWholeRequestOf(input), maxOutputTokens }, previous, problems);
   const answer = await callStructuredChecked(input.gateway, { request, check: (output) => ({ ok: true, value: output }) });
