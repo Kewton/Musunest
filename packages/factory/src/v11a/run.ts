@@ -609,9 +609,10 @@ interface RejectedCandidateSlot {
 
 /**
  * 断った候補の出力行（`BundleRejectedCandidate` に、N-map-04 で捨てた応答の位置を足した形。Issue #980）。`bundle.ts` の
- * `BundleRejectedCandidate` は変えず、旗 `v12.ids` の C2 の形の拒否で非空のときだけ欄を持つ（捨てた件が無い回は欄を持たない）
+ * `BundleRejectedCandidate` は変えず、旗 `v12.ids` の C2 の形の拒否で非空のときだけ欄を持つ（捨てた件が無い回は欄を持たない）。
+ * 書き出す欄の名前は、同じ JSON のほかの欄に合わせて snake_case にする（内部の TypeScript の名前は `droppedResponsePositions` のまま。Issue #1009）
  */
-type BundleRejectedCandidateWithDropped = BundleRejectedCandidate & { readonly droppedResponsePositions?: readonly number[] };
+type BundleRejectedCandidateWithDropped = BundleRejectedCandidate & { readonly dropped_response_positions?: readonly number[] };
 
 /** 断った候補に、対象・raw・一覧の SHA-256 と、問題ごとの参照元の SHA-256 を付ける（v1 と同じ形） */
 async function toBundleRejectedCandidate(slot: RejectedCandidateSlot): Promise<BundleRejectedCandidateWithDropped> {
@@ -637,12 +638,13 @@ async function toBundleRejectedCandidate(slot: RejectedCandidateSlot): Promise<B
   if (candidate.kind === "shape") {
     // C2 の初回の形のやり直しを落ちた要件だけの書き直しにした回は、書き直した要件と保持した要件の数を足す（ID の値は書かない。Issue #660）
     const rewrite = (candidate as MappingRejectedCandidate).rewrite;
-    // N-map-04 で捨てた応答の位置は、非空のときだけ拒否の出力行へ引き継ぐ（捨てた件が無い回は欄を持たない。Issue #980）
+    // N-map-04 で捨てた応答の位置は、非空のときだけ拒否の出力行へ引き継ぐ（捨てた件が無い回は欄を持たない。Issue #980）。
+    // 書き出す欄は snake_case にする（内部の名前は camelCase のまま。Issue #1009）
     const droppedResponsePositions = (candidate as MappingRejectedCandidate).droppedResponsePositions;
     return {
       ...head,
       ...(rewrite === undefined ? {} : { rewritten_requirements: rewrite.rewritten, kept_requirements: rewrite.kept }),
-      ...(droppedResponsePositions === undefined || droppedResponsePositions.length === 0 ? {} : { droppedResponsePositions }),
+      ...(droppedResponsePositions === undefined || droppedResponsePositions.length === 0 ? {} : { dropped_response_positions: droppedResponsePositions }),
       response,
       response_sha256: responseSha256,
       problems: candidate.problems.map((problem) => ({ ...problem, reference_sha256: responseSha256 })),

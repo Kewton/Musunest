@@ -430,6 +430,8 @@ describe("初回の束（要件 5 件ごと。#627 で戻した束を、束の�
     const { sized, good } = sizedOf(12);
     const X = sized.ids[3] as string;
     const Y = sized.ids[7] as string;
+    // 束 2 の先頭（捨てた件を 2 つにする台本で、Y の束から余計に書く相手。Issue #1009）
+    const W = sized.ids[10] as string;
     const goodEntries = (): Entry[] => (good["requirements"] as Entry[]).map((entry) => ({ ...entry }));
     const withUnknownRole = (list: readonly Entry[], ids: readonly string[]): Entry[] =>
       list.map((entry) => (ids.includes(entry["requirementId"] as string) ? { ...entry, roles: [...(entry["roles"] as Entry[]), { id: "E1.F99", basis: "stated", reason: null }] } : entry));
@@ -525,6 +527,21 @@ describe("初回の束（要件 5 件ごと。#627 で戻した束を、束の�
     };
     /** 捨てた件が無い台本（X に帰属できる問題だけ。Issue #980） */
     const attributableOnly = (ids: readonly string[]): unknown => withEntries(withUnknownRole(ofBundle(good, ids)["requirements"] as Entry[], [X]));
+    /**
+     * 捨てた件が 2 つあり、捨てる前と捨てた後で添字がずれる台本（Issue #1009）。束 0 が束 1 の Y と束 2 の W を**先頭に**余計に書き
+     * （合併の添字 0・1。どちらも持ち主の束に 1 件だけあるので N-map-04 が捨てる）、自分の要件 X に帰属できる問題（表に無い所属）を
+     * 持つ。捨てる前は Y・W が 0・1 で、捨てた後の同じ要件（持ち主の束の Y・W）は 7・10 にいる。記録が捨てる前の添字（0・1）であることを、
+     * 捨てた後の添字（7・10）とは違うことで照らす
+     */
+    const twoOutside = (ids: readonly string[]): unknown => {
+      const base = ofBundle(good, ids)["requirements"] as Entry[];
+      if (!ids.includes(X)) return withEntries(base);
+      return withEntries([
+        goodEntries()[sized.ids.indexOf(Y)] as Entry,
+        goodEntries()[sized.ids.indexOf(W)] as Entry,
+        ...withUnknownRole(base, [X]),
+      ]);
+    };
 
     it.each(mixtures)("(4) 帰属しない問題（$label）が 1 つでも混ざると、全要件を今の規則で 1 要求で作り直す（前回の応答＝合併した候補・前回の形の問題）。通れば表", async ({ bundle, message }) => {
       const raw = (ids: readonly string[]) => {
@@ -668,6 +685,29 @@ describe("初回の束（要件 5 件ごと。#627 で戻した束を、束の�
       const noDrop = await runScripted(attributableOnly, [ofBundle(good, [X])], PROPERTY_LEDGER_VIEW_IDS);
       expect(noDrop.rejected).toHaveLength(1);
       expect(noDrop.rejected[0]).not.toHaveProperty("droppedResponsePositions");
+    });
+
+    it("(4) 拒否の記録：捨てた件が 2 つ以上あり、捨てる前と捨てた後で添字がずれる台本でも、位置は捨てる前の合併の添字である（捨てた後の添字に替えると赤。Issue #1009）", async () => {
+      const bundleList = mappingBundlesOf(sized.list);
+      // 捨てる前の合併（束 0 の先頭に余分な Y・W。束の順に並べる）
+      const merged = mergeMappingBundles(bundleList.map((ids) => twoOutside(ids)));
+      const preDropIds = merged.candidate.requirements.map((entry) => (entry as Entry)["requirementId"]);
+      // 捨てる前：Y・W を余計に書いた 2 件は先頭（捨てる前の合併の添字 0・1）。持ち主の束の Y・W は要件の一覧（sized.ids）では
+      // 添字 7・10 で、この合併では先頭の余分な 2 件の分だけ後ろへずれて 9・12 にいる（7・10 は一覧の添字で、合併の添字ではない）
+      expect(preDropIds).toEqual([Y, W, ...sized.ids]);
+      const { rejected, outcome } = await runScripted(twoOutside, [ofBundle(good, [X])], PROPERTY_LEDGER_VIEW_IDS);
+      expect(rejected).toHaveLength(1);
+      // 応答は捨てる前の合併のまま
+      expect(rejected[0]?.response).toEqual(merged.candidate);
+      // 位置は捨てる前の合併の添字（0・1）。捨てた後の合併の添字（Y・W は 7・10 に詰まる）ではない
+      const positions = (rejected[0] as { readonly droppedResponsePositions?: readonly number[] } | undefined)?.droppedResponsePositions;
+      expect(positions).toEqual([0, 1]);
+      const postDropIds = (outcome.ok ? (outcome.value.response as Entry)["requirements"] : []) as readonly Entry[];
+      expect(postDropIds.map((entry) => entry["requirementId"])).toEqual(sized.ids);
+      // 捨てた後の添字（Y・W がいる 7・10）とは違う（変異で赤になることを、期待そのものが区別できることで照らす）
+      const postDropPositions = postDropIds.flatMap((entry, index) => ([Y, W].includes(entry["requirementId"] as string) ? [index] : []));
+      expect(postDropPositions).toEqual([sized.ids.indexOf(Y), sized.ids.indexOf(W)]);
+      expect(positions).not.toEqual(postDropPositions);
     });
 
     it("(4) 全体の作り直しの要求は、共通の窓口の形のやり直し（公開の callStructuredChecked が組む 2 本目）と、同じ前回の応答・同じ問題でバイト列が同じ（判断 3 の複製の照合）", async () => {
