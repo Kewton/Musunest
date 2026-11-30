@@ -272,6 +272,23 @@ export interface CatalogTarget {
   readonly status: CatalogTargetStatus;
 }
 
+/**
+ * 目録が点検した対象 1 つの、判定の生の値（Issue #1007）。**判定が得られなかった値は `null`** で、値 0 と
+ * 区別する。洗い出しへ渡す `reviewed`（`CatalogTarget`）とは**別の並び**にする——`reviewed` は要求の
+ * 材料として LLM へ送るので、欄を足すと要求のバイト列が変わる。
+ */
+export interface CatalogTraceTarget {
+  readonly requirementId: string;
+  readonly facetId: string;
+  /** 集計の門の値（不明は `null`） */
+  readonly gate: number | null;
+  /** 「当てはまるか」の値（不明は `null`） */
+  readonly applies: number | null;
+  /** 「決まっているか」の値（不明は `null`） */
+  readonly specified: number | null;
+  readonly status: CatalogTargetStatus;
+}
+
 /** 目録の判定の結果 */
 export interface CatalogResult {
   /** 指定されていない観点（当てはまるかつ閾値より低いものだけ）。要件の順・観点の順に並ぶ */
@@ -282,6 +299,11 @@ export interface CatalogResult {
    * ——既定で閉じるのは呼ぶ側（`runPlan`）の仕事である。要件の順・観点の順に並ぶ。
    */
   readonly reviewed: readonly CatalogTarget[];
+  /**
+   * 点検した対象ごとの判定の生の値（Issue #1007）。要件の順・観点の順に並ぶ。要件が 1 件も無いときは
+   * 持たない（`reviewed` などと同じ空の結果）。
+   */
+  readonly trace?: readonly CatalogTraceTarget[];
 }
 
 /** 目録の判定が受け取るもの */
@@ -406,6 +428,8 @@ export async function runCatalog(input: CatalogInput): Promise<CatalogResult> {
   const judgments: CatalogJudgment[] = [];
   // 点検した対象の一覧（要件 × 観点 と結果。Issue #419）
   const reviewed: CatalogTarget[] = [];
+  // 点検した対象ごとの判定の生の値（Issue #1007。`reviewed` とは別の並び）
+  const trace: CatalogTraceTarget[] = [];
   for (const requirement of input.requirements) {
     const gateName = catalogGateQuestionName(requirement.id);
     const gate = judgmentValue(response.answers[gateName]);
@@ -440,16 +464,28 @@ export async function runCatalog(input: CatalogInput): Promise<CatalogResult> {
       });
       // 点検した対象の一覧に、要件 × 観点 の結果を加える（欠け・Noul 以外・非有限・0〜1 の外は
       // 値 0 と区別して「判定不明」にする。Issue #419）
+      const appliesJudgment = judgmentValue(response.answers[appliesName]);
+      const specifiedJudgment = judgmentValue(response.answers[specifiedName]);
+      const status = catalogTargetStatus({
+        aggregation: CATALOG_AGGREGATION_FACET_IDS.has(facet.id),
+        gate,
+        applies: appliesJudgment,
+        specified: specifiedJudgment,
+        threshold: input.threshold,
+      });
       reviewed.push({
         requirementId: requirement.id,
         facetId: facet.id,
-        status: catalogTargetStatus({
-          aggregation: CATALOG_AGGREGATION_FACET_IDS.has(facet.id),
-          gate,
-          applies: judgmentValue(response.answers[appliesName]),
-          specified: judgmentValue(response.answers[specifiedName]),
-          threshold: input.threshold,
-        }),
+        status,
+      });
+      // 判定の生の値も残す（不明は null。Issue #1007）
+      trace.push({
+        requirementId: requirement.id,
+        facetId: facet.id,
+        gate: gate.kind === "known" ? gate.value : null,
+        applies: appliesJudgment.kind === "known" ? appliesJudgment.value : null,
+        specified: specifiedJudgment.kind === "known" ? specifiedJudgment.value : null,
+        status,
       });
       // 集計を含まないと分かっている要件では、集計の観点を未解決の事項にしない（Issue #384）
       if (gateClosed && CATALOG_AGGREGATION_FACET_IDS.has(facet.id)) continue;
@@ -466,7 +502,7 @@ export async function runCatalog(input: CatalogInput): Promise<CatalogResult> {
       }
     }
   }
-  return { unspecified, judgments, reviewed };
+  return { unspecified, judgments, reviewed, trace };
 }
 
 /**

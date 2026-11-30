@@ -25,6 +25,7 @@ import {
   runCli,
 } from "./cli.js";
 import { costOfUsageUsd, type TokenRates } from "./budget.js";
+import { AGENT_LIMITS, type AgentLimits } from "./limits.js";
 import * as runModule from "./run.js";
 import * as planRunModule from "./plan/run-plan.js";
 import { BUNDLE_MANIFEST_FILE, VERIFICATION_FILE } from "./bundle.js";
@@ -61,6 +62,7 @@ import {
 } from "./cli-plan.js";
 import { createFakeJudge } from "./judge-fake.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "./judge.js";
+import { OpenAiAdapterError } from "./openai.js";
 import type {
   LlmClient,
   LlmStructuredRequest,
@@ -694,6 +696,13 @@ interface PlanSurfaceCheckShape {
     readonly adapter: string;
     readonly confidence: number | null;
     readonly evidence_id: string | null;
+    readonly unchecked_origin?: string;
+    readonly unchecked_kind?: string;
+    readonly bundle_failures?: readonly {
+      readonly stage: string;
+      readonly origin: string;
+      readonly kind: string;
+    }[];
   }[];
 }
 
@@ -1939,6 +1948,72 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
       },
     ]);
     // 確定したので Build が流れる
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("仕分けの束が例外でも、聞き直しで答えが返れば確定し、診断に救われた印（束の例外）が残る", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_ONE_CLAIM),
+      ...recordedRunFromPlan(),
+    ]);
+    const answering = createFakeJudge({
+      ...catalogAnswers(),
+      ...coverAnswers([]),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+    });
+    // 仕分けの束（1 回目）だけ例外で返し、申告ごとの聞き直し（2 回目）は答える（Issue #1006）
+    let triageCalls = 0;
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (Object.keys(request.questions).some((name) => name.startsWith("plan-triage:"))) {
+          triageCalls += 1;
+          if (triageCalls === 1) throw new OpenAiAdapterError("timeout", "秘密の文");
+        }
+        return answering.judge(request);
+      },
+    };
+    const dir = `${directory}/surface-check-retried`;
+    const answersPath = "surface-check-retried-answers.json";
+    const spy = vi.spyOn(runModule, "runGeneration");
+
+    await runCli({
+      argv: ["--", "request.txt", "--out", dir, "--plan", "--answers", answersPath],
+      env: { [API_KEY_ENV]: "sk-FAKE" },
+      readFile: async (path) => (path === answersPath ? JSON.stringify({}) : SOURCE_TEXT),
+      writeFile: async (path, text) => {
+        await fs.writeFile(path, text, "utf8");
+      },
+      makeDirectory: async (path) => {
+        await fs.mkdir(path, { recursive: true });
+      },
+      loadDocuments: async () => SAMPLE_DOCUMENTS,
+      makeClient: () => recording.client,
+      makeLlmJudge: () => judge,
+      now: () => 0,
+      log: () => {},
+    });
+
+    // 一時的な失敗で止めず、聞き直しで受理事項として確定まで進む
+    const record = await readPlanRecord(dir);
+    expect(record.outcome).toBe("confirmed");
+    expect(record.surface_check.accepted).toBe(1);
+    expect(record.surface_check.unchecked).toBe(0);
+    expect(triageCalls).toBe(2);
+    // 診断ファイルには、束の例外の段・出どころ・種類（救われた印）が残る
+    const diagnostic = await readSurfaceCheck(dir);
+    expect(diagnostic.claims[0]).toMatchObject({
+      index: 0,
+      stage: "support",
+      classification: "supports",
+      bundle_failures: [{ stage: "triage", origin: "llm", kind: "timeout" }],
+    });
+    // 答えが返ったので、未点検の例外の欄は持たない。文も載らない
+    expect(diagnostic.claims[0]).not.toHaveProperty("unchecked_origin");
+    expect(diagnostic.claims[0]).not.toHaveProperty("unchecked_kind");
+    expect(JSON.stringify(diagnostic)).not.toContain("秘密の文");
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
@@ -3774,6 +3849,8 @@ async function runPlanOnly(input: {
   readonly deadlineMs?: number;
   /** 走りの単価（省けば受入の表から。直す前の単価を差し込む。Issue #829） */
   readonly rates?: TokenRates;
+  /** 上限（総呼び出し数の停止を作る。Issue #1007 の試験） */
+  readonly limits?: AgentLimits;
 }): Promise<{ readonly code: number; readonly lines: readonly string[] }> {
   const lines: string[] = [];
   const code = await runCli({
@@ -3793,6 +3870,7 @@ async function runPlanOnly(input: {
     terminal: input.terminal ?? fakeTerminal([...PLAN_ONLY_TERMINAL_LINES]),
     ...(input.deadlineMs === undefined ? {} : { deadlineMs: input.deadlineMs }),
     ...(input.rates === undefined ? {} : { rates: input.rates }),
+    ...(input.limits === undefined ? {} : { limits: input.limits }),
     log: (line) => lines.push(line),
   });
   return { code, lines };
@@ -5379,7 +5457,7 @@ describe("Plan の停止の記録（記録の写しと古い形。Issue #957）"
     expect(read["outcome"]).toBe(record.outcome);
   });
 
-  it("申告の診断に、例外の出どころと種類を、例外で未点検にしたときだけ載せる", () => {
+  it("申告の診断に、例外の出どころと種類と、束が失敗した段を、その欄があるときだけ載せる", () => {
     const base = {
       check: 1,
       requirementId: "R-1",
@@ -5396,13 +5474,36 @@ describe("Plan の停止の記録（記録の写しと古い形。Issue #957）"
     const result = {
       surfaceCheckDiagnostics: [
         { ...base, index: 0, uncheckedOrigin: "jev", uncheckedKind: "network" },
-        { ...base, index: 1 },
+        // 束が失敗した段は、失敗した順に 3 段とも並べる（救われた印。未点検の例外は無い）
+        {
+          ...base,
+          index: 1,
+          classification: "vocabulary-hole",
+          bundleFailures: [
+            { stage: "triage", origin: "llm", kind: "timeout" },
+            { stage: "support", origin: "jev", kind: "network" },
+            { stage: "recheck", origin: "other", kind: "other" },
+          ],
+        },
+        { ...base, index: 2 },
       ],
     } as unknown as PlanResult;
     const diagnostic = buildSurfaceCheckDiagnostic({ result, planId: "plan-1" });
     expect(diagnostic.claims[0]).toMatchObject({ unchecked_origin: "jev", unchecked_kind: "network" });
+    expect(diagnostic.claims[0]).not.toHaveProperty("bundle_failures");
+    // 束の失敗（救われた印）は、未点検の例外とは別の欄で、段・出どころ・種類の並びとして載る（Issue #1006）
+    expect(diagnostic.claims[1]).toMatchObject({
+      bundle_failures: [
+        { stage: "triage", origin: "llm", kind: "timeout" },
+        { stage: "support", origin: "jev", kind: "network" },
+        { stage: "recheck", origin: "other", kind: "other" },
+      ],
+    });
     expect(diagnostic.claims[1]).not.toHaveProperty("unchecked_origin");
     expect(diagnostic.claims[1]).not.toHaveProperty("unchecked_kind");
+    expect(diagnostic.claims[2]).not.toHaveProperty("unchecked_origin");
+    expect(diagnostic.claims[2]).not.toHaveProperty("unchecked_kind");
+    expect(diagnostic.claims[2]).not.toHaveProperty("bundle_failures");
     // 文・状態コードは載らない（出どころと種類だけ）
     const text = JSON.stringify(diagnostic);
     expect(text).not.toContain("秘密の文");
@@ -5537,5 +5638,305 @@ describe("Plan の停止の記録に本文を入れない（Issue #957）", () =
       })),
     };
     expect(JSON.stringify(added)).not.toContain(mark);
+  });
+});
+
+// ── Issue #1007：目録の判定の値と、答え由来の要件の系統の根を、別ファイルに残す ──────────────
+//
+// **記録だけ**の直しである。新しいファイル 1 本に、目録の行と系統の行を書く。既存の記録（往復・結果・
+// 申告の診断・逆照合の診断・関係の記録）の中身は変えない。値（要件の文・問い・答え・事項の文）は入れない。
+
+/**
+ * Issue #1007 の新しいファイル名と版。**比較元の製品コードには無い**ので、試験では文字列で持つ——HEAD の
+ * 試験を比較元に当てたとき、ファイルの読み込み（import）で既存の試験まで落とさないためである。
+ */
+const CATALOG_TRACE_FILE = "plan-catalog-trace.json";
+const CATALOG_TRACE_SCHEMA = "musunest-factory/plan-catalog-trace/v1";
+
+interface PlanCatalogTraceShape {
+  readonly schema_version: string;
+  readonly plan_id: string;
+  readonly catalog: readonly Record<string, unknown>[];
+  readonly lineage: readonly Record<string, unknown>[];
+}
+
+async function readCatalogTrace(dir: string): Promise<PlanCatalogTraceShape> {
+  return JSON.parse(await fs.readFile(`${dir}/${CATALOG_TRACE_FILE}`, "utf8")) as PlanCatalogTraceShape;
+}
+
+describe("目録の判定の値と、答え由来の要件の系統の根を、別ファイルに残す（04 §7・Issue #1007）", () => {
+  it("確定した走りで、初回と差分の目録の行と、答えごとの系統の行が新しいファイルに出て、文は出ない", async () => {
+    const dir = `${directory}/catalog-trace-confirmed`;
+    const { code } = await runPlanOnly({ dir });
+    expect(code).toBe(EXIT_OK);
+
+    const trace = await readCatalogTrace(dir);
+    expect(trace.schema_version).toBe(CATALOG_TRACE_SCHEMA);
+    expect(trace.plan_id).toBe("local-plan-0");
+    // 初回 2 要件 × 6 観点 + 差分 3 要件 × 6 観点
+    expect(trace.catalog).toHaveLength(2 * CATALOG_FACETS.length + 3 * CATALOG_FACETS.length);
+    expect(trace.catalog.filter((row) => row["check"] === 1)).toHaveLength(2 * CATALOG_FACETS.length);
+    expect(trace.catalog.filter((row) => row["check"] === 2)).toHaveLength(3 * CATALOG_FACETS.length);
+    // 偽の判定はすべて「決まっている」なので、開いた観点は無い
+    expect(trace.catalog.every((row) => row["disposition"] === "not-open")).toBe(true);
+    // 系統の行：3 つの答えの親は、問いの主の事項の対象の要件（R-1・R-1・R-2）。どれも根は同じ
+    expect(trace.lineage).toEqual([
+      {
+        answer_id: "A:Q1-1",
+        requirement_id: "R:A:Q1-1",
+        parent_requirement_id: "R-1",
+        root_requirement_id: "R-1",
+        depth: 1,
+      },
+      {
+        answer_id: "A:Q1-2",
+        requirement_id: "R:A:Q1-2",
+        parent_requirement_id: "R-1",
+        root_requirement_id: "R-1",
+        depth: 1,
+      },
+      {
+        answer_id: "A:Q1-3",
+        requirement_id: "R:A:Q1-3",
+        parent_requirement_id: "R-2",
+        root_requirement_id: "R-2",
+        depth: 1,
+      },
+    ]);
+
+    // 台本の要件の文・問い・答え・事項の文が現れない（ID・観点 ID・数・有限の分類だけ）
+    const text = await fs.readFile(`${dir}/${CATALOG_TRACE_FILE}`, "utf8");
+    for (const requirement of REQUIREMENT_LIST_OUTPUT.requirements) expect(text).not.toContain(requirement.text);
+    for (const question of QUESTIONS_THREE.questions) expect(text).not.toContain(question.text);
+    for (const asked of QUESTIONS_THREE.questions) {
+      for (const option of asked.choices) expect(text).not.toContain(option.text);
+    }
+    expect(text).not.toContain("誰の分を数えるか");
+    expect(text).not.toContain("合計の丸め方");
+    expect(text).not.toContain("全員で数える");
+    expect(text).not.toContain('"text"');
+  });
+
+  it("差分点検が無い走りは、初回の目録の行だけを持つ（系統の行は空）", async () => {
+    const dir = `${directory}/catalog-trace-no-diff`;
+    const recording = planOnlyCleanRecording();
+    const { code } = await runPlanOnly({
+      dir,
+      recording: recording.client,
+      judge: cleanJudge(),
+      terminal: fakeTerminal([...CONFIRM_ONLY_TERMINAL_LINES]),
+    });
+    expect(code).toBe(EXIT_OK);
+
+    const trace = await readCatalogTrace(dir);
+    expect(trace.catalog).toHaveLength(2 * CATALOG_FACETS.length);
+    expect(trace.catalog.every((row) => row["check"] === 1 && row["round"] === 1)).toBe(true);
+    expect(trace.lineage).toEqual([]);
+  });
+
+  it("途中で止まった走り（予算・締切・段の失敗）でも、新しいファイルが書かれ、そこまでの行を持つ", async () => {
+    // 予算で止まる（目録を呼ぶ前）
+    const budgetDir = `${directory}/catalog-trace-budget`;
+    await runPlanOnly({ dir: budgetDir, extraArgs: ["--budget", "0.000001"] });
+    const budget = await readCatalogTrace(budgetDir);
+    expect(budget.schema_version).toBe(CATALOG_TRACE_SCHEMA);
+    expect(budget.catalog).toEqual([]);
+
+    // 初回の洗い出しで止まる（目録の行は書かれ、事項の登録に届いていない行は not-open のまま）
+    const surfaceFailedDir = `${directory}/catalog-trace-surface-failed`;
+    const surfaceFailedRecording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+    ]);
+    await runPlanOnly({
+      dir: surfaceFailedDir,
+      recording: surfaceFailedRecording.client,
+      judge: createFakeJudge(catalogUnspecifiedFor({ "R-1": ["aggregation"] })),
+    });
+    const surfaceFailed = await readCatalogTrace(surfaceFailedDir);
+    expect(surfaceFailed.catalog).toHaveLength(2 * CATALOG_FACETS.length);
+    expect(surfaceFailed.catalog.every((row) => row["disposition"] === "not-open")).toBe(true);
+    const unreflected = surfaceFailed.catalog.find(
+      (row) => row["requirement_id"] === "R-1" && row["facet_id"] === "aggregation",
+    );
+    expect(unreflected?.["status"]).toBe("開いている");
+
+    // 締切で止まる（P6 の判定の直前。目録は初回と差分の両方を終えている）
+    const deadlineDir = `${directory}/catalog-trace-deadline`;
+    let clock = 0;
+    const deadlineBase = planOnlyJudge();
+    const deadlineJudge: Judge = {
+      async judge(request) {
+        if (Object.keys(request.questions).some((name) => name.startsWith("cover:"))) clock = 1001;
+        return deadlineBase.judge(request);
+      },
+    };
+    await runPlanOnly({ dir: deadlineDir, judge: deadlineJudge, deadlineMs: 1000, now: () => clock });
+    const deadline = await readCatalogTrace(deadlineDir);
+    expect(deadline.catalog).toHaveLength(2 * CATALOG_FACETS.length + 3 * CATALOG_FACETS.length);
+    expect(deadline.lineage).toHaveLength(3);
+
+    // 総呼び出し数で止まる（P1・P2 と目録の判定のあと、洗い出しの呼び出しで止まる）
+    const callLimitDir = `${directory}/catalog-trace-call-limit`;
+    await runPlanOnly({ dir: callLimitDir, limits: { ...AGENT_LIMITS, callCount: 3 } });
+    const callLimit = await readCatalogTrace(callLimitDir);
+    expect(callLimit.catalog).toHaveLength(2 * CATALOG_FACETS.length);
+    expect(callLimit.lineage).toEqual([]);
+
+    // 段の失敗で止まる（問いの段。目録の初回だけを終えている）
+    const failedDir = `${directory}/catalog-trace-failed`;
+    const failedRecording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_THREE),
+      structured({ questions: "並びでない" }),
+      structured({ questions: "並びでない" }),
+    ]);
+    await runPlanOnly({
+      dir: failedDir,
+      extraArgs: ["--answers", "empty.json"],
+      readFile: async (path) => (path === "empty.json" ? JSON.stringify({}) : SOURCE_TEXT),
+      recording: failedRecording.client,
+      judge: createFakeJudge(catalogAnswers()),
+    });
+    const failed = await readCatalogTrace(failedDir);
+    expect(failed.catalog).toHaveLength(2 * CATALOG_FACETS.length);
+    expect(failed.catalog.every((row) => row["check"] === 1)).toBe(true);
+    expect(failed.lineage).toEqual([]);
+  });
+});
+
+// ── Issue #1008：差分点検が目録と洗い出しへ渡した入力を、別ファイルに写して残す ──────────────
+//
+// **記録だけ**の直しである。新しいファイル 1 本に、差分点検 1 回ごとの入力を、渡した値のまま書く。既存の
+// 記録（往復・結果・申告の診断・逆照合の診断・関係の記録・目録の trace）と、納品物・manifest の中身は
+// 変えない。差分点検が無い走りは空の並び。
+
+/**
+ * Issue #1008 の新しいファイル名と版。**比較元の製品コードには無い**ので、試験では文字列で持つ——HEAD の
+ * 試験を比較元に当てたとき、ファイルの読み込み（import）で既存の試験まで落とさないためである。
+ */
+const DIFF_INPUT_TRACE_FILE = "plan-diff-input-trace.json";
+const DIFF_INPUT_TRACE_SCHEMA = "musunest-factory/plan-diff-input-trace/v1";
+
+interface PlanDiffInputTraceShape {
+  readonly schema_version: string;
+  readonly plan_id: string;
+  readonly diffs: readonly Record<string, unknown>[];
+}
+
+async function readDiffInputTrace(dir: string): Promise<PlanDiffInputTraceShape> {
+  return JSON.parse(await fs.readFile(`${dir}/${DIFF_INPUT_TRACE_FILE}`, "utf8")) as PlanDiffInputTraceShape;
+}
+
+describe("差分点検が目録と洗い出しへ渡した入力を、別ファイルに残す（04 §7・Issue #1008）", () => {
+  it("確定した走りで、差分点検 1 回ごとの写しが新しいファイルに出て、渡した値（要件の文・事項の文）を含む", async () => {
+    const dir = `${directory}/diff-input-trace-confirmed`;
+    const { code } = await runPlanOnly({ dir });
+    expect(code).toBe(EXIT_OK);
+
+    const trace = await readDiffInputTrace(dir);
+    expect(trace.schema_version).toBe(DIFF_INPUT_TRACE_SCHEMA);
+    expect(trace.plan_id).toBe("local-plan-0");
+    // 3 問に答えたあとの差分点検 1 回（往復の版 2・点検の版 2）。差分は答え由来の 3 要件
+    expect(trace.diffs).toHaveLength(1);
+    const diff = trace.diffs[0] as {
+      readonly round: number;
+      readonly check: number;
+      readonly catalogRequirements: readonly { readonly id: string; readonly text: string }[];
+      readonly surface: {
+        readonly list: { readonly requirements: readonly { readonly id: string }[] };
+        readonly targetRequirementIds: readonly string[];
+        readonly context?: unknown;
+      };
+      readonly issues: readonly Record<string, unknown>[];
+    };
+    expect(diff.round).toBe(2);
+    expect(diff.check).toBe(2);
+    expect(diff.catalogRequirements.map((requirement) => requirement.id)).toEqual([
+      "R:A:Q1-1",
+      "R:A:Q1-2",
+      "R:A:Q1-3",
+    ]);
+    expect(diff.surface.targetRequirementIds).toEqual(["R:A:Q1-1", "R:A:Q1-2", "R:A:Q1-3"]);
+    expect(diff.surface.context).toBeDefined();
+
+    // 渡した値のまま（要件の文・事項の文）を含む——探針がそのまま段へ渡せる
+    const text = await fs.readFile(`${dir}/${DIFF_INPUT_TRACE_FILE}`, "utf8");
+    for (const requirement of REQUIREMENT_LIST_OUTPUT.requirements) {
+      // 初回の要件は文脈と索引に現れる（点検の対象ではない）
+      expect(text).toContain(requirement.text);
+    }
+    // 答え由来の要件の文（選択肢の文）も、渡した値として入る
+    expect(text).toContain("全員");
+    // 事項の索引は ID・状態・由来・対象の要件 ID・観点 ID だけ（事項の文は持たない）
+    const issueRowKeys = ["facetId", "issueId", "origin", "requirementId", "status"];
+    for (const row of diff.issues) {
+      expect(Object.keys(row)).toHaveLength(issueRowKeys.length);
+      expect(Object.keys(row)).toEqual(expect.arrayContaining(issueRowKeys));
+    }
+  });
+
+  it("差分点検が無い走りは空の並びで書く", async () => {
+    const dir = `${directory}/diff-input-trace-no-diff`;
+    const recording = planOnlyCleanRecording();
+    const { code } = await runPlanOnly({
+      dir,
+      recording: recording.client,
+      judge: cleanJudge(),
+      terminal: fakeTerminal([...CONFIRM_ONLY_TERMINAL_LINES]),
+    });
+    expect(code).toBe(EXIT_OK);
+
+    const trace = await readDiffInputTrace(dir);
+    expect(trace.schema_version).toBe(DIFF_INPUT_TRACE_SCHEMA);
+    expect(trace.diffs).toEqual([]);
+  });
+
+  it("予算で止まる走りでも、新しいファイルが書かれ、空の並びを持つ（差分点検に届かない）", async () => {
+    const dir = `${directory}/diff-input-trace-budget`;
+    await runPlanOnly({ dir, extraArgs: ["--budget", "0.000001"] });
+    const trace = await readDiffInputTrace(dir);
+    expect(trace.schema_version).toBe(DIFF_INPUT_TRACE_SCHEMA);
+    expect(trace.diffs).toEqual([]);
+  });
+
+  it("新しいファイルは納品物と manifest に入らず、既存の記録（plan-record・plan-result）の中身も変えない", async () => {
+    // `--plan`（Plan→Build）を、差分点検の無い組で通しで流す（納品物の manifest まで作る）
+    const dir = `${directory}/diff-input-trace-bundle`;
+    const recording = planThenBuildCleanRecording();
+    const code = await runCli({
+      argv: ["--", "request.txt", "--out", dir, "--plan"],
+      env: { [API_KEY_ENV]: "sk-FAKE" },
+      ...realFileDeps(),
+      loadDocuments: async () => [],
+      makeClient: () => recording.client,
+      makeLlmJudge: () => cleanJudge(),
+      now: () => 0,
+      terminal: fakeTerminal([...CONFIRM_ONLY_TERMINAL_LINES]),
+      log: () => {},
+    });
+    expect(code).toBe(EXIT_OK);
+
+    // `--out` の直下に新しいファイルができる（差分点検が無い組なので空の並び）
+    const trace = await readDiffInputTrace(dir);
+    expect(trace.schema_version).toBe(DIFF_INPUT_TRACE_SCHEMA);
+    expect(trace.diffs).toEqual([]);
+
+    // 納品物の manifest に、この新しいファイルは入らない（納品物のファイルだけを載せる）
+    const manifest = JSON.parse(await fs.readFile(`${dir}/${BUNDLE_MANIFEST_FILE}`, "utf8")) as {
+      readonly files: readonly { readonly path: string }[];
+    };
+    expect(manifest.files.map((file) => file.path)).not.toContain(DIFF_INPUT_TRACE_FILE);
+    // 納品物の直下（`artifacts/`）に、新しいファイルは無い（置き場は `--out` の直下で、`artifacts/` の外）
+    await expect(fs.readFile(`${dir}/artifacts/${DIFF_INPUT_TRACE_FILE}`, "utf8")).rejects.toThrow();
+
+    // plan-record.json に、この欄は現れない（別ファイルにだけ書く）
+    const recordText = await fs.readFile(`${dir}/${PLAN_CLI_RECORD_FILE}`, "utf8");
+    expect(recordText).not.toContain("plan-diff-input-trace");
+    expect(recordText).not.toContain('"diffInputTrace"');
+    expect(recordText).not.toContain('"diff_input_trace"');
+    // plan-result.json にも現れない（`--plan` は plan-result を書かないが、念のため無いことを確かめる）
+    await expect(fs.readFile(`${dir}/${PLAN_ONLY_RESULT_FILE}`, "utf8")).rejects.toThrow();
   });
 });

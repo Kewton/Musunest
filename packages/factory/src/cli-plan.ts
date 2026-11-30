@@ -33,6 +33,7 @@ import {
   type PlanAnswerOutcome,
   type PlanAnswerRequest,
   type PlanConfirmOutcome,
+  type PlanDiffInputTrace,
   type PlanFailure,
   type PlanResponder,
   type PlanResult,
@@ -330,6 +331,21 @@ export const PLAN_REVERSE_CHECK_TRACE_SCHEMA = "musunest-factory/plan-reverse-ch
 export const PLAN_SURFACE_RELATION_TRACE_FILE = "plan-surface-relation-trace.json" as const;
 /** 関係の trace の版 */
 export const PLAN_SURFACE_RELATION_TRACE_SCHEMA = "musunest-factory/plan-surface-relation-trace/v1" as const;
+/**
+ * 目録の判定の値と、答え由来の要件の系統の根を置くファイルの名前（`--out` の直下。`plan-record.json` とは
+ * **別**。Issue #1007）。ID・観点 ID・数・有限の分類だけを持ち、文は入れない。
+ */
+export const PLAN_CATALOG_TRACE_FILE = "plan-catalog-trace.json" as const;
+/** 目録と系統の trace の版 */
+export const PLAN_CATALOG_TRACE_SCHEMA = "musunest-factory/plan-catalog-trace/v1" as const;
+/**
+ * 差分点検が目録と洗い出しへ渡した入力の写しを置くファイルの名前（`--out` の直下。`plan-record.json` とは
+ * **別**。Issue #1008）。渡した値のまま（欄の名前も付け替えない）を持ち、値（要件・問い・答え・事項の文）を
+ * 含むので、`plan-record.json`・`plan-result.json` には写さない。差分点検が無い走りは空の並び。
+ */
+export const PLAN_DIFF_INPUT_TRACE_FILE = "plan-diff-input-trace.json" as const;
+/** 差分点検の入力の写しの版 */
+export const PLAN_DIFF_INPUT_TRACE_SCHEMA = "musunest-factory/plan-diff-input-trace/v1" as const;
 
 /** 記録に入れる問い（安定した形に写す） */
 export interface PlanCliQuestionRecord {
@@ -767,6 +783,19 @@ export interface PlanCliSurfaceClaimRecord {
   readonly unchecked_origin?: string;
   /** 同じく、例外の種類（adapter の有限の `kind` か `other`。文・状態コードは持たない。Issue #957） */
   readonly unchecked_kind?: string;
+  /**
+   * 束の呼び出しが例外で返った**段の一覧**（Issue #1006。救われた印）。仕分け・裏付け・再点検の 3 段とも、
+   * 束が例外で返った申告にだけ載る。申告ごとの聞き直しで答えが返った申告にも載る。複数の段で失敗すれば
+   * 失敗した段の数だけ並び、束が例外で返らなかった申告は欄を持たない。文・状態コードは持たない。
+   */
+  readonly bundle_failures?: readonly PlanCliSurfaceBundleFailure[];
+}
+
+/** 束が例外で返った段 1 件（段・出どころ・種類だけ。文・状態コードは持たない。Issue #1006） */
+export interface PlanCliSurfaceBundleFailure {
+  readonly stage: string;
+  readonly origin: string;
+  readonly kind: string;
 }
 
 /** 別ファイルの診断（`--out` の診断。Issue #432）。`plan-record.json` とは別に置く */
@@ -1081,6 +1110,16 @@ export function buildSurfaceCheckDiagnostic(input: {
       // 例外で未点検にしたときだけ、出どころと種類を添える（Issue #957）。例外でなければ欄を置かない。
       ...(claim.uncheckedOrigin === undefined ? {} : { unchecked_origin: claim.uncheckedOrigin }),
       ...(claim.uncheckedKind === undefined ? {} : { unchecked_kind: claim.uncheckedKind }),
+      // 束が例外で返った申告にだけ、失敗した段の一覧を添える（Issue #1006。救われた印）。
+      ...(claim.bundleFailures === undefined
+        ? {}
+        : {
+            bundle_failures: claim.bundleFailures.map((failure) => ({
+              stage: failure.stage,
+              origin: failure.origin,
+              kind: failure.kind,
+            })),
+          }),
     })),
   };
 }
@@ -1320,6 +1359,104 @@ export function buildSurfaceRelationTraceDiagnostic(input: {
       text: row.text,
       critical: row.critical,
     })),
+  };
+}
+
+/** 目録の行 1 つ（`plan-catalog-trace.json`。Issue #1007） */
+export interface PlanCliCatalogTraceRow {
+  readonly check: number;
+  readonly round: number;
+  readonly requirement_id: string;
+  readonly facet_id: string;
+  /** 集計の門の値（不明は `null`） */
+  readonly gate: number | null;
+  /** 「当てはまるか」の値（不明は `null`） */
+  readonly applies: number | null;
+  /** 「決まっているか」の値（不明は `null`） */
+  readonly specified: number | null;
+  readonly status: string;
+  /** 扱い（`opened`・`inherited`・`not-open`） */
+  readonly disposition: string;
+  /** 引き継いで開かなかった行だけが持つ、引き継ぎの種類 */
+  readonly inherit_kind?: string;
+}
+
+/** 系統の行 1 つ（`plan-catalog-trace.json`。Issue #1007） */
+export interface PlanCliAnswerLineageTraceRow {
+  readonly answer_id: string;
+  readonly requirement_id: string;
+  readonly parent_requirement_id: string | null;
+  readonly root_requirement_id: string | null;
+  readonly depth: number;
+}
+
+/** 目録と系統の trace（`--out` の `plan-catalog-trace.json`。Issue #1007） */
+export interface PlanCliCatalogTraceDiagnostic {
+  readonly schema_version: string;
+  readonly plan_id: string;
+  readonly catalog: readonly PlanCliCatalogTraceRow[];
+  readonly lineage: readonly PlanCliAnswerLineageTraceRow[];
+}
+
+/**
+ * 目録の判定の値と、答え由来の要件の系統の根を、別ファイルに書く形（snake_case）に組む（Issue #1007）。
+ * **ID・観点 ID・数・有限の分類だけ**を写し、文（要件・問い・答え・事項）は写さない。目録を 1 度も
+ * 呼ばなかった走り（P1・P2 で止まった）も、空の並びで書く。古い結果（欄を持たない録画）でも書ける。
+ */
+export function buildCatalogTraceDiagnostic(input: {
+  readonly result: PlanResult;
+  readonly planId: string;
+}): PlanCliCatalogTraceDiagnostic {
+  const trace = input.result.catalogTrace;
+  return {
+    schema_version: PLAN_CATALOG_TRACE_SCHEMA,
+    plan_id: input.planId,
+    catalog: (trace?.catalog ?? []).map((row) => ({
+      check: row.check,
+      round: row.round,
+      requirement_id: row.requirementId,
+      facet_id: row.facetId,
+      gate: row.gate,
+      applies: row.applies,
+      specified: row.specified,
+      status: row.status,
+      disposition: row.disposition,
+      ...(row.inheritKind === undefined ? {} : { inherit_kind: row.inheritKind }),
+    })),
+    lineage: (trace?.lineage ?? []).map((row) => ({
+      answer_id: row.answerId,
+      requirement_id: row.requirementId,
+      parent_requirement_id: row.parentRequirementId,
+      root_requirement_id: row.rootRequirementId,
+      depth: row.depth,
+    })),
+  };
+}
+
+/** 差分点検が目録と洗い出しへ渡した入力の写し（`--out` の `plan-diff-input-trace.json`。Issue #1008） */
+export interface PlanCliDiffInputTraceDiagnostic {
+  readonly schema_version: string;
+  readonly plan_id: string;
+  /**
+   * 差分点検 1 回ごとの写し。**渡した値のまま**（欄の名前も付け替えない）——探針がそのまま段の関数
+   * （`runCatalog`・`runSurface`）へ渡すためである。差分点検が無い走りは空の並び。
+   */
+  readonly diffs: readonly PlanDiffInputTrace[];
+}
+
+/**
+ * 差分点検が目録と洗い出しへ渡した入力の写しを、別ファイルに書く形に組む（Issue #1008）。**値を含む**が、
+ * 欄の名前は `run-plan.ts` の写しのまま（付け替えない）——探針がそのまま段へ渡すためである。
+ * `plan-record.json`・`plan-result.json` には写さない。差分点検を 1 度も行わなかった走りも、空の並びで書く。
+ */
+export function buildDiffInputTraceDiagnostic(input: {
+  readonly result: PlanResult;
+  readonly planId: string;
+}): PlanCliDiffInputTraceDiagnostic {
+  return {
+    schema_version: PLAN_DIFF_INPUT_TRACE_SCHEMA,
+    plan_id: input.planId,
+    diffs: (input.result.diffInputTrace ?? []).slice(),
   };
 }
 
