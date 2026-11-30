@@ -1801,6 +1801,48 @@ describe("答えから生まれた要件の引き継ぎ（04 §3 P4・§6 の 1�
     expect(result.unresolved).toEqual(NO_MISSES);
   });
 
+  it("差分再確認 4：複数の要件を閉じたら、親の (b)〜(d) も適用しない（(a) だけ。主が洗い出し・alsoCloses が別要件の目録）", () => {
+    // 主は洗い出しの事項 OI-surface（要件 R:A:Q1-1）。alsoCloses は別の要件 R:A:Q1-2 の目録の事項
+    //（aggregation。答えで解く＝(a)）。R:A:Q1-2 には period の既定行（(c)）がある。孫 R:A:Q2-1 が period を
+    // 開く。**閉じた要件が 2 つなので (a) だけ**——親の (c) の period を持ち込まない（Review 差分再確認 4）。
+    const result = inheritFacetsForAnswer({
+      answerId: "A:Q2-1",
+      issueIds: ["OI-surface", "OI:catalog:R:A:Q1-2:aggregation"],
+      issues: [
+        { id: "OI-surface", status: "resolved", resolution: { answer_id: "A:Q2-1" } },
+        { id: "OI:catalog:R:A:Q1-2:aggregation", status: "resolved", resolution: { answer_id: "A:Q2-1" } },
+        { id: "OI:catalog:R:A:Q1-2:period", status: "resolved", resolution: { decision_id: "D:def:period" } },
+      ],
+      catalogFacets: [
+        { issueId: "OI:catalog:R:A:Q1-2:aggregation", requirementId: "R:A:Q1-2", facetId: "aggregation" },
+        { issueId: "OI:catalog:R:A:Q1-2:period", requirementId: "R:A:Q1-2", facetId: "period" },
+      ],
+      answerRequirements: [{ id: "R:A:Q2-1", text: "孫の答え" }],
+      decisions: [{ id: "D:def:period", value: "期間の条件を足さない" }],
+      defaultClosures: [
+        {
+          issueId: "OI:catalog:R:A:Q1-2:period",
+          facetId: "period",
+          decisionId: "D:def:period",
+          value: "期間の条件を足さない",
+        },
+      ],
+      sourceClosures: [],
+      previous: [],
+      mainIssue: { issueId: "OI-surface", origin: "surface", requirementId: "R:A:Q1-1" },
+      closedRequirementIds: ["R:A:Q1-1", "R:A:Q1-2"],
+      openedFacets: ["period"],
+    });
+    // (a) の aggregation だけを引き継ぎ、period は引き継がない（開いたまま既定へ進む）
+    expect(result.facets.map((facet) => [facet.facetId, facet.kind])).toEqual([["aggregation", "a"]]);
+    // 旧診断は base のまま（入口も祖先も引かないので noParent・multipleParents・件数は 0）
+    expect(result.noParent).toBe(0);
+    expect(result.multipleParents).toBe(0);
+    expect(result.unresolved).toEqual(NO_MISSES);
+    expect(result.ancestorInherited).toBeUndefined();
+    expect(result.entranceInherited).toBeUndefined();
+  });
+
   it("指摘 9（追加）：親の行と祖先の行が混じっても、#461 の親の対応順を保ち、新しい分だけ後ろに載せる", () => {
     // 親 R:p に period（既定=c）と aggregation（引き継ぎ=d）。差分は aggregation→period の順に開いた。
     // 孫の引き継ぎの並びは、開いた目録順ではなく **#461 の親の対応順**（period, aggregation）になる。

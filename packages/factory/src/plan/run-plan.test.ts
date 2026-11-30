@@ -6409,6 +6409,75 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     expect(measured.record).toBe("0b684a3a78fc8b5e3b67c653227fc3bbd9cedd6cd104037eaf033181dc23babb");
   });
 
+  /** 複数の要件を閉じる走り（主が洗い出し R-1、alsoCloses が別要件 R-2 の目録の事項）を 2 往復流す */
+  const TWO_ROUND_MULTI_REQUIREMENT = (): ReturnType<typeof createRecordingClient> =>
+    createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      // 1 往復目 P3：洗い出し OI-extra（R-1 critical）と、目録 R-2 の aggregation（critical）を開く
+      structured({ ambiguities: [{ id: "OI-extra", requirementId: "R-1", text: "ほかに何を数えるか", critical: true }], unwritable: [] }),
+      // 1 往復目 P4：開いている 2 件（OI-extra・目録 R-2 aggregation）を覆う
+      structured({
+        questions: [
+          { id: "Q-1", openIssueId: "OI-extra", text: "どうしますか", choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }], recommended: { choiceId: "c1", reason: "x" }, allowFreeText: true },
+          { id: "Q-2", openIssueId: "OI:catalog:R-2:aggregation", text: "どう数えますか", choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }], recommended: { choiceId: "c1", reason: "x" }, allowFreeText: true },
+        ],
+      }),
+      // 1 往復目の差分 P3：R:A:Q1-1 の critical な事項を開く
+      structured({ ambiguities: [{ id: "OI-diff", requirementId: "R:A:Q1-1", text: "差分の問い", critical: true, relation: "new", answerId: "A:Q1-1" }], unwritable: [] }),
+      // 2 往復目 P4：主 OI-diff（surface・R:A:Q1-1）＋ alsoCloses 目録 R:A:Q1-2 の editable-by（別の要件）
+      structured({
+        questions: [
+          { id: "Q-1", openIssueId: "OI-diff", alsoCloses: ["OI:catalog:R:A:Q1-2:editable-by"], text: "まとめて", choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }], recommended: { choiceId: "c1", reason: "x" }, allowFreeText: true },
+        ],
+      }),
+      // 2 往復目の差分 P3：孫 R:A:Q2-1 の period を開く（引き継がないので既定へ進む）
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+
+  it("差分再確認 4（実経路）：複数の要件を閉じたら、alsoCloses 側の親の (c) を持ち込まず、孫の period は opened のまま・P3 要求が変わらない", async () => {
+    // `e160cf4` では suppressAncestors が祖先の走査だけを止めていたので、2 往復目に alsoCloses 側の親
+    //（別要件 R:A:Q1-2）の (d) の period を孫 R:A:Q2-1 へ持ち込み、inherited になって P3 要求も変わった
+    //（Review 差分再確認 4）。複数要件を閉じたら親の (b)〜(d) も適用しない（(a) だけ）。
+    const recording = TWO_ROUND_MULTI_REQUIREMENT();
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor(
+        { "R-2": ["aggregation", "period"], "R:A:Q1-1": ["period"], "R:A:Q1-2": ["editable-by", "period"], "R:A:Q2-1": ["period"] },
+        ["R-1", "R-2", "R:A:Q1-1", "R:A:Q1-2", "R:A:Q2-1"],
+      ),
+      ...coverAnswersFor(["A:Q1-1", "A:Q1-2", "A:Q2-1"]),
+    });
+    const measured = await runForByteEquality({ recording, judge });
+    expect(measured.kind).toBe("confirmed");
+    // 2 往復目（R:A:Q2-1）の引き継ぎは (a) の 1 件だけ——period は引き継がず、差分が開いたまま既定へ進む
+    const second = measured.inheritCalls.find((call) => call.input.answerId === "A:Q2-1");
+    expect(second?.input.closedRequirementIds).toEqual(["R:A:Q1-1", "R:A:Q1-2"]);
+    expect(second?.result.facets.map((facet) => [facet.facetId, facet.kind])).toEqual([["editable-by", "a"]]);
+    expect(measured.inherit).not.toHaveProperty("ancestorInherited");
+    expect(measured.inherit).not.toHaveProperty("entranceInherited");
+    expect(measured.inherit).not.toHaveProperty("stoppedAtIntermediate");
+    // **P3 要求の SHA-256**：`e160cf4`（period を持ち込んでいた）は `a0cda09a…`、`65d4fe7`（持ち込まない）は
+    // `0be67efe…`。直した HEAD は `65d4fe7` と同じ `0be67efe…`（差分再確認 4 で戻した）。
+    expect(measured.calls.map((call) => call.kind)).toEqual([
+      "llm", "llm", "judge", "llm", "llm", "judge", "llm", "llm", "judge", "llm", "judge",
+    ]);
+    expect(measured.calls.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "0f6506315b8727dd25c9e4a26c503f4109cacc71d2947254f39ebdf37b64e8a0",
+      "74181639df592661393705068dbfe3a5f78effa09f089f680ba2610b092a60f8",
+      "d19c9738885b7aca76127f0344785c2caa0fe083b37eed5c939985449c2a7370",
+      "e88022bae25913fa4472659c14bcc6276cc804fad321df60f728afa4bd6748b1",
+      "55bc89f14fe998fc915071a02876dc1534fb4a128b4bb2e8c557bfc385c9c483",
+      "c77c16aeba74c6c25fe0b572b932bddfb904dc264e713fe3b362e3195c655a21",
+      "0be67efe8d2cba47c362f2b11de9637316df2977cfbd32c167bb8ffc5382ced0",
+      "63da05a98c4bac15ac3f3987306973f107d8705f36449816a39385cdb459184c",
+    ]);
+    // 孫の period は resolved（既定で閉じた）。inherited ではない
+    expect(measured.inheritCalls.find((call) => call.input.answerId === "A:Q2-1")?.result.facets).toHaveLength(1);
+  });
+
   it("今回引き継ぐ決定が、当該差分の P3 の参照用文脈（既存の決定）にも入る", async () => {
     const recording = createRecordingClient([
       structured(REQUIREMENT_LIST_OUTPUT),

@@ -832,8 +832,11 @@ export function inheritFacetsForAnswer(input: InheritFacetInput): InheritFacetRe
       return { facets: aFacets, noParent: 0, multipleParents: 1, unresolved: unresolved() };
     }
   }
-  // **複数の要件を閉じたら祖先は辿らない**（Issue #1016 の 2）。旧診断（`noParent`・`multipleParents`・
-  // `unresolved`）は base のまま——(A) と親の選択だけで決め、B-1 の探索を足さない（Review 指摘 4）。
+  // **複数の要件を閉じたら (a) だけにする**（Issue #1016 の 2）。祖先を辿らないだけでなく、親の要件の
+  // (b)〜(d) の行も適用しない——主が洗い出し（要件 A）で `alsoCloses` が別要件 B の目録の事項のとき、
+  // 親を B に選びながら B の既定・答えを持ち込む食い違いを防ぐ（Review 差分再確認 4 の新規指摘）。
+  // 旧診断（`noParent`・`multipleParents`・`unresolved`）は base のまま——(A) は miss だけを数え、
+  // 引き継ぐ観点は (a) に限る（Review 指摘 4 を壊さない）。
   const suppressAncestors = closedRequirementIds.length > 1;
   const parentRequirementId = entranced ?? (parentEntries[0]?.requirementId as string);
 
@@ -914,7 +917,9 @@ export function inheritFacetsForAnswer(input: InheritFacetInput): InheritFacetRe
         inheritInput: input,
         miss,
       });
-      if (resolved !== undefined) facets.push(resolved);
+      // 複数の要件を閉じた走りは (a) だけにする——親の (b)〜(d) は引き継がない（miss は base どおり数える）。
+      // Issue #1016 の 2・Review 差分再確認 4 の新規指摘。
+      if (resolved !== undefined && !suppressAncestors) facets.push(resolved);
     }
   }
 
