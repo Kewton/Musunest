@@ -75,6 +75,7 @@ import {
   runCatalog,
   type CatalogRequirement,
   type CatalogResult,
+  type CatalogTargetStatus,
   type InheritFacetCatalogTarget,
   type InheritFacetKind,
   type InheritFacetMainIssue,
@@ -2361,6 +2362,12 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
   const issueFlowRows: MutableIssueFlowRow[] = [];
   // 受理した答えごとの、閉じた事項の記録（ID だけ。文は入れない。Issue #930）
   const answerClosures: PlanAnswerClosure[] = [];
+  /**
+   * 目録の判定の値を控える表（要件 × 観点 → 判定の状態。Issue #1016 の 1）。差分点検の目録を呼ぶたびに
+   * 上書きし、**往復をまたいで持ち越す**——前の往復で「決まっている」「判定不明」と判定した観点を、後の
+   * 往復の孫の走査が止められるようにするためである（今の差分の `CatalogResult.trace` だけでは届かない）。
+   */
+  const catalogStatusByTarget = new Map<string, CatalogTargetStatus>();
   let currentIssueFlow: MutableIssueFlowRow | null = null;
   /** いま開いている事項の件数（重大・重大でない別） */
   const openIssueCounts = (): PlanIssueFlowOpenCounts => {
@@ -3606,18 +3613,36 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       let inheritanceEntrance = 0;
       let inheritanceAncestor = 0;
       let inheritanceStopped = 0;
-      // 祖先の判定に使う、**この往復の差分の目録の結果をその場で控えた写し**（書き出した記録は読まない。Issue #1016 の 3）
-      const diffStatusTargets: readonly InheritFacetCatalogTarget[] = (diffCatalog.trace ?? []).map((target) => ({
-        requirementId: target.requirementId,
-        facetId: target.facetId,
-        status: target.status,
-      }));
+      // 目録の判定を**往復をまたいで**控える（Issue #1016 の 1）。今の差分の判定で上書きし、前の往復の
+      // 「決まっている」「判定不明」も後の往復の孫の走査へ届ける。書き出した記録は読み直さない（その場で控える）。
+      for (const target of diffCatalog.trace ?? []) {
+        catalogStatusByTarget.set(`${target.requirementId}\u0000${target.facetId}`, target.status);
+      }
+      const diffStatusTargets: readonly InheritFacetCatalogTarget[] = [...catalogStatusByTarget.entries()].map(
+        ([key, status]) => {
+          const [requirementId, facetId] = key.split("\u0000");
+          return { requirementId: requirementId as string, facetId: facetId as string, status };
+        },
+      );
       for (const requirement of diff) {
         const change = requirement.change;
         if (change === undefined || change.kind !== "added") continue;
         const answerId = change.answer_id;
         // 答えから生まれた要件（`R:<答えの ID>`）だけを対象にする
         if (requirement.id !== `R:${answerId}`) continue;
+        // この答えが閉じた行の要件 ID（主と `alsoCloses`。複数要件を閉じたときは (a) に限る。Issue #1016 の 2）
+        const closedRequirementIds = [
+          ...new Set(
+            answerClosures
+              .filter((closure) => closure.answerId === answerId)
+              .flatMap((closure) => closure.closed.map((row) => row.requirementId))
+              .filter((id): id is string => id !== null),
+          ),
+        ];
+        // この往復の差分の目録が、この答え由来の要件の上で**開いた観点**（Issue #1016 の 4）
+        const openedFacets = diffCatalog.unspecified
+          .filter((facet) => facet.requirementId === requirement.id)
+          .map((facet) => facet.facetId);
         const result = inheritFacetsForAnswer({
           answerId,
           issueIds: answerIssueIds.get(answerId) ?? [],
@@ -3655,15 +3680,16 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           ...(answerMainIssues.get(answerId) === undefined ? {} : { mainIssue: answerMainIssues.get(answerId) as InheritFacetMainIssue }),
           ancestors: ancestorRequirementIdsOf(requirement.id, answerClosures),
           catalogTargets: diffStatusTargets,
+          openedFacets,
+          closedRequirementIds,
         });
         inheritanceNoParent += result.noParent;
         inheritanceMultipleParents += result.multipleParents;
-        inheritanceEntrance += result.entranceInherited ?? 0;
-        inheritanceAncestor += result.ancestorInherited ?? 0;
-        inheritanceStopped += result.stoppedAtIntermediate ?? 0;
         for (const miss of result.unresolved) {
           inheritanceMisses.set(miss.kind, (inheritanceMisses.get(miss.kind) ?? 0) + miss.count);
         }
+        // 入口・祖先の件数と止めた件数は、**差分が実際に開いた観点へ適用したとき**だけ数える
+        // （`openedFacets` に限って数えた結果を受け取る。開かなかった観点を引き継ぎに数えない。Issue #1016 の 4）
         for (const facet of result.facets) {
           const key = `${requirement.id}\u0000${facet.facetId}`;
           if (inheritedSkip.has(key)) continue;
@@ -3674,11 +3700,15 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           if (diffFacet === undefined) continue;
           inheritedSkip.add(key);
           appliedInheritance.push({ facet, diffFacet });
+          if (facet.entrance !== undefined) inheritanceEntrance += 1;
+          if (facet.depth !== undefined && facet.depth >= 2) inheritanceAncestor += 1;
           inheritanceKinds.set(
             `${facet.kind}\u0000${facet.facetId}`,
             (inheritanceKinds.get(`${facet.kind}\u0000${facet.facetId}`) ?? 0) + 1,
           );
         }
+        // 止めた件数は、差分が開いた観点ごとに数える（引き継ぎ 0 件の観点も残す。Issue #1016 の 4）
+        inheritanceStopped += result.stoppedAtIntermediate ?? 0;
       }
       for (const [kind, count] of inheritanceMisses) {
         reviewRecord.inheritMisses.set(kind, (reviewRecord.inheritMisses.get(kind) ?? 0) + count);

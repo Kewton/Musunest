@@ -40,6 +40,7 @@ import {
   PLAN_ONLY_RESULT_SCHEMA,
   PLAN_REVERSE_CHECK_TRACE_FILE,
   PLAN_REVERSE_CHECK_TRACE_SCHEMA,
+  PLAN_CATALOG_TRACE_FILE,
   PLAN_SURFACE_CHECK_FILE,
   PLAN_SURFACE_RELATION_TRACE_FILE,
   PLAN_SURFACE_RELATION_TRACE_SCHEMA,
@@ -215,6 +216,43 @@ function catalogUnspecifiedFor(
     for (const facet of CATALOG_FACETS) {
       answers[catalogAppliesQuestionName(requirementId, facet.id)] = noul(1);
       answers[catalogQuestionName(requirementId, facet.id)] = noul(open.has(facet.id) ? 0 : 1);
+    }
+  }
+  return answers;
+}
+
+/** 未解決の事項 1 つへの問い（Issue #1016 の深さ試験の偽応答用） */
+function inheritedQuestion(openIssueId: string): { readonly questions: readonly unknown[] } {
+  return {
+    questions: [
+      {
+        id: "Q-1",
+        openIssueId,
+        text: "どうしますか",
+        choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+        recommended: { choiceId: "c1", reason: "依頼に沿う" },
+        allowFreeText: true,
+      },
+    ],
+  };
+}
+
+/**
+ * 目録の答えを、当てはまらない（`noApply`）も指定できる形で組む（Issue #1016 の 7 の深さ試験用）。
+ * `unspec` は「決まっていない」、`noApply` は「当てはまらない」にする。
+ */
+function catalogAnswersWithNoApply(
+  spec: Readonly<Record<string, { readonly unspec?: readonly string[]; readonly noApply?: readonly string[] }>>,
+  ids: readonly string[],
+): Record<string, JudgeAnswer> {
+  const answers: Record<string, JudgeAnswer> = {};
+  for (const id of ids) {
+    answers[catalogGateQuestionName(id)] = noul(1);
+    const open = new Set(spec[id]?.unspec ?? []);
+    const noApply = new Set(spec[id]?.noApply ?? []);
+    for (const facet of CATALOG_FACETS) {
+      answers[catalogAppliesQuestionName(id, facet.id)] = noul(noApply.has(facet.id) ? 0 : 1);
+      answers[catalogQuestionName(id, facet.id)] = noul(open.has(facet.id) ? 0 : 1);
     }
   }
   return answers;
@@ -5424,6 +5462,105 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
       planId: "plan-1",
     });
     expect(record.diff_reviews[0]?.inherit).toMatchObject({ stopped_at_intermediate: 1 });
+  });
+
+  /**
+   * 祖先から深さ 2 で引き継ぐ**実経路**の走り（指摘 7）。2 往復で、孫 R:A:Q2-1 の aggregation を、
+   * 中間 R:A:Q1-1 が「当てはまらない」・根 R-1 が答えで解決済みなので、深さ 2 の (b) として引き継ぐ。
+   * 判定値は注入せず、偽の判定の実応答で走らせ、実際に書いたファイルを読む。
+   */
+  async function runAncestorDepthInherit(): Promise<{ readonly result: PlanResult; readonly dir: string }> {
+    const source = "タスクを記録する。件数を合計する。";
+    const spanOf = (quote: string): { readonly start: number; readonly end: number } => {
+      const start = source.indexOf(quote);
+      return { start, end: start + quote.length };
+    };
+    const list = {
+      requirements: [
+        { id: "R-1", text: "タスクを記録できる", quote: "タスクを記録する", position: spanOf("タスクを記録する") },
+        { id: "R-2", text: "件数を合計できる", quote: "件数を合計する", position: spanOf("件数を合計する") },
+      ],
+      framing: [],
+      decisions: [],
+      unresolved: [],
+    };
+    const recording = createRecordingClient([
+      structured(list),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_CLEAR),
+      // 1 往復目：R-1 の aggregation に答える
+      structured(inheritedQuestion("OI:catalog:R-1:aggregation")),
+      structured(SURFACE_CLEAR),
+      // 2 往復目：R:A:Q1-1 の counted-state に答える
+      structured(inheritedQuestion("OI:catalog:R:A:Q1-1:counted-state")),
+      structured(SURFACE_CLEAR),
+      ...recordedRunFromPlan(),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswersWithNoApply({ "R-1": { unspec: ["aggregation"] } }, ["R-1", "R-2"]),
+      // 中間 R:A:Q1-1 は counted-state を開き、aggregation は当てはまらない（祖先へ進める）
+      ...catalogAnswersWithNoApply(
+        { "R:A:Q1-1": { unspec: ["counted-state"], noApply: ["aggregation"] } },
+        ["R:A:Q1-1"],
+      ),
+      // 孫 R:A:Q2-1 は aggregation を開く（根 R-1 で解決済みなので深さ 2 で引き継ぐ）
+      ...catalogAnswersWithNoApply({ "R:A:Q2-1": { unspec: ["aggregation"] } }, ["R:A:Q2-1"]),
+      ...coverAnswers(["A:Q1-1", "A:Q2-1"]),
+    });
+    const dir = `${directory}/ancestor-depth-1016`;
+    const planSpy = vi.spyOn(planRunModule, "runPlan");
+    await runCli({
+      argv: ["--", "request.txt", "--out", dir, "--plan", "--answers", "answers.json"],
+      env: { [API_KEY_ENV]: "sk-FAKE" },
+      readFile: async (path) => (path === "answers.json" ? JSON.stringify({}) : source),
+      writeFile: async (path, text) => {
+        await fs.writeFile(path, text, "utf8");
+      },
+      makeDirectory: async (path) => {
+        await fs.mkdir(path, { recursive: true });
+      },
+      loadDocuments: async () => [],
+      makeClient: () => recording.client,
+      makeLlmJudge: () => judge,
+      now: () => 0,
+      log: () => {},
+    });
+    const result = await (planSpy.mock.results[planSpy.mock.results.length - 1]?.value as Promise<PlanResult>);
+    planSpy.mockRestore();
+    return { result, dir };
+  }
+
+  it("祖先から深さ 2 で引き継いだ実走りで、実際に書いた plan-record と trace に ancestor_inherited と inherit_depth が出る", async () => {
+    const { result, dir } = await runAncestorDepthInherit();
+    expect(result.kind).toBe("confirmed");
+    // 実結果の 2 往復目の記録に ancestor_inherited が 1（注入していない）
+    expect(result.diffReviews[1]?.inherit.ancestorInherited).toBe(1);
+    // 実際に書いた plan-record の 2 往復目に ancestor_inherited が出る（値を結果に注入していない）
+    const record = (await readPlanRecord(dir)) as unknown as {
+      readonly diff_reviews: readonly { readonly inherit: Record<string, unknown> }[];
+    };
+    expect(record.diff_reviews[1]?.inherit["ancestor_inherited"]).toBe(1);
+    // 実際に書いた trace に、深さ 2 の inherited 行が出る（実経路）
+    const trace = JSON.parse(
+      await fs.readFile(`${dir}/${PLAN_CATALOG_TRACE_FILE}`, "utf8"),
+    ) as { readonly catalog: readonly Record<string, unknown>[] };
+    const depthRow = trace.catalog.find(
+      (row) =>
+        row["requirement_id"] === "R:A:Q2-1" &&
+        row["facet_id"] === "aggregation" &&
+        row["disposition"] === "inherited",
+    );
+    expect(depthRow).toBeDefined();
+    expect(depthRow?.["inherit_depth"]).toBe(2);
+    // 根拠の決定の理由に、祖先の事項 ID（根 R-1 の aggregation）が入る
+    if (result.kind !== "confirmed") return;
+    const inheritedIssue = result.plan.open_issues.find(
+      (issue) => issue.id === "OI:catalog:R:A:Q2-1:aggregation",
+    );
+    expect(inheritedIssue?.status).toBe("resolved");
+    expect(result.plan.decisions.find((decision) => decision.id === inheritedIssue?.resolution?.decision_id)?.reason).toContain(
+      "OI:catalog:R-1:aggregation",
+    );
   });
 });
 

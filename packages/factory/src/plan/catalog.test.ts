@@ -31,6 +31,19 @@ import {
   type CatalogRequirement,
   type InheritFacetInput,
 } from "./catalog.js";
+import { ancestorRequirementIdsOf } from "./catalog-trace.js";
+import type { PlanAnswerClosure } from "./run-plan.js";
+
+/** 答え 1 つぶんの閉じた記録（主の行のみ。実際の閉鎖記録として系統を導くのに使う。Issue #1016 の 6） */
+function answerClosure(answerId: string, requirementId: string): PlanAnswerClosure {
+  return {
+    answerId,
+    questionId: `Q:${answerId}`,
+    revision: 1,
+    answerRequirementId: `R:${answerId}`,
+    closed: [{ issueId: `OI:${answerId}`, how: "main", requirementId, facetId: null }],
+  };
+}
 
 const NOUL_THRESHOLD = 0.6;
 
@@ -1483,6 +1496,190 @@ describe("答えから生まれた要件の引き継ぎ（04 §3 P4・§6 の 1�
       }),
     );
     // 親の行が open なら、そこで決める（祖先の解決済みの値は引き継がず、祖先へ進まない）
+    expect(result.facets.map((facet) => facet.facetId)).toEqual(["counted-state"]);
+    expect(result.ancestorInherited).toBeUndefined();
+  });
+
+  // ── 差し戻し（codex 独立レビュー）で足した試験 ─────────────────────────────
+
+  // 指摘 2：別要件の alsoCloses で親と祖先の系統が食い違う
+  it("指摘 2：別々の要件を閉じたら（alsoCloses が別の要件）、(a) に限り祖先を辿らない", () => {
+    // 主の目録の事項（要件 R-1 の aggregation）を答えが解き、alsoCloses が別の要件 R-2 の事項も閉じる。
+    // 祖先の R-root に解決済みの period があっても、複数要件を閉じたので (a) だけ（祖先は辿らない）。
+    const result = inheritFacetsForAnswer(
+      inheritInput({
+        issueIds: ["OI:catalog:R-1:aggregation", "OI:catalog:R-2:counted-state"],
+        issues: [
+          { id: "OI:catalog:R-1:aggregation", status: "resolved", resolution: { answer_id: "A:Q1-1" } },
+          { id: "OI:catalog:R-2:counted-state", status: "resolved", resolution: { answer_id: "A:Q1-1" } },
+          { id: "OI:catalog:R-root:period", status: "resolved", resolution: { answer_id: "A:Q0-1" } },
+        ],
+        catalogFacets: [
+          { issueId: "OI:catalog:R-1:aggregation", requirementId: "R-1", facetId: "aggregation" },
+          { issueId: "OI:catalog:R-2:counted-state", requirementId: "R-2", facetId: "counted-state" },
+          { issueId: "OI:catalog:R-root:period", requirementId: "R-root", facetId: "period" },
+        ],
+        answerRequirements: [
+          { id: "R:A:Q1-1", text: "全員を数える" },
+          { id: "R:A:Q0-1", text: "根の文" },
+        ],
+        ancestors: ["R-root"],
+        closedRequirementIds: ["R-1", "R-2"],
+      }),
+    );
+    // (a) の 2 件だけ・親が複数として報告。祖先の period は深さ 2 で入らない
+    expect(result.facets.map((facet) => facet.kind)).toEqual(["a", "a"]);
+    expect(result.multipleParents).toBe(1);
+    expect(result.ancestorInherited).toBeUndefined();
+  });
+
+  // 指摘 3：集合に目録の事項が残っていても洗い出し入口に入る
+  it("指摘 3：集合に目録の事項があれば（別の決定で閉じていても）、洗い出しの入口を使わない", () => {
+    const result = inheritFacetsForAnswer({
+      answerId: "A:new",
+      // 集合に目録の事項 M（別の決定で閉じる）と、モデル作の主の事項 OI-surface が両方ある
+      issueIds: ["M", "OI-surface"],
+      issues: [
+        { id: "M", status: "resolved", resolution: { decision_id: "D-other" } },
+        { id: "OI-surface", status: "resolved", resolution: { answer_id: "A:new" } },
+        { id: "OI:catalog:R-1:aggregation", status: "resolved", resolution: { decision_id: "D:def" } },
+      ],
+      catalogFacets: [
+        { issueId: "M", requirementId: "R-1", facetId: "aggregation" },
+        { issueId: "OI:catalog:R-1:aggregation", requirementId: "R-1", facetId: "aggregation" },
+      ],
+      answerRequirements: [{ id: "R:A:new", text: "V-new" }],
+      decisions: [
+        { id: "D-other", value: "x" },
+        { id: "D:def", value: "数える" },
+      ],
+      defaultClosures: [
+        { issueId: "OI:catalog:R-1:aggregation", facetId: "aggregation", decisionId: "D:def", value: "数える" },
+      ],
+      sourceClosures: [],
+      previous: [],
+      mainIssue: { issueId: "OI-surface", origin: "surface", requirementId: "R-1" },
+    });
+    // 集合に目録の事項 M があるので入口は働かず、この答えで解けた目録の事項も無いので親なし
+    expect(result.facets).toEqual([]);
+    expect(result.noParent).toBe(1);
+    expect(result.entranceInherited).toBeUndefined();
+  });
+
+  // 指摘 4：実際に開かなかった観点を数え、入口の停止を落とす
+  it("指摘 4：入口から辿って範囲の判定で止まったら、引き継ぎ 0 件でも止めた数を落とさない", () => {
+    const result = inheritFacetsForAnswer({
+      answerId: "A:new",
+      issueIds: ["OI-surface"],
+      issues: [{ id: "OI-surface", status: "resolved", resolution: { answer_id: "A:new" } }],
+      // 親 R-1 の period の行は**無い**（catalogFacets に無い）。差分の目録がその観点を「決まっている」と判定
+      catalogFacets: [],
+      answerRequirements: [{ id: "R:A:new", text: "V-new" }],
+      decisions: [],
+      defaultClosures: [],
+      sourceClosures: [],
+      previous: [],
+      mainIssue: { issueId: "OI-surface", origin: "surface", requirementId: "R-1" },
+      // 親 R-1 の period は行が無く、差分の目録が「決まっている」と判定している → 止める（引き継がない）
+      catalogTargets: [{ requirementId: "R-1", facetId: "period", status: "決まっている" }],
+      openedFacets: ["period"],
+    });
+    // 入口で 1 件も引き継がず親なしだが、対象の観点で止めた 1 件は残す
+    expect(result.facets).toEqual([]);
+    expect(result.noParent).toBe(1);
+    expect(result.stoppedAtIntermediate).toBe(1);
+  });
+
+  it("指摘 4：差分が開かなかった観点は、入口・祖先の件数に数えない（開いた観点だけ）", () => {
+    // 親 R-1 の aggregation は既定で閉じる（解決済み）。だが差分の目録は aggregation を開いていない
+    const notOpened = inheritFacetsForAnswer({
+      answerId: "A:new",
+      issueIds: ["OI-surface"],
+      issues: [
+        { id: "OI-surface", status: "resolved", resolution: { answer_id: "A:new" } },
+        { id: "OI:catalog:R-1:aggregation", status: "resolved", resolution: { decision_id: "D:def" } },
+      ],
+      catalogFacets: [{ issueId: "OI:catalog:R-1:aggregation", requirementId: "R-1", facetId: "aggregation" }],
+      answerRequirements: [{ id: "R:A:new", text: "V-new" }],
+      decisions: [{ id: "D:def", value: "数える" }],
+      defaultClosures: [
+        { issueId: "OI:catalog:R-1:aggregation", facetId: "aggregation", decisionId: "D:def", value: "数える" },
+      ],
+      sourceClosures: [],
+      previous: [],
+      mainIssue: { issueId: "OI-surface", origin: "surface", requirementId: "R-1" },
+      // 差分が開いた観点は period だけ（aggregation は開いていない）
+      openedFacets: ["period"],
+    });
+    // aggregation は引き継がない（開いていないので件数にも数えない）→ 引き継ぎ 0・親なし
+    expect(notOpened.facets).toEqual([]);
+    expect(notOpened.entranceInherited).toBeUndefined();
+    expect(notOpened.noParent).toBe(1);
+  });
+
+  // 指摘 5：近い曖昧な対応を消して祖先から値を取る
+  it("指摘 5：近い要件に曖昧な行（同じ事項 ID の対応が 2 つ以上）があれば、そこで止まり根の解決済みを取らない", () => {
+    const result = inheritFacetsForAnswer(
+      inheritInput({
+        issueIds: ["M"],
+        issues: [
+          { id: "M", status: "resolved", resolution: { answer_id: "A:Q1-1" } },
+          // 近い要件 R:mid は X の行（X は 2 つの対応を持つ＝曖昧）。X 自体は open
+          { id: "X", status: "open" },
+          // 根 R-root は Y で解決済み
+          { id: "Y", status: "resolved", resolution: { answer_id: "A:Q0-1" } },
+        ],
+        catalogFacets: [
+          // 親の観点は aggregation ではなく counted-state（aggregation を (a) で埋めないため）
+          { issueId: "M", requirementId: "R-1", facetId: "counted-state" },
+          { issueId: "X", requirementId: "R:mid", facetId: "aggregation" },
+          { issueId: "X", requirementId: "R:mid", facetId: "period" },
+          { issueId: "Y", requirementId: "R-root", facetId: "aggregation" },
+        ],
+        answerRequirements: [
+          { id: "R:A:Q1-1", text: "全員を数える" },
+          { id: "R:A:Q0-1", text: "根の文" },
+        ],
+        ancestors: ["R:mid", "R-root"],
+      }),
+    );
+    // 近い R:mid の aggregation は曖昧（複数）で止まる。根 R-root の解決済みは引き継がず、深さ 2 で入らない
+    expect(result.facets.map((facet) => facet.facetId)).toEqual(["counted-state"]);
+    expect(result.ancestorInherited).toBeUndefined();
+    expect(result.unresolved).toContainEqual({ kind: "multiple", count: 1 });
+  });
+
+  // 指摘 6：循環・辿れない終端を、実際の閉鎖記録から導いた祖先の並びで試す
+  it("指摘 6：実際の閉鎖記録から導いた祖先で、循環を閉じる要件の値を拾わない", () => {
+    // 系統: 孫 R:A:1 → 中間 R:A:2 → 循環で R:A:1 に戻る（A:1 の主の要件は R:A:2、A:2 の主の要件は R:A:1）
+    const chain = [answerClosure("A:1", "R:A:2"), answerClosure("A:2", "R:A:1")];
+    const ancestors = ancestorRequirementIdsOf("R:A:1", chain);
+    // 循環の起点 R:A:1 は候補に戻らない（自身を祖先にしない）
+    expect(ancestors).toEqual([]);
+    // 祖先が空なら、親より上の解決済みの値を引き継がない（実際の遷移で孫は開く）
+    const result = inheritFacetsForAnswer({
+      answerId: "A:1",
+      issueIds: ["OI:catalog:R:A:2:counted-state"],
+      issues: [
+        { id: "OI:catalog:R:A:2:counted-state", status: "resolved", resolution: { answer_id: "A:1" } },
+        // 循環の起点 R:A:1 に aggregation の解決済み（答え）があっても、祖先に入らないので拾わない
+        { id: "OI:catalog:R:A:1:aggregation", status: "resolved", resolution: { answer_id: "A:0" } },
+      ],
+      catalogFacets: [
+        { issueId: "OI:catalog:R:A:2:counted-state", requirementId: "R:A:2", facetId: "counted-state" },
+        { issueId: "OI:catalog:R:A:1:aggregation", requirementId: "R:A:1", facetId: "aggregation" },
+      ],
+      answerRequirements: [
+        { id: "R:A:1", text: "孫の文" },
+        { id: "R:A:0", text: "循環の起点の文" },
+      ],
+      decisions: [],
+      defaultClosures: [],
+      sourceClosures: [],
+      previous: [],
+      ancestors,
+    });
+    // (a) の counted-state だけ。循環の起点 R:A:1 の解決済みは拾わない
     expect(result.facets.map((facet) => facet.facetId)).toEqual(["counted-state"]);
     expect(result.ancestorInherited).toBeUndefined();
   });

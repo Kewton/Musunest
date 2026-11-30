@@ -6006,15 +6006,16 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
   // （plan-record）・CLI の書き出し（plan-catalog-trace）の SHA-256 が、この Issue の変更前の値と一致する
   // ことを名指しで固定する。値は base 9312a53 の製品コードで採った実測である。
   /**
-   * 走り 1 本を回し、要求の列・記録・trace の指紋と、B-1 の欄・引き継ぎの判定の呼び出し（入口の材料と結果）
-   * を返す。`inheritFacetsForAnswer` を包むので、**入口が実際に発火したか**を呼び出しの実物で名指しできる。
+   * 走り 1 本を回す。**生成と判定の要求を、種別付きで 1 つの列に呼び出し順で積む**（Issue #1016 の 8）。
+   * 生成の列の後ろに判定の列を連結すると、型をまたぐ呼び出し順の入れ替わりを検出できない——同じ列に
+   * `llm`／`judge` の種別を付けて順に積み、その並びのハッシュを base から採って固定する。
    */
   async function runForByteEquality(input: {
     readonly recording: ReturnType<typeof createRecordingClient>;
     readonly judge: Judge;
   }): Promise<{
     readonly kind: PlanResult["kind"];
-    readonly requests: readonly string[];
+    readonly calls: readonly { readonly kind: "llm" | "judge"; readonly sha: string }[];
     readonly record: string;
     readonly trace: string;
     readonly inherit: Record<string, unknown>;
@@ -6023,31 +6024,43 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
       readonly result: InheritFacetResult;
     }[];
   }> {
-    const judgeRequests: JudgeRequest[] = [];
+    // 1 つの列に、生成（llm）と判定（judge）の要求を呼び出し順に積む
+    const calls: { kind: "llm" | "judge"; request: unknown }[] = [];
+    const innerClient = input.recording.client;
+    const client: LlmClient = {
+      async callStructured<T>(request: LlmStructuredRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callStructured<T>(request);
+      },
+      async callWithTools(request: LlmToolRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callWithTools(request);
+      },
+    };
     const inner = input.judge;
     const judge: Judge = {
       async judge(request: JudgeRequest): Promise<JudgeResponse> {
-        judgeRequests.push(request);
+        calls.push({ kind: "judge", request });
         return inner.judge(request);
       },
     };
     // 引き継ぎの判定の関数を包み、入口の材料と結果を控える（入口が発火したかを名指しする）
     const inheritSpy = vi.spyOn(catalogModule, "inheritFacetsForAnswer");
-    const result = await runPlan(makePlanInput(input.recording.client, judge, ANSWER_FIRST));
+    const result = await runPlan(makePlanInput(client, judge, ANSWER_FIRST));
     const inheritCalls = inheritSpy.mock.calls.map((call) => ({
       input: call[0] as InheritFacetInput,
       result: inheritSpy.mock.results[inheritSpy.mock.calls.indexOf(call)]?.value as InheritFacetResult,
     }));
     inheritSpy.mockRestore();
-    const requests = await Promise.all([
-      ...input.recording.structured.map((request) => sha256Hex(JSON.stringify(request))),
-      ...judgeRequests.map((request) => sha256Hex(JSON.stringify(request))),
-    ]);
+    // 種別と要求の中身を、呼び出し順のまま 1 つずつハッシュにする
+    const ordered = await Promise.all(
+      calls.map(async (call) => ({ kind: call.kind, sha: await sha256Hex(JSON.stringify([call.kind, call.request])) })),
+    );
     const record = buildPlanCliRecord({ result, transcript: createPlanTranscript(), budgetUsd: 10, planId: "plan-1" });
     const trace = buildCatalogTraceDiagnostic({ result, planId: "plan-1" });
     return {
       kind: result.kind,
-      requests,
+      calls: ordered,
       record: await sha256Hex(JSON.stringify(record)),
       trace: await sha256Hex(JSON.stringify(trace)),
       inherit: (result.diffReviews[0]?.inherit ?? {}) as Record<string, unknown>,
@@ -6081,16 +6094,18 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     expect(measured.inherit).not.toHaveProperty("entranceInherited");
     expect(measured.inherit).not.toHaveProperty("ancestorInherited");
     expect(measured.inherit).not.toHaveProperty("stoppedAtIntermediate");
-    // LLM へ送る要求の列（目録・点検・洗い出し・問い・覆い）と、記録・trace の指紋。base 9312a53 と一致
-    expect(measured.requests).toEqual([
-      "ce0ee5021f93a72169aefee9b902be9d66718fb91a9be1d35ab30419cf7f3252",
-      "7268b00da8ac7e18ebffe675491a91777c339958ff940cad84a431de024dcf65",
-      "74f4cfd02763c5cec09875ae1acf357eb59bda3c354ce2106ad0c7503e6a0187",
-      "ba1a3d2a51b958eaf10bafe0cc190699a2e2d1e92bb787bf03cbb4b0ccbdffea",
-      "be9eaffb91e6b7c78acc3ce62a32b98fa84ea8ba9ae697745215ac49da5b1b18",
-      "9be0f15be452bbea788642607459e3716823b7a7617dbceefafd08cb888eaff8",
-      "a944b577b79c13f0ade88cc872c22a7ac136cc1fbf9937628db5902499ed37da",
-      "6d48fe8ec7af6dd2f75d4e6bf619efe42dc84eefd5a35a97baa97b92b0f1ae94",
+    // **LLM と判定を合わせた呼び出し順**の列（種別つき。生成の後ろに判定を連結しない。Issue #1016 の 8）。
+    // 種別の並びもとこも base 9312a53 と一致する。型をまたぐ呼び出し順の入れ替わりもここで検出する。
+    expect(measured.calls.map((call) => call.kind)).toEqual(["llm", "llm", "judge", "llm", "llm", "judge", "llm", "judge"]);
+    expect(measured.calls.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "17e8410612bfd83040a6fb9089b9b1d539e480769f59ac7d53d42d68b2980216",
+      "e805a528d69fc078c0c01c9f99da7ade8f38e8a028f14f768bc07053d14c2e94",
+      "6eb8ee84faa665604e9aaee913ce01b4efa4e32104f6ef1cac549c66261b90a6",
+      "0315d0a0100d6ed49e1f60b123ef2b5f080de930ddbd77657fbe988158cf3d2b",
+      "36691ace06d26852b353af2656aaa1cf3b77c58e1c51ac8157c3291dec9e2133",
     ]);
     expect(measured.record).toBe("eacca424230175edc4a71be86c0a44b4f987d1d831c79d1ef3c51f4a28407cec");
     expect(measured.trace).toBe("ad8e0abc3f19f8a6fc154cbf401d1a328f64aceb56e7ca77aa8ecb244a0b7800");
@@ -6130,8 +6145,11 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     // 引き当てて引き継ぐ（`entrance` の印つき・`entranceInherited: 1`）。これが「入口の分岐に入った」ことの
     // 直接の証拠である（差し込まなければ何も引き継がない＝上の結果）。出力が同一の 2 経路（入口で引継ぎ 0 と
     // 親なし）を、入口を通した場合だけがこの正の対照で引き継ぐことで切り分ける。
+    const { openedFacets: _opened, closedRequirementIds: _closed, ...pureInput } = entranceCall!.input;
+    void _opened;
+    void _closed;
     const entranced = catalogModule.inheritFacetsForAnswer({
-      ...entranceCall!.input,
+      ...pureInput,
       issues: [
         ...entranceCall!.input.issues,
         {
@@ -6163,16 +6181,17 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     expect(measured.inherit).not.toHaveProperty("entranceInherited");
     expect(measured.inherit).not.toHaveProperty("ancestorInherited");
     expect(measured.inherit).not.toHaveProperty("stoppedAtIntermediate");
-    // LLM へ送る要求の列と、記録・trace の指紋。base 9312a53 と一致
-    expect(measured.requests).toEqual([
-      "ce0ee5021f93a72169aefee9b902be9d66718fb91a9be1d35ab30419cf7f3252",
-      "7268b00da8ac7e18ebffe675491a91777c339958ff940cad84a431de024dcf65",
-      "0d299f38666a704cc52837b487f24903f783a6cd593896fa4b2d29f025a0f5fe",
-      "46fe0f5e7dc9d95502abbaa9a76512b25930dd1309b2c9b7e923baf7dd25fe0e",
-      "0a1bed063c4ea17d2c298e3a7b4ea60508da900b26b5f6006370b2e82a2f39c0",
-      "9be0f15be452bbea788642607459e3716823b7a7617dbceefafd08cb888eaff8",
-      "d557263c8aab64505d47bf5ffc1504482091a0fee280e0ea689b7aa9fb6f7514",
-      "6d48fe8ec7af6dd2f75d4e6bf619efe42dc84eefd5a35a97baa97b92b0f1ae94",
+    // **LLM と判定を合わせた呼び出し順**の列（種別つき。Issue #1016 の 8）。base 9312a53 と一致
+    expect(measured.calls.map((call) => call.kind)).toEqual(["llm", "llm", "judge", "llm", "llm", "judge", "llm", "judge"]);
+    expect(measured.calls.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
+      "5224f5d1e3622a7c9f8975904de3ac3dabdeae85b0834afb6b77cd6e217abfc2",
+      "27363dd87e4c3aebffd0b223436af193efda5c52d1f2bc1c2f7395408c3efbb1",
+      "2f3358656feeeb71534c61db9bffb6e556f9c82b0747df25524da4dc2b2be452",
+      "36691ace06d26852b353af2656aaa1cf3b77c58e1c51ac8157c3291dec9e2133",
     ]);
     expect(measured.record).toBe("6d0ebc59e53e5c75bbb408a15838f605d0abcdf6ddee8243c264f39179064736");
     expect(measured.trace).toBe("e23853e00937c809c4d9e69ddec4041dac02c767790711cd9ea232db27d03a49");
@@ -6205,6 +6224,81 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     expect(decisionIds).toContain("D:inherit:OI:catalog:R:A:Q1-1:aggregation");
     // 確定した仕様に resolved で載ることも、同じ走りで確かめる
     expect(result.plan.open_issues.find((issue) => issue.id === "OI:catalog:R:A:Q1-1:aggregation")?.status).toBe("resolved");
+  });
+
+  it("門その 2（B-1 の入口の経路）：洗い出しの入口から引き継いだ決定が、P6 の照合の入力と確定仕様に載る", async () => {
+    // #461 の (a) ではなく、#1016 の入口（洗い出しの主の事項 OI-extra の対象の要件 R-1）から引き継ぐ走り。
+    // 決定の理由に親の事項 OI:catalog:R-1:aggregation が入り、P6 の decisions と確定仕様に載ることを確かめる。
+    const spy = vi.spyOn(planConfirmModule, "runConfirm");
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(ENTRANCE_QUESTIONS),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["aggregation"] }),
+      ...catalogUnspecifiedFor(
+        { "R:A:Q1-1": ["aggregation"], "R:A:Q1-2": ["aggregation"] },
+        ["R:A:Q1-1", "R:A:Q1-2"],
+      ),
+      ...coverAnswersFor(["A:Q1-1", "A:Q1-2"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    const confirmCalls = spy.mock.calls.map((call) => call[0]);
+    spy.mockRestore();
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // P6 の入力の decisions に、入口から引き継いだ R:A:Q1-2 の決定があり、理由に親の事項 ID が入る
+    const confirmInput = confirmCalls[0];
+    const inheritedDecision = (confirmInput?.decisions ?? []).find(
+      (decision) => decision.id === "D:inherit:OI:catalog:R:A:Q1-2:aggregation",
+    );
+    expect(inheritedDecision).toBeDefined();
+    expect(inheritedDecision?.reason).toContain("OI:catalog:R-1:aggregation");
+    // 確定した仕様にも resolved で載る（P3 の参照用文脈・P6 の照合から見える）
+    expect(result.plan.open_issues.find((issue) => issue.id === "OI:catalog:R:A:Q1-2:aggregation")?.status).toBe(
+      "resolved",
+    );
+  });
+
+  it("指摘 1：前の往復で目録が「決まっている」「判定不明」と判定した観点を、次の往復の孫の走査へ渡す（往復をまたいで控える）", async () => {
+    // 2 往復を回し、2 往復目の inheritFacetsForAnswer に渡る catalogTargets に、1 往復目で判定した
+    // R:A:Q1-1 の状態が含まれること（今の差分の trace だけでは届かない）を、呼び出しの実物で確かめる。
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor("OI:catalog:R-1:aggregation")),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：差分で開いた counted-state に問いを出す
+      structured(questionsFor("OI:catalog:R:A:Q1-1:counted-state")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["aggregation"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const spy = vi.spyOn(catalogModule, "inheritFacetsForAnswer");
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    const inputs = spy.mock.calls.map((call) => call[0] as InheritFacetInput);
+    spy.mockRestore();
+    expect(result.kind).toBe("confirmed");
+    // 2 往復目（A:Q2-1）の入力に、1 往復目の R:A:Q1-1 の判定（aggregation は「決まっている」）が含まれる
+    const second = inputs.find((input) => input.answerId === "A:Q2-1");
+    expect(second).toBeDefined();
+    const targets = second?.catalogTargets ?? [];
+    expect(targets).toContainEqual({ requirementId: "R:A:Q1-1", facetId: "aggregation", status: "決まっている" });
+    // 1 往復目の入力にも R:A:Q1-1 の判定がある（その場で控えた）
+    const first = inputs.find((input) => input.answerId === "A:Q1-1");
+    expect(first?.catalogTargets).toContainEqual({
+      requirementId: "R:A:Q1-1",
+      facetId: "aggregation",
+      status: "決まっている",
+    });
   });
 
   it("今回引き継ぐ決定が、当該差分の P3 の参照用文脈（既存の決定）にも入る", async () => {

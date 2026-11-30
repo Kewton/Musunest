@@ -261,9 +261,12 @@ describe("答え由来の要件の系統の行（Issue #1007）", () => {
     // 系統の照合（#938）の並びを先頭から 1 つずつ送り、主の要件を引いたものと一致する
     const lineage = surfaceAnswerLineage("R:A:1", chain);
     expect(lineage).toEqual(["A:1", "A:2", "A:3"]);
-    // 循環しても止まる（2 度たどらない）
+    // 循環しても止まり、**循環を閉じる要件を候補に戻さない**（Issue #1016 の 6）。
+    // `R:A:1 → R:A:2 → R:A:1` の系統の並びは [A:1, A:2] で止まる。最後の答え A:2 の主の要件は R:A:1（辿り始め）
+    // ——再訪なので候補に入れず、祖先は空になる（自身を祖先として返さない）。
     const cycle = [closure("A:1", "R:A:2"), closure("A:2", "R:A:1")];
-    expect(ancestorRequirementIdsOf("R:A:1", cycle)).toEqual(["R:A:1"]);
+    expect(surfaceAnswerLineage("R:A:1", cycle)).toEqual(["A:1", "A:2"]);
+    expect(ancestorRequirementIdsOf("R:A:1", cycle)).toEqual([]);
     // 答え由来でない要件は空
     expect(ancestorRequirementIdsOf("R-1", chain)).toEqual([]);
   });

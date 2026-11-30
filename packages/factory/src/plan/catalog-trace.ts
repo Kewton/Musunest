@@ -155,6 +155,11 @@ export function answerLineageOf(
  * 関数 `surfaceAnswerLineage` が返す答えの並び（`X` 自身と祖先）から、`X` の親より上の答えの主の要件 ID を
  * 順に引いたものである——**系統の辿り方を新しく作らない**（同じ関数の並びから導く）。先頭は親のさらに上。
  * 途中で引けない・循環したら、そこで止まる（引けた分だけ返す）。
+ *
+ * **循環を閉じる要件を候補に戻さない**（Issue #1016。`R:A:1 → R:A:2 → R:A:1` で自身を返さない）。
+ * `surfaceAnswerLineage` は答え ID の再訪で止まるが、最後の答えから主の要件を引き直すと循環の起点が
+ * 戻ってくる。要件 ID の再訪（既に並べた要件・辿り始めの要件）を見つけた時点で止める。これにより
+ * 「系統から辿れない終端」の先（再訪した要件）から値も拾わない。
  */
 export function ancestorRequirementIdsOf(
   requirementId: string,
@@ -163,9 +168,13 @@ export function ancestorRequirementIdsOf(
   const answers = surfaceAnswerLineage(requirementId, answerClosures);
   // `answers[0]` は `X` 自身で、`answers[1]` の主の要件が `X` の親である。その**上**を近い順に並べる。
   const ancestors: string[] = [];
+  // 辿り始めの要件と、既に並べた要件を控える——再訪したらそこで止める（循環の起点を候補に戻さない）
+  const seen = new Set<string>([requirementId]);
   for (let index = 1; index < answers.length; index += 1) {
     const requirementIdOfParent = mainRequirementIdOf(answers[index] as string, answerClosures);
     if (requirementIdOfParent === null) break;
+    if (seen.has(requirementIdOfParent)) break;
+    seen.add(requirementIdOfParent);
     ancestors.push(requirementIdOfParent);
   }
   return ancestors;
