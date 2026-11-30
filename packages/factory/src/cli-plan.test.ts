@@ -5344,7 +5344,11 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
    * 洗い出しの事項 OI-extra（対象の要件は R-1）にも同じ往復で答える。差分の目録が R:A:Q1-2 の
    * aggregation を未指定と返しても、入口から引き継いで開き直さない。
    */
-  async function runEntranceInherit(): Promise<{ readonly result: PlanResult; readonly record: Record<string, unknown> }> {
+  async function runEntranceInherit(): Promise<{
+    readonly result: PlanResult;
+    readonly record: Record<string, unknown>;
+    readonly dir: string;
+  }> {
     const source = "タスクを記録する。件数を合計する。";
     const spanOf = (quote: string): { readonly start: number; readonly end: number } => {
       const start = source.indexOf(quote);
@@ -5425,11 +5429,11 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
     const result = await (planSpy.mock.results[planSpy.mock.results.length - 1]?.value as Promise<PlanResult>);
     planSpy.mockRestore();
     const record = (await readPlanRecord(dir)) as unknown as Record<string, unknown>;
-    return { result, record };
+    return { result, record, dir };
   }
 
   it("入口から引き継いだ件数を、該当するときだけ記録に出す（祖先の件数・止めた件数は 0 なので出さない）", async () => {
-    const { record } = await runEntranceInherit();
+    const { record, dir } = await runEntranceInherit();
     const reviews = record["diff_reviews"] as readonly Record<string, unknown>[];
     expect(reviews).toHaveLength(1);
     const inherit = reviews[0]?.["inherit"] as Record<string, unknown>;
@@ -5440,6 +5444,21 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
     const text = JSON.stringify(inherit);
     expect(text).not.toContain("OI:");
     expect(text).not.toContain("R:A:");
+    // **実際に書いた plan-catalog-trace.json に、入口の印 `inherit_entrance` が出る**（値を注入していない。
+    // Review 指摘 7）。入口から引き継いだ行（R:A:Q1-2 の aggregation）が `inherit_entrance: "surface"` を持つ。
+    const trace = JSON.parse(await fs.readFile(`${dir}/${PLAN_CATALOG_TRACE_FILE}`, "utf8")) as {
+      readonly catalog: readonly Record<string, unknown>[];
+    };
+    const entranceRow = trace.catalog.find(
+      (row) =>
+        row["requirement_id"] === "R:A:Q1-2" &&
+        row["facet_id"] === "aggregation" &&
+        row["disposition"] === "inherited",
+    );
+    expect(entranceRow).toBeDefined();
+    expect(entranceRow?.["inherit_entrance"]).toBe("surface");
+    // 入口の行は深さを持たない（祖先ではない）
+    expect(entranceRow).not.toHaveProperty("inherit_depth");
   });
 
   it("祖先から引き継いだ件数が 1 以上のときは、記録に ancestor_inherited を出す", async () => {
@@ -5453,15 +5472,85 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
     expect(record.diff_reviews[0]?.inherit).toMatchObject({ ancestor_inherited: 2 });
   });
 
-  it("辿るのを止めた件数が 1 以上のときは、記録に stopped_at_intermediate を出す", async () => {
-    const { result } = await runEntranceInherit();
-    const record = buildPlanCliRecord({
-      result: withInherit(result, { stoppedAtIntermediate: 1 }),
-      transcript: createPlanTranscript(),
-      budgetUsd: 10,
-      planId: "plan-1",
+  /**
+   * 間の要件の判定で止まる**実経路**の走り（Review 指摘 7）。2 往復で、孫 R:A:Q2-1 が aggregation を開き、
+   * 中間 R:A:Q1-1 が 1 往復目の差分の目録で aggregation を「決まっている」と判定されているので、
+   * 孫は引き継がず止まる。判定値は注入せず、偽の判定の実応答で走らせ、実際に書いたファイルを読む。
+   */
+  async function runStoppedInherit(): Promise<{ readonly result: PlanResult; readonly dir: string }> {
+    const source = "タスクを記録する。件数を合計する。";
+    const spanOf = (quote: string): { readonly start: number; readonly end: number } => {
+      const start = source.indexOf(quote);
+      return { start, end: start + quote.length };
+    };
+    const list = {
+      requirements: [
+        { id: "R-1", text: "タスクを記録できる", quote: "タスクを記録する", position: spanOf("タスクを記録する") },
+        { id: "R-2", text: "件数を合計できる", quote: "件数を合計する", position: spanOf("件数を合計する") },
+      ],
+      framing: [],
+      decisions: [],
+      unresolved: [],
+    };
+    const recording = createRecordingClient([
+      structured(list),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_CLEAR),
+      // 1 往復目：R-1 の aggregation に答える
+      structured(inheritedQuestion("OI:catalog:R-1:aggregation")),
+      structured(SURFACE_CLEAR),
+      // 2 往復目：R:A:Q1-1 の counted-state に答える
+      structured(inheritedQuestion("OI:catalog:R:A:Q1-1:counted-state")),
+      structured(SURFACE_CLEAR),
+      // 3 往復目：孫の aggregation は止まって開いたままなので、問いを出して答える
+      structured(inheritedQuestion("OI:catalog:R:A:Q2-1:aggregation")),
+      structured(SURFACE_CLEAR),
+      ...recordedRunFromPlan(),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["aggregation"] }, ["R-1", "R-2"]),
+      // 中間 R:A:Q1-1 は counted-state だけ未指定（aggregation は「決まっている」）→ 孫の aggregation を止める
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state"] }, ["R:A:Q1-1"]),
+      // 孫 R:A:Q2-1 は aggregation を開く（中間で「決まっている」なので止まり、引き継がない）
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["aggregation"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      ...coverAnswers(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
     });
-    expect(record.diff_reviews[0]?.inherit).toMatchObject({ stopped_at_intermediate: 1 });
+    const dir = `${directory}/stopped-inherit-1016`;
+    const planSpy = vi.spyOn(planRunModule, "runPlan");
+    await runCli({
+      argv: ["--", "request.txt", "--out", dir, "--plan", "--answers", "answers.json"],
+      env: { [API_KEY_ENV]: "sk-FAKE" },
+      readFile: async (path) => (path === "answers.json" ? JSON.stringify({}) : source),
+      writeFile: async (path, text) => {
+        await fs.writeFile(path, text, "utf8");
+      },
+      makeDirectory: async (path) => {
+        await fs.mkdir(path, { recursive: true });
+      },
+      loadDocuments: async () => [],
+      makeClient: () => recording.client,
+      makeLlmJudge: () => judge,
+      now: () => 0,
+      log: () => {},
+    });
+    const result = await (planSpy.mock.results[planSpy.mock.results.length - 1]?.value as Promise<PlanResult>);
+    planSpy.mockRestore();
+    return { result, dir };
+  }
+
+  it("辿るのを止めた件数が 1 以上のときは、実際に書いた記録に stopped_at_intermediate を出す（値の注入でない）", async () => {
+    const { result, dir } = await runStoppedInherit();
+    expect(result.kind).toBe("confirmed");
+    // 実結果の 2 往復目に stoppedAtIntermediate が 1（注入していない）
+    expect(result.diffReviews[1]?.inherit.stoppedAtIntermediate).toBe(1);
+    // 実際に書いた plan-record の 2 往復目に stopped_at_intermediate が出る
+    const record = (await readPlanRecord(dir)) as unknown as {
+      readonly diff_reviews: readonly { readonly inherit: Record<string, unknown> }[];
+    };
+    expect(record.diff_reviews[1]?.inherit["stopped_at_intermediate"]).toBe(1);
+    // 孫 R:A:Q2-1 の aggregation は引き継がず（開いたまま or 問いで閉じる）——祖先引き継ぎの件数は 0
+    expect(result.diffReviews[1]?.inherit.ancestorInherited).toBeUndefined();
   });
 
   /**

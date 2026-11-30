@@ -168,8 +168,12 @@ export function ancestorRequirementIdsOf(
   const answers = surfaceAnswerLineage(requirementId, answerClosures);
   // `answers[0]` は `X` 自身で、`answers[1]` の主の要件が `X` の親である。その**上**を近い順に並べる。
   const ancestors: string[] = [];
-  // 辿り始めの要件と、既に並べた要件を控える——再訪したらそこで止める（循環の起点を候補に戻さない）
+  // 辿り始めの要件と、**親の要件 ID**（`answers[0]`＝`X` の答えが閉じた要件）を初めから再訪の集合に
+  // 入れる（Review 指摘 6）。`A1→A2→A3→A2` のように、既に通った親が後で祖先列に戻るのを止める
+  // （辿り始めだけでは足りない）。
   const seen = new Set<string>([requirementId]);
+  const parentRequirementIdOfStart = mainRequirementIdOf(answers[0] as string, answerClosures);
+  if (parentRequirementIdOfStart !== null) seen.add(parentRequirementIdOfStart);
   for (let index = 1; index < answers.length; index += 1) {
     const requirementIdOfParent = mainRequirementIdOf(answers[index] as string, answerClosures);
     if (requirementIdOfParent === null) break;

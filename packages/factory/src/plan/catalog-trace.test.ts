@@ -267,6 +267,11 @@ describe("答え由来の要件の系統の行（Issue #1007）", () => {
     const cycle = [closure("A:1", "R:A:2"), closure("A:2", "R:A:1")];
     expect(surfaceAnswerLineage("R:A:1", cycle)).toEqual(["A:1", "A:2"]);
     expect(ancestorRequirementIdsOf("R:A:1", cycle)).toEqual([]);
+    // **親の要件 ID も初めから再訪の集合に入れる**（Review 指摘 6）。閉鎖記録 `A1→A2→A3→A2` では、
+    // 既に通った親 R:A:2 が祖先列に戻らない（辿り始めだけでは足りない）。
+    const revisitParent = [closure("A:1", "R:A:2"), closure("A:2", "R:A:3"), closure("A:3", "R:A:2")];
+    expect(surfaceAnswerLineage("R:A:1", revisitParent)).toEqual(["A:1", "A:2", "A:3"]);
+    expect(ancestorRequirementIdsOf("R:A:1", revisitParent)).toEqual(["R:A:3"]);
     // 答え由来でない要件は空
     expect(ancestorRequirementIdsOf("R-1", chain)).toEqual([]);
   });

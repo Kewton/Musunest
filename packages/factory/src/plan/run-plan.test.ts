@@ -6301,6 +6301,43 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     });
   });
 
+  it("指摘 1（実経路）：前の往復の判定で孫が止まり、引き継がない（2 往復・値の注入でない）", async () => {
+    // 1 往復目の差分の目録が中間 R:A:Q1-1 の aggregation を「決まっている」と判定する。2 往復目に
+    // 孫 R:A:Q2-1 が aggregation を開くが、前の往復の判定で親（中間）で止まり、引き継がない。
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor("OI:catalog:R-1:aggregation")),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：孫が開く counted-state に問いを出す
+      structured(questionsFor("OI:catalog:R:A:Q1-1:counted-state")),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 3 往復目：止まって開いたままの孫の aggregation に問いを出す
+      structured(questionsFor("OI:catalog:R:A:Q2-1:aggregation")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["aggregation"] }),
+      // 中間 R:A:Q1-1 は counted-state だけ未指定（aggregation は「決まっている」）
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["aggregation"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 2 往復目の差分点検で、孫の aggregation を引き継がず止めた（前の往復の判定が届いている）
+    expect(result.diffReviews[1]?.inherit.stoppedAtIntermediate).toBe(1);
+    expect(result.diffReviews[1]?.inherit.ancestorInherited).toBeUndefined();
+    // 孫の aggregation は引き継がれていない（開いたまま → 3 往復目に問いで閉じる）
+    expect(result.plan.open_issues.some((issue) => issue.id === "OI:catalog:R:A:Q2-1:aggregation")).toBe(true);
+    expect(
+      result.plan.open_issues.find((issue) => issue.id === "OI:catalog:R:A:Q2-1:aggregation")?.status,
+    ).toBe("resolved");
+  });
+
   it("今回引き継ぐ決定が、当該差分の P3 の参照用文脈（既存の決定）にも入る", async () => {
     const recording = createRecordingClient([
       structured(REQUIREMENT_LIST_OUTPUT),
