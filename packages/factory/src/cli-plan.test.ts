@@ -265,6 +265,17 @@ function cliInherit(
   };
 }
 
+/** 差分点検の記録の inherit の項だけを差し替えた結果を作る（新しい欄の出し方を見る。Issue #1016） */
+function withInherit(result: PlanResult, overrides: Record<string, number>): PlanResult {
+  const rows = result.diffReviews;
+  const first = rows[0];
+  if (first === undefined) throw new Error("diffReviews[0] が無い");
+  return {
+    ...result,
+    diffReviews: [{ ...first, inherit: { ...first.inherit, ...overrides } }, ...rows.slice(1)],
+  };
+}
+
 /** 目録に無い曖昧さ 3 件（重大）。3 問を出し、番号・推奨・自由入力を試せるようにする */
 const SURFACE_THREE = {
   ambiguities: [
@@ -5291,11 +5302,11 @@ describe("差分の洗い出しの関係を、別ファイルの trace と plan-
 
 describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI の書き出しに出す（Issue #1016）", () => {
   /**
-   * 入口から引き継ぐ走りを流して、plan-record を読む。R-1 の aggregation に P4 で答え、モデル作の
+   * 入口から引き継ぐ走りを流して、結果と plan-record を返す。R-1 の aggregation に P4 で答え、モデル作の
    * 洗い出しの事項 OI-extra（対象の要件は R-1）にも同じ往復で答える。差分の目録が R:A:Q1-2 の
    * aggregation を未指定と返しても、入口から引き継いで開き直さない。
    */
-  async function runEntranceInherit(): Promise<Record<string, unknown>> {
+  async function runEntranceInherit(): Promise<{ readonly result: PlanResult; readonly record: Record<string, unknown> }> {
     const source = "タスクを記録する。件数を合計する。";
     const spanOf = (quote: string): { readonly start: number; readonly end: number } => {
       const start = source.indexOf(quote);
@@ -5351,7 +5362,9 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
       ...coverAnswers(["A:Q1-1", "A:Q1-2"]),
     });
     const dir = `${directory}/inherit-record-1016`;
-    const spy = vi.spyOn(runModule, "runGeneration");
+    const runSpy = vi.spyOn(runModule, "runGeneration");
+    // runPlan の結果を捕まえる（記録を、その実物の結果から組む）
+    const planSpy = vi.spyOn(planRunModule, "runPlan");
 
     await runCli({
       argv: ["--", "request.txt", "--out", dir, "--plan", "--answers", "answers.json"],
@@ -5369,12 +5382,16 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
       now: () => 0,
       log: () => {},
     });
-    expect(spy).toHaveBeenCalledTimes(1);
-    return (await readPlanRecord(dir)) as unknown as Record<string, unknown>;
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    // runPlan は async なので、`mock.results` の値は Promise（解決済み）。await して結果を得る
+    const result = await (planSpy.mock.results[planSpy.mock.results.length - 1]?.value as Promise<PlanResult>);
+    planSpy.mockRestore();
+    const record = (await readPlanRecord(dir)) as unknown as Record<string, unknown>;
+    return { result, record };
   }
 
   it("入口から引き継いだ件数を、該当するときだけ記録に出す（祖先の件数・止めた件数は 0 なので出さない）", async () => {
-    const record = await runEntranceInherit();
+    const { record } = await runEntranceInherit();
     const reviews = record["diff_reviews"] as readonly Record<string, unknown>[];
     expect(reviews).toHaveLength(1);
     const inherit = reviews[0]?.["inherit"] as Record<string, unknown>;
@@ -5385,6 +5402,28 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
     const text = JSON.stringify(inherit);
     expect(text).not.toContain("OI:");
     expect(text).not.toContain("R:A:");
+  });
+
+  it("祖先から引き継いだ件数が 1 以上のときは、記録に ancestor_inherited を出す", async () => {
+    const { result } = await runEntranceInherit();
+    const record = buildPlanCliRecord({
+      result: withInherit(result, { ancestorInherited: 2 }),
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(record.diff_reviews[0]?.inherit).toMatchObject({ ancestor_inherited: 2 });
+  });
+
+  it("辿るのを止めた件数が 1 以上のときは、記録に stopped_at_intermediate を出す", async () => {
+    const { result } = await runEntranceInherit();
+    const record = buildPlanCliRecord({
+      result: withInherit(result, { stoppedAtIntermediate: 1 }),
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(record.diff_reviews[0]?.inherit).toMatchObject({ stopped_at_intermediate: 1 });
   });
 });
 
