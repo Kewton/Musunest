@@ -58,7 +58,11 @@ import {
   catalogAppliesQuestionName,
   catalogGateQuestionName,
   catalogQuestionName,
+  type InheritFacetInput,
+  type InheritFacetResult,
 } from "./catalog.js";
+// 入口が実際に発火したことを、引き継ぎの判定の関数（`inheritFacetsForAnswer`）の呼び出しの実物で確かめる
+import * as catalogModule from "./catalog.js";
 import { confirmQuestionName } from "./confirm.js";
 // P6 の照合の入力（`runConfirm` が受け取るもの）を、要求の実物で確かめるために包む（Issue #1016）
 import * as planConfirmModule from "./confirm.js";
@@ -5962,7 +5966,6 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
       readonly judgeCalls: number;
       readonly catalogCalls: number;
       readonly questions: number;
-      readonly structured: readonly LlmStructuredRequest[];
     }> => {
       const recording = createRecordingClient([
         structured(REQUIREMENT_LIST_OUTPUT),
@@ -5989,13 +5992,12 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
         judgeCalls: requests.length,
         catalogCalls: result.stages.filter((stage) => stage.stage === "catalog").length,
         questions: result.stages.filter((stage) => stage.stage === "questions").length,
-        structured: recording.structured,
       };
     };
     // 引き継ぐ場合と、差分の目録が同じ観点を未指定と返さない場合で、呼び出しの数は変わらない
     const inherited = await run({ "R:A:Q1-1": ["aggregation"] });
     const notObserved = await run({ "R:A:Q1-1": [] });
-    expect({ ...inherited, structured: undefined }).toEqual({ ...notObserved, structured: undefined });
+    expect(inherited).toEqual(notObserved);
   });
 
   // ── B-1 で観点を 1 つも引き継がない走りは、要求の列と記録が変更前（base 9312a53）とバイト列で同じ ──
@@ -6003,7 +6005,10 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
   // 完了条件の要。2 つの走りを回し、LLM へ送る要求の列（目録・覆い・P6 を含む）の SHA-256 と、記録
   // （plan-record）・CLI の書き出し（plan-catalog-trace）の SHA-256 が、この Issue の変更前の値と一致する
   // ことを名指しで固定する。値は base 9312a53 の製品コードで採った実測である。
-  /** 走り 1 本を回し、要求の列・記録・trace の指紋と、B-1 の欄を返す */
+  /**
+   * 走り 1 本を回し、要求の列・記録・trace の指紋と、B-1 の欄・引き継ぎの判定の呼び出し（入口の材料と結果）
+   * を返す。`inheritFacetsForAnswer` を包むので、**入口が実際に発火したか**を呼び出しの実物で名指しできる。
+   */
   async function runForByteEquality(input: {
     readonly recording: ReturnType<typeof createRecordingClient>;
     readonly judge: Judge;
@@ -6013,6 +6018,10 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     readonly record: string;
     readonly trace: string;
     readonly inherit: Record<string, unknown>;
+    readonly inheritCalls: readonly {
+      readonly input: InheritFacetInput;
+      readonly result: InheritFacetResult;
+    }[];
   }> {
     const judgeRequests: JudgeRequest[] = [];
     const inner = input.judge;
@@ -6022,7 +6031,14 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
         return inner.judge(request);
       },
     };
+    // 引き継ぎの判定の関数を包み、入口の材料と結果を控える（入口が発火したかを名指しする）
+    const inheritSpy = vi.spyOn(catalogModule, "inheritFacetsForAnswer");
     const result = await runPlan(makePlanInput(input.recording.client, judge, ANSWER_FIRST));
+    const inheritCalls = inheritSpy.mock.calls.map((call) => ({
+      input: call[0] as InheritFacetInput,
+      result: inheritSpy.mock.results[inheritSpy.mock.calls.indexOf(call)]?.value as InheritFacetResult,
+    }));
+    inheritSpy.mockRestore();
     const requests = await Promise.all([
       ...input.recording.structured.map((request) => sha256Hex(JSON.stringify(request))),
       ...judgeRequests.map((request) => sha256Hex(JSON.stringify(request))),
@@ -6035,6 +6051,7 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
       record: await sha256Hex(JSON.stringify(record)),
       trace: await sha256Hex(JSON.stringify(trace)),
       inherit: (result.diffReviews[0]?.inherit ?? {}) as Record<string, unknown>,
+      inheritCalls,
     };
   }
 
@@ -6054,6 +6071,12 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     });
     const measured = await runForByteEquality({ recording, judge });
     expect(measured.kind).toBe("confirmed");
+    // この走りは**入口（洗い出し・申告の点検の主の事項）を通らない**——引き継ぎの判定に渡った主の事項は
+    // 目録の事項（既存の (a) 経路）だけで、その結果は (a) の 1 件である（入口が発火していないことを名指し）
+    const calls = measured.inheritCalls;
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.input.mainIssue?.origin).toBe("catalog");
+    expect(calls[0]?.result.facets.map((facet) => facet.kind)).toEqual(["a"]);
     // B-1 の 3 欄はどれも 0（欄を出さない）
     expect(measured.inherit).not.toHaveProperty("entranceInherited");
     expect(measured.inherit).not.toHaveProperty("ancestorInherited");
@@ -6090,7 +6113,53 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     });
     const measured = await runForByteEquality({ recording, judge });
     expect(measured.kind).toBe("confirmed");
-    // 入口が働いても引き継ぐものが無いので、B-1 の 3 欄はどれも 0（欄を出さない。親なしとして報告する）
+    // **入口が実際に発火した**ことを、引き継ぎの判定に渡った材料で名指しする——主の事項は洗い出し
+    // （`origin: surface`）の事項で、対象の要件 R-1 が引け、関係は `contradicts-answer` でない。だが R-1 に
+    // 解決済みの観点が無いので、入口は親を決めるが何も引き継がず `noParent: 1` で返る（入口で引継ぎ 0）。
+    const calls = measured.inheritCalls;
+    expect(calls).toHaveLength(1);
+    const entranceCall = calls[0];
+    expect(entranceCall?.input.mainIssue?.origin).toBe("surface");
+    expect(entranceCall?.input.mainIssue?.requirementId).toBe("R-1");
+    expect(entranceCall?.input.mainIssue?.relation).not.toBe("contradicts-answer");
+    // 集合に目録の事項が無い（入口の分岐に入る条件）
+    expect(entranceCall?.input.issueIds).toEqual(["OI-extra"]);
+    expect(entranceCall?.result.noParent).toBe(1);
+    expect(entranceCall?.result.facets).toEqual([]);
+    // **正の対照**：同じ入口の材料に、R-1 で解決済みの観点（既定で閉じた行）を差し込むと、入口が親 R-1 を
+    // 引き当てて引き継ぐ（`entrance` の印つき・`entranceInherited: 1`）。これが「入口の分岐に入った」ことの
+    // 直接の証拠である（差し込まなければ何も引き継がない＝上の結果）。出力が同一の 2 経路（入口で引継ぎ 0 と
+    // 親なし）を、入口を通した場合だけがこの正の対照で引き継ぐことで切り分ける。
+    const entranced = catalogModule.inheritFacetsForAnswer({
+      ...entranceCall!.input,
+      issues: [
+        ...entranceCall!.input.issues,
+        {
+          id: "OI:catalog:R-1:aggregation",
+          status: "resolved",
+          resolution: { decision_id: "D:default:OI:catalog:R-1:aggregation" },
+        },
+      ],
+      catalogFacets: [
+        ...entranceCall!.input.catalogFacets,
+        { issueId: "OI:catalog:R-1:aggregation", requirementId: "R-1", facetId: "aggregation" },
+      ],
+      decisions: [...entranceCall!.input.decisions, { id: "D:default:OI:catalog:R-1:aggregation", value: "数える" }],
+      defaultClosures: [
+        ...entranceCall!.input.defaultClosures,
+        {
+          issueId: "OI:catalog:R-1:aggregation",
+          facetId: "aggregation",
+          decisionId: "D:default:OI:catalog:R-1:aggregation",
+          value: "数える",
+        },
+      ],
+    });
+    expect(entranced.entranceInherited).toBe(1);
+    expect(entranced.facets).toEqual([
+      expect.objectContaining({ parentRequirementId: "R-1", facetId: "aggregation", entrance: "surface" }),
+    ]);
+    // 入口で引継ぎ 0 なので、B-1 の 3 欄はどれも 0（欄を出さない）
     expect(measured.inherit).not.toHaveProperty("entranceInherited");
     expect(measured.inherit).not.toHaveProperty("ancestorInherited");
     expect(measured.inherit).not.toHaveProperty("stoppedAtIntermediate");
