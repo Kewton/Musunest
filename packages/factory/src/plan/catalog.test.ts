@@ -1646,7 +1646,8 @@ describe("答えから生まれた要件の引き継ぎ（04 §3 P4・§6 の 1�
     // 近い R:mid の aggregation は曖昧（複数）で止まる。根 R-root の解決済みは引き継がず、深さ 2 で入らない
     expect(result.facets.map((facet) => facet.facetId)).toEqual(["counted-state"]);
     expect(result.ancestorInherited).toBeUndefined();
-    expect(result.unresolved).toContainEqual({ kind: "multiple", count: 1 });
+    // この曖昧は B-1 の探索で見つけたもの。旧 unresolved には足さない（base は祖先を見ない。Review 指摘 4）
+    expect(result.unresolved).toEqual(NO_MISSES);
   });
 
   // 指摘 6：循環・辿れない終端を、実際の閉鎖記録から導いた祖先の並びで試す
@@ -1686,9 +1687,10 @@ describe("答えから生まれた要件の引き継ぎ（04 §3 P4・§6 の 1�
 
   // ── 差し戻し 2（codex 差分再確認）で足した試験 ──────────────────────────────
 
-  it("指摘 2（追加）：入口でも、別々の要件を 2 件閉じたら何も引き継がず「親が複数」で返す", () => {
+  it("指摘 2（追加）：入口でも、別々の要件を 2 件閉じたら祖先を辿らず（entry の引き継ぎなし）、旧診断は base のまま", () => {
     // 集合は洗い出しの事項 2 件（目録の事項なし）→ 入口。閉じた要件は R-1 と R-2 の 2 つ。
-    // 入口の分岐も複数要件の制限を掛ける（Review 指摘 2）。親 R-1 に period の既定があっても引き継がない。
+    // 入口の経路も複数要件では B-1 の探索をしない（Review 指摘 2）。親 R-1 に period の既定があっても
+    // 引き継がず、旧診断（noParent/unresolved）は base と同じ（Review 指摘 4）。
     const result = inheritFacetsForAnswer({
       answerId: "A:new",
       issueIds: ["OI-s1", "OI-s2"],
@@ -1710,7 +1712,10 @@ describe("答えから生まれた要件の引き継ぎ（04 §3 P4・§6 の 1�
       openedFacets: ["period"],
     });
     expect(result.facets).toEqual([]);
-    expect(result.multipleParents).toBe(1);
+    // base と同じ（入口は親を決めるが何も引き継がず親なし）
+    expect(result.noParent).toBe(1);
+    expect(result.multipleParents).toBe(0);
+    expect(result.unresolved).toEqual(NO_MISSES);
     expect(result.entranceInherited).toBeUndefined();
   });
 
@@ -1760,6 +1765,40 @@ describe("答えから生まれた要件の引き継ぎ（04 §3 P4・§6 の 1�
       { kind: "multiple", count: 0 },
       { kind: "mismatch", count: 0 },
     ]);
+  });
+
+  it("指摘 4（追加 2）：祖先だけに根拠欠落がある走りは、追加欄がどれも 0 なので旧 unresolved を数えない（base と同じ 0）", () => {
+    // 親 R-1 の counted-state をこの答えが解いた（(a)）。祖先 R:root の aggregation は、決定で解決済みだが
+    // 閉じた記録が無い（missing）。差分は aggregation を開いたが、引き継ぎ・停止・入口はどれも 0。
+    // base は祖先を辿らないので missing は 0。B-1 の探索結果で旧診断を足さない（Review 指摘 4）。
+    const result = inheritFacetsForAnswer({
+      answerId: "A:new",
+      issueIds: ["OI:catalog:R-1:counted-state"],
+      issues: [
+        { id: "OI:catalog:R-1:counted-state", status: "resolved", resolution: { answer_id: "A:new" } },
+        { id: "OI:catalog:R:root:aggregation", status: "resolved", resolution: { decision_id: "D-noc" } },
+      ],
+      catalogFacets: [
+        { issueId: "OI:catalog:R-1:counted-state", requirementId: "R-1", facetId: "counted-state" },
+        { issueId: "OI:catalog:R:root:aggregation", requirementId: "R:root", facetId: "aggregation" },
+      ],
+      answerRequirements: [{ id: "R:A:new", text: "V" }],
+      decisions: [{ id: "D-noc", value: "X" }],
+      defaultClosures: [],
+      sourceClosures: [],
+      previous: [],
+      ancestors: ["R:root"],
+      openedFacets: ["aggregation"],
+    });
+    // (a) だけを引き継ぎ、追加欄はどれも出ない
+    expect(result.facets.map((facet) => facet.facetId)).toEqual(["counted-state"]);
+    expect(result.ancestorInherited).toBeUndefined();
+    expect(result.entranceInherited).toBeUndefined();
+    expect(result.stoppedAtIntermediate).toBeUndefined();
+    // 旧診断は base と同じ（noParent 0・件数 0・missing は祖先の探索では数えない）
+    expect(result.noParent).toBe(0);
+    expect(result.multipleParents).toBe(0);
+    expect(result.unresolved).toEqual(NO_MISSES);
   });
 
   it("指摘 9（追加）：親の行と祖先の行が混じっても、#461 の親の対応順を保ち、新しい分だけ後ろに載せる", () => {

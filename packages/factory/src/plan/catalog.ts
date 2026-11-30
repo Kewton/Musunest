@@ -828,13 +828,13 @@ export function inheritFacetsForAnswer(input: InheritFacetInput): InheritFacetRe
   );
   if (entranced === undefined) {
     const parentRequirementIds = new Set(parentEntries.map((entry) => entry.requirementId));
-    if (parentRequirementIds.size !== 1 || closedRequirementIds.length > 1) {
+    if (parentRequirementIds.size !== 1) {
       return { facets: aFacets, noParent: 0, multipleParents: 1, unresolved: unresolved() };
     }
-  } else if (closedRequirementIds.length > 1) {
-    // 入口の経路は (a) を持たないので、複数要件を閉じたら何も引き継がず「親が複数」で返す
-    return { facets: [], noParent: 0, multipleParents: 1, unresolved: unresolved() };
   }
+  // **複数の要件を閉じたら祖先は辿らない**（Issue #1016 の 2）。旧診断（`noParent`・`multipleParents`・
+  // `unresolved`）は base のまま——(A) と親の選択だけで決め、B-1 の探索を足さない（Review 指摘 4）。
+  const suppressAncestors = closedRequirementIds.length > 1;
   const parentRequirementId = entranced ?? (parentEntries[0]?.requirementId as string);
 
   // ── 索引（Issue #1016 の 2・5）──────────────────────────────────────────────
@@ -883,8 +883,8 @@ export function inheritFacetsForAnswer(input: InheritFacetInput): InheritFacetRe
   let entranceInherited = 0;
   let stoppedAtIntermediate = 0;
   /**
-   * 入口の経路の試行では、旧 `unresolved` を変えない（base は入口を持たず、対応表に無い主の事項の
-   * 答えは `noParent: 1` で miss を数えなかった。Review 指摘 4）。捨て先の器に数える。
+   * B-1 の探索（祖先・入口）の miss は、**旧 `unresolved` に加算しない**（base は祖先も入口も持たず、
+   * 親の要件の行だけを数えた。探索の結果で旧診断を変えない。Review 指摘 4）。捨て先の器に数える。
    */
   const discardMiss: Record<InheritFacetMissKind, number> = { missing: 0, multiple: 0, mismatch: 0 };
 
@@ -927,7 +927,9 @@ export function inheritFacetsForAnswer(input: InheritFacetInput): InheritFacetRe
   // で (B) から外すので、行の二重処理にはならない。
   const requirementOrder: readonly string[] = [parentRequirementId, ...(input.ancestors ?? [])];
   const facetIds = openedFacets === undefined ? [...issuesAtRequirementFacet.keys()] : [...openedFacets];
-  for (const facetId of facetIds) {
+  // **複数要件を閉じた走りは B-1 の探索をしない**（Issue #1016 の 2。祖先も入口も辿らない）。
+  // 旧診断は (A) と親の選択だけで決め、B-1 の探索結果を足さない（Review 指摘 4）。
+  for (const facetId of suppressAncestors ? [] : facetIds) {
     if (aFacetIds.has(facetId)) continue;
     if (entrance === undefined && parentLevelFacetIds.has(facetId)) continue;
     const byRequirement = issuesAtRequirementFacet.get(facetId);
@@ -943,16 +945,16 @@ export function inheritFacetsForAnswer(input: InheritFacetInput): InheritFacetRe
         }
         continue;
       }
-      const countingMiss = entrance === undefined ? miss : discardMiss;
+      // B-1 の探索の miss は旧 `unresolved` に足さない（親の行は (A) が数え終えている。Review 指摘 4）
       if (issueIdsHere.size > 1) {
-        countingMiss.multiple += 1;
+        discardMiss.multiple += 1;
         break;
       }
       const issueId = [...issueIdsHere][0] as string;
       const entries = entriesByIssue.get(issueId) ?? [];
       if (entries.length > 1) {
         if (!countedAmbiguous.has(issueId)) {
-          countingMiss.multiple += 1;
+          discardMiss.multiple += 1;
           countedAmbiguous.add(issueId);
         }
         break;
@@ -963,7 +965,7 @@ export function inheritFacetsForAnswer(input: InheritFacetInput): InheritFacetRe
         requirementId,
         rowsById,
         inheritInput: input,
-        miss: countingMiss,
+        miss: discardMiss,
       });
       if (resolved !== undefined) {
         // 入口の経路は、親の要件の上の行も入口と同じ印を持つ（入口から引き継いだ観点として数える）

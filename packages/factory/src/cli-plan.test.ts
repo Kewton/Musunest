@@ -5651,6 +5651,103 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
       "OI:catalog:R-1:aggregation",
     );
   });
+
+  /**
+   * 別々の要件の洗い出しの事項（R-1・R-2）を 1 問（alsoCloses）で閉じる走りを、`runCli` で流す。
+   * 閉じた要件は 2 つなので B-1 の探索はせず、追加欄はどれも 0 になる（Review 指摘 2・4）。
+   */
+  async function runTwoRequirementClosure(): Promise<{ readonly result: PlanResult; readonly dir: string }> {
+    const source = "タスクを記録する。件数を合計する。";
+    const spanOf = (quote: string): { readonly start: number; readonly end: number } => {
+      const start = source.indexOf(quote);
+      return { start, end: start + quote.length };
+    };
+    const list = {
+      requirements: [
+        { id: "R-1", text: "タスクを記録できる", quote: "タスクを記録する", position: spanOf("タスクを記録する") },
+        { id: "R-2", text: "件数を合計できる", quote: "件数を合計する", position: spanOf("件数を合計する") },
+      ],
+      framing: [],
+      decisions: [],
+      unresolved: [],
+    };
+    const surfaceTwo = {
+      ambiguities: [
+        { id: "OI-a", requirementId: "R-1", text: "数をどう出すか", critical: true },
+        { id: "OI-b", requirementId: "R-2", text: "丸め方をどうするか", critical: true },
+      ],
+      unwritable: [],
+    };
+    const groupedQuestion = {
+      questions: [
+        {
+          id: "Q-1",
+          openIssueId: "OI-a",
+          alsoCloses: ["OI-b"],
+          text: "まとめて数えますか",
+          choices: [{ id: "c1", text: "件数" }, { id: "c2", text: "合計" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+      ],
+    };
+    const recording = createRecordingClient([
+      structured(list),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(surfaceTwo),
+      structured(groupedQuestion),
+      structured(SURFACE_CLEAR),
+      ...recordedRunFromPlan(),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["period"] }, ["R:A:Q1-1"]),
+      ...coverAnswers(["A:Q1-1"]),
+    });
+    const dir = `${directory}/two-requirement-closure-1016`;
+    const planSpy = vi.spyOn(planRunModule, "runPlan");
+    await runCli({
+      argv: ["--", "request.txt", "--out", dir, "--plan", "--answers", "answers.json"],
+      env: { [API_KEY_ENV]: "sk-FAKE" },
+      readFile: async (path) => (path === "answers.json" ? JSON.stringify({}) : source),
+      writeFile: async (path, text) => {
+        await fs.writeFile(path, text, "utf8");
+      },
+      makeDirectory: async (path) => {
+        await fs.mkdir(path, { recursive: true });
+      },
+      loadDocuments: async () => [],
+      makeClient: () => recording.client,
+      makeLlmJudge: () => judge,
+      now: () => 0,
+      log: () => {},
+    });
+    const result = await (planSpy.mock.results[planSpy.mock.results.length - 1]?.value as Promise<PlanResult>);
+    planSpy.mockRestore();
+    return { result, dir };
+  }
+
+  it("指摘 4（実経路・CLI）：別々の要件を 1 問で閉じた走りは、追加欄が出ず、旧診断と plan-record の SHA-256 が base 9312a53 と同じ", async () => {
+    // 入口は親 R-1 を決めるが何も引き継がない（引継ぎ 0）。追加欄はどれも 0 なので出さない。
+    // `65d4fe7` では入口の複数親の検査を飛ばして noParent: 0・multipleParents: 1 になり、
+    // plan-record の SHA-256 も変わっていた（二重測定で確認）。
+    const { result, dir } = await runTwoRequirementClosure();
+    expect(result.kind).toBe("confirmed");
+    expect(result.diffReviews[0]?.inherit).toMatchObject({ noParent: 1, multipleParents: 0 });
+    expect(result.diffReviews[0]?.inherit.entranceInherited).toBeUndefined();
+    expect(result.diffReviews[0]?.inherit.ancestorInherited).toBeUndefined();
+    expect(result.diffReviews[0]?.inherit.stoppedAtIntermediate).toBeUndefined();
+    // **実際に書いた plan-record.json**（メモリ内で差し替えていない）の SHA-256 を、base 9312a53 で採った値に固定する
+    const written = await fs.readFile(`${dir}/${PLAN_CLI_RECORD_FILE}`, "utf8");
+    expect(await sha256Hex(written)).toBe("255bae1c18891be4becccc1294aa07ddb073aaf388ec1e54fd08a9a7b1cc86c7");
+    // 追加欄が本当に現れないことも、書いた記録の JSON で確かめる
+    const record = JSON.parse(written) as {
+      readonly diff_reviews: readonly { readonly inherit: Record<string, unknown> }[];
+    };
+    expect(record.diff_reviews[0]?.inherit).not.toHaveProperty("entrance_inherited");
+    expect(record.diff_reviews[0]?.inherit).not.toHaveProperty("ancestor_inherited");
+    expect(record.diff_reviews[0]?.inherit).not.toHaveProperty("stopped_at_intermediate");
+  });
 });
 
 // ── Issue #948：条件の指摘の記録を trace にだけ置き、plan-record には件数だけを写す ──────────

@@ -6338,6 +6338,77 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     ).toBe("resolved");
   });
 
+  /** 別々の要件の洗い出しの事項（R-1・R-2）を、1 問（alsoCloses）で閉じる偽応答 */
+  const SURFACE_TWO_REQUIREMENTS = {
+    ambiguities: [
+      { id: "OI-a", requirementId: "R-1", text: "数をどう出すか", critical: true },
+      { id: "OI-b", requirementId: "R-2", text: "丸め方をどうするか", critical: true },
+    ],
+    unwritable: [],
+  };
+  const ONE_QUESTION_TWO_REQUIREMENTS = {
+    questions: [
+      {
+        id: "Q-1",
+        openIssueId: "OI-a",
+        alsoCloses: ["OI-b"],
+        text: "まとめて数えますか",
+        choices: [{ id: "c1", text: "件数" }, { id: "c2", text: "合計" }],
+        recommended: { choiceId: "c1", reason: "依頼に沿う" },
+        allowFreeText: true,
+      },
+    ],
+  };
+
+  it("指摘 4（実経路）：別々の要件を 1 問で閉じた走りは、追加欄がどれも 0 なので旧診断・記録が base 9312a53 と同じ", async () => {
+    // 洗い出しの事項 2 件（R-1・R-2）を 1 問（alsoCloses）で閉じる。答えは R-1 を主に R-2 も閉じるので、
+    // 閉じた要件は 2 つ——B-1 の探索はしない（Review 指摘 2）。追加欄はどれも 0 なので、旧診断
+    // （noParent・multipleParents・unresolved）も記録の SHA-256 も base と同じになる（Review 指摘 4）。
+    // `65d4fe7` では入口の複数親の検査を飛ばして noParent: 0・multipleParents: 1 になり、記録の SHA が
+    // 変わっていた（二点測定で確認）。
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_TWO_REQUIREMENTS),
+      structured(ONE_QUESTION_TWO_REQUIREMENTS),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["period"] }, ["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+    });
+    const measured = await runForByteEquality({ recording, judge });
+    expect(measured.kind).toBe("confirmed");
+    // 追加欄はどれも 0（欄を出さない）
+    expect(measured.inherit).not.toHaveProperty("entranceInherited");
+    expect(measured.inherit).not.toHaveProperty("ancestorInherited");
+    expect(measured.inherit).not.toHaveProperty("stoppedAtIntermediate");
+    // 旧診断は base と同じ（入口は親を決めるが何も引き継がず親なし。multipleParents も 0・件数 0）
+    expect(measured.inherit).toMatchObject({
+      noParent: 1,
+      multipleParents: 0,
+      unresolved: [
+        { kind: "missing", count: 0 },
+        { kind: "multiple", count: 0 },
+        { kind: "mismatch", count: 0 },
+      ],
+    });
+    // LLM と判定を合わせた呼び出し順の列と記録が、base 9312a53 とバイト列で同じ
+    expect(measured.calls.map((call) => call.kind)).toEqual(["llm", "llm", "judge", "llm", "llm", "judge", "llm", "judge"]);
+    expect(measured.calls.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
+      "62dd8c08e0e8f282ac05cc0665ba313a514e3babc2786452a5f08e0bc5f60458",
+      "439570456120ecc18826e9ce22ce6af08d532cdf0916de0a4c06dda914e6a8a2",
+      "6fab465e5898ed6970efc4c09943f8551082d59c6f813d9d1b1a950d2e47efc5",
+      "b1fcf1eb848fb730d6df24ae71c2e6991d3fb6cc240f12e1bb307215c873c34b",
+    ]);
+    expect(measured.record).toBe("0b684a3a78fc8b5e3b67c653227fc3bbd9cedd6cd104037eaf033181dc23babb");
+  });
+
   it("今回引き継ぐ決定が、当該差分の P3 の参照用文脈（既存の決定）にも入る", async () => {
     const recording = createRecordingClient([
       structured(REQUIREMENT_LIST_OUTPUT),
