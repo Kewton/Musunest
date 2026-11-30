@@ -11,6 +11,7 @@ import {
   type CatalogRequirement,
 } from "./catalog.js";
 import {
+  ancestorRequirementIdsOf,
   answerLineageOf,
   buildAnswerLineageRow,
   buildAnswerLineageRows,
@@ -250,6 +251,21 @@ describe("答え由来の要件の系統の行（Issue #1007）", () => {
     expect(answerLineageOf("R:A:1", cycle)).toEqual(surfaceAnswerLineage("R:A:1", cycle));
     // 答え由来でない要件は空
     expect(answerLineageOf("R-1", chain)).toEqual(surfaceAnswerLineage("R-1", chain));
+  });
+
+  it("祖先の並びが、系統の関数（`surfaceAnswerLineage`）と同じ並びから導かれる（親より上の近い順）", () => {
+    const chain = [closure("A:1", "R:A:2"), closure("A:2", "R:A:3"), closure("A:3", "R-1")];
+    // 系統の答えの並びは [A:1, A:2, A:3]。各答えの主の要件は [R:A:2, R:A:3, R-1]。
+    // 親より上は、その 2 件目から（近い順）
+    expect(ancestorRequirementIdsOf("R:A:1", chain)).toEqual(["R:A:3", "R-1"]);
+    // 系統の照合（#938）の並びを先頭から 1 つずつ送り、主の要件を引いたものと一致する
+    const lineage = surfaceAnswerLineage("R:A:1", chain);
+    expect(lineage).toEqual(["A:1", "A:2", "A:3"]);
+    // 循環しても止まる（2 度たどらない）
+    const cycle = [closure("A:1", "R:A:2"), closure("A:2", "R:A:1")];
+    expect(ancestorRequirementIdsOf("R:A:1", cycle)).toEqual(["R:A:1"]);
+    // 答え由来でない要件は空
+    expect(ancestorRequirementIdsOf("R-1", chain)).toEqual([]);
   });
 
   it("答え由来の要件ごとに 1 行を、受理した答えの順に作る（要件を持たない答えは作らない）", () => {

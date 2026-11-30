@@ -506,6 +506,12 @@ export interface PlanCliInheritRecord {
   readonly multiple_parents: number;
   readonly unresolved: readonly PlanCliInheritMissCount[];
   readonly open_by_source: readonly PlanCliDiffOpenIssueSourceCount[];
+  /** 祖先から引き継いだ件数（1 以上のときだけ欄を出す。Issue #1016） */
+  readonly ancestor_inherited?: number;
+  /** 洗い出しの入口から引き継いだ件数（1 以上のときだけ欄を出す。Issue #1016） */
+  readonly entrance_inherited?: number;
+  /** 間の答えの要件の目録が「決まっている」「判定不明」で辿るのを止めた件数（1 以上のときだけ。Issue #1016） */
+  readonly stopped_at_intermediate?: number;
 }
 
 /** 記録に入れる、衝突した行の件数（既存の出どころ × 追加の出どころの組ごと。Issue #460） */
@@ -1379,6 +1385,10 @@ export interface PlanCliCatalogTraceRow {
   readonly disposition: string;
   /** 引き継いで開かなかった行だけが持つ、引き継ぎの種類 */
   readonly inherit_kind?: string;
+  /** 祖先から引き継いだ行だけが持つ、祖先を辿った深さ（2 以上。Issue #1016） */
+  readonly inherit_depth?: number;
+  /** 入口が洗い出しだった行だけが持つ印（Issue #1016） */
+  readonly inherit_entrance?: string;
 }
 
 /** 系統の行 1 つ（`plan-catalog-trace.json`。Issue #1007） */
@@ -1422,6 +1432,8 @@ export function buildCatalogTraceDiagnostic(input: {
       status: row.status,
       disposition: row.disposition,
       ...(row.inheritKind === undefined ? {} : { inherit_kind: row.inheritKind }),
+      ...(row.inheritDepth === undefined ? {} : { inherit_depth: row.inheritDepth }),
+      ...(row.inheritEntrance === undefined ? {} : { inherit_entrance: row.inheritEntrance }),
     })),
     lineage: (trace?.lineage ?? []).map((row) => ({
       answer_id: row.answerId,
@@ -1528,6 +1540,16 @@ export function buildPlanCliRecord(input: {
         multiple_parents: review.inherit.multipleParents,
         unresolved: review.inherit.unresolved.map((entry) => ({ kind: entry.kind, count: entry.count })),
         open_by_source: review.inherit.openBySource.map((entry) => ({ source: entry.source, count: entry.count })),
+        // 新しい欄は、該当するときだけ出す（0 件の走りの記録を変更前と同じにする。Issue #1016）
+        ...(review.inherit.ancestorInherited === undefined
+          ? {}
+          : { ancestor_inherited: review.inherit.ancestorInherited }),
+        ...(review.inherit.entranceInherited === undefined
+          ? {}
+          : { entrance_inherited: review.inherit.entranceInherited }),
+        ...(review.inherit.stoppedAtIntermediate === undefined
+          ? {}
+          : { stopped_at_intermediate: review.inherit.stoppedAtIntermediate }),
       },
     })),
     open_issue_conflicts: {

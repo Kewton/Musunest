@@ -5287,6 +5287,107 @@ describe("差分の洗い出しの関係を、別ファイルの trace と plan-
   });
 });
 
+// ── Issue #1016：引き継ぎの新しい欄（深さ・入口・3 つの件数）を、該当するときだけ出す ──────────
+
+describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI の書き出しに出す（Issue #1016）", () => {
+  /**
+   * 入口から引き継ぐ走りを流して、plan-record を読む。R-1 の aggregation に P4 で答え、モデル作の
+   * 洗い出しの事項 OI-extra（対象の要件は R-1）にも同じ往復で答える。差分の目録が R:A:Q1-2 の
+   * aggregation を未指定と返しても、入口から引き継いで開き直さない。
+   */
+  async function runEntranceInherit(): Promise<Record<string, unknown>> {
+    const source = "タスクを記録する。件数を合計する。";
+    const spanOf = (quote: string): { readonly start: number; readonly end: number } => {
+      const start = source.indexOf(quote);
+      return { start, end: start + quote.length };
+    };
+    const list = {
+      requirements: [
+        { id: "R-1", text: "タスクを記録できる", quote: "タスクを記録する", position: spanOf("タスクを記録する") },
+        { id: "R-2", text: "件数を合計できる", quote: "件数を合計する", position: spanOf("件数を合計する") },
+      ],
+      framing: [],
+      decisions: [],
+      unresolved: [],
+    };
+    const entranceQuestions = {
+      questions: [
+        {
+          id: "Q-1",
+          openIssueId: "OI:catalog:R-1:aggregation",
+          text: "どう数えますか",
+          choices: [{ id: "c1", text: "全員を数える" }, { id: "c2", text: "自分のみ数える" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+        {
+          id: "Q-2",
+          openIssueId: "OI-extra",
+          text: "ほかに何を数えますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+      ],
+    };
+    // 洗い出しは、モデル作の曖昧さ 1 件（対象の要件は R-1）。入口の主の事項になる
+    const surfaceOne = {
+      ambiguities: [{ id: "OI-extra", requirementId: "R-1", text: "ほかに何を数えるか", critical: true }],
+      unwritable: [],
+    };
+    const recording = createRecordingClient([
+      structured(list),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(surfaceOne),
+      structured(entranceQuestions),
+      structured(SURFACE_CLEAR),
+      ...recordedRunFromPlan(),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor(
+        { "R-1": ["aggregation"], "R:A:Q1-1": ["aggregation"], "R:A:Q1-2": ["aggregation"] },
+        ["R-1", "R-2", "R:A:Q1-1", "R:A:Q1-2"],
+      ),
+      ...coverAnswers(["A:Q1-1", "A:Q1-2"]),
+    });
+    const dir = `${directory}/inherit-record-1016`;
+    const spy = vi.spyOn(runModule, "runGeneration");
+
+    await runCli({
+      argv: ["--", "request.txt", "--out", dir, "--plan", "--answers", "answers.json"],
+      env: { [API_KEY_ENV]: "sk-FAKE" },
+      readFile: async (path) => (path === "answers.json" ? JSON.stringify({}) : source),
+      writeFile: async (path, text) => {
+        await fs.writeFile(path, text, "utf8");
+      },
+      makeDirectory: async (path) => {
+        await fs.mkdir(path, { recursive: true });
+      },
+      loadDocuments: async () => [],
+      makeClient: () => recording.client,
+      makeLlmJudge: () => judge,
+      now: () => 0,
+      log: () => {},
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+    return (await readPlanRecord(dir)) as unknown as Record<string, unknown>;
+  }
+
+  it("入口から引き継いだ件数を、該当するときだけ記録に出す（祖先の件数・止めた件数は 0 なので出さない）", async () => {
+    const record = await runEntranceInherit();
+    const reviews = record["diff_reviews"] as readonly Record<string, unknown>[];
+    expect(reviews).toHaveLength(1);
+    const inherit = reviews[0]?.["inherit"] as Record<string, unknown>;
+    expect(inherit["entrance_inherited"]).toBe(1);
+    expect(inherit).not.toHaveProperty("ancestor_inherited");
+    expect(inherit).not.toHaveProperty("stopped_at_intermediate");
+    // 事項 ID・要件 ID・文・答えは出ない
+    const text = JSON.stringify(inherit);
+    expect(text).not.toContain("OI:");
+    expect(text).not.toContain("R:A:");
+  });
+});
+
 // ── Issue #948：条件の指摘の記録を trace にだけ置き、plan-record には件数だけを写す ──────────
 
 describe("T2条件指摘の記録", () => {

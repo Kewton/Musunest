@@ -37,6 +37,10 @@ export interface CatalogTraceRow {
   readonly disposition: CatalogTraceDisposition;
   /** 引き継いで開かなかった行だけが持つ、引き継ぎの種類（a〜d） */
   readonly inheritKind?: InheritFacetKind;
+  /** 祖先から引き継いだ行だけが持つ、祖先を辿った深さ（2 以上。Issue #1016） */
+  readonly inheritDepth?: number;
+  /** 入口が洗い出しだった行だけが持つ印（Issue #1016） */
+  readonly inheritEntrance?: string;
 }
 
 /** 答え由来の要件 1 つぶんの系統の行（Issue #1007） */
@@ -144,6 +148,27 @@ export function answerLineageOf(
   answerClosures: readonly PlanAnswerClosure[],
 ): readonly string[] {
   return surfaceAnswerLineage(requirementId, answerClosures);
+}
+
+/**
+ * 要件 `R:X` の**親より上**の祖先の要件 ID を、**近い順**に返す（Issue #1016）。#938・#1007 の系統の
+ * 関数 `surfaceAnswerLineage` が返す答えの並び（`X` 自身と祖先）から、`X` の親より上の答えの主の要件 ID を
+ * 順に引いたものである——**系統の辿り方を新しく作らない**（同じ関数の並びから導く）。先頭は親のさらに上。
+ * 途中で引けない・循環したら、そこで止まる（引けた分だけ返す）。
+ */
+export function ancestorRequirementIdsOf(
+  requirementId: string,
+  answerClosures: readonly PlanAnswerClosure[],
+): readonly string[] {
+  const answers = surfaceAnswerLineage(requirementId, answerClosures);
+  // `answers[0]` は `X` 自身で、`answers[1]` の主の要件が `X` の親である。その**上**を近い順に並べる。
+  const ancestors: string[] = [];
+  for (let index = 1; index < answers.length; index += 1) {
+    const requirementIdOfParent = mainRequirementIdOf(answers[index] as string, answerClosures);
+    if (requirementIdOfParent === null) break;
+    ancestors.push(requirementIdOfParent);
+  }
+  return ancestors;
 }
 
 /** 答え `answerId` の主の事項が指す要件 ID（一意に引けたときだけ。Issue #1007） */

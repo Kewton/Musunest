@@ -75,12 +75,15 @@ import {
   runCatalog,
   type CatalogRequirement,
   type CatalogResult,
+  type InheritFacetCatalogTarget,
   type InheritFacetKind,
+  type InheritFacetMainIssue,
   type InheritFacetMissKind,
   type InheritedFacet,
   type UnspecifiedFacet,
 } from "./catalog.js";
 import {
+  ancestorRequirementIdsOf,
   buildAnswerLineageRows,
   buildCatalogTraceRows,
   surfaceAnswerLineage,
@@ -613,6 +616,12 @@ export interface PlanInheritRecord {
   readonly multipleParents: number;
   readonly unresolved: readonly PlanInheritMissCount[];
   readonly openBySource: readonly PlanDiffOpenIssueSourceCount[];
+  /** 祖先から引き継いだ件数（1 以上のときだけ欄を出す。Issue #1016） */
+  readonly ancestorInherited?: number;
+  /** 洗い出しの入口から引き継いだ件数（1 以上のときだけ欄を出す。Issue #1016） */
+  readonly entranceInherited?: number;
+  /** 間の答えの要件の目録が「決まっている」「判定不明」で辿るのを止めた件数（1 以上のときだけ。Issue #1016） */
+  readonly stoppedAtIntermediate?: number;
 }
 
 /**
@@ -1837,6 +1846,10 @@ interface MutableDiffReview {
   inheritNoParent: number;
   inheritMultipleParents: number;
   inheritMisses: Map<InheritFacetMissKind, number>;
+  /** 祖先から引き継いだ件数・洗い出しの入口から引き継いだ件数・辿るのを止めた件数（Issue #1016） */
+  inheritAncestor: number;
+  inheritEntrance: number;
+  inheritStopped: number;
   openBySource: Map<PlanDiffOpenIssueSource, number>;
 }
 
@@ -1994,6 +2007,10 @@ function finalizeDiffReview(review: MutableDiffReview): PlanDiffReviewRecord {
         source,
         count: review.openBySource.get(source) ?? 0,
       })),
+      // 新しい欄は、該当するときだけ出す（0 件の走りの記録を変更前と同じにする。Issue #1016）
+      ...(review.inheritAncestor === 0 ? {} : { ancestorInherited: review.inheritAncestor }),
+      ...(review.inheritEntrance === 0 ? {} : { entranceInherited: review.inheritEntrance }),
+      ...(review.inheritStopped === 0 ? {} : { stoppedAtIntermediate: review.inheritStopped }),
     },
   };
 }
@@ -2232,6 +2249,10 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
   const acceptedClaimSnapshots: AcceptedClaimSnapshot[] = [];
   // 答えの ID → 問いが指した事項の ID の集合（主の事項と `alsoCloses`。引き継ぎの判定に使う。Issue #461）
   const answerIssueIds = new Map<string, readonly string[]>();
+  // 答えの ID → 問いの主の事項の、引き継ぎの入口の材料（出どころ・関係・対象の要件。Issue #1016）
+  const answerMainIssues = new Map<string, InheritFacetMainIssue>();
+  // 洗い出しの事項の ID → 前の答えとの関係（入口で `contradicts-answer` を外すのに使う。Issue #1016）
+  const surfaceIssueRelations = new Map<string, SurfaceRelation>();
   // 答え由来の要件（ID は `R:<答えの ID>`。引き継ぎの判定に使う。Issue #461）
   const answerDerivedRequirements: { id: string; text: string }[] = [];
   // 既定・依頼文で閉じた事項の、**実際に作った決定の ID**（引き継ぎの分類に使う。Issue #461）
@@ -2294,6 +2315,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       readonly requirementId: string;
       readonly facetId: string;
       readonly inheritKind?: InheritFacetKind;
+      readonly inheritDepth?: number;
+      readonly inheritEntrance?: string;
     }[],
     disposition: CatalogTraceDisposition,
   ): void => {
@@ -2314,6 +2337,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         ...row,
         disposition,
         ...(facet.inheritKind === undefined ? {} : { inheritKind: facet.inheritKind }),
+        ...(facet.inheritDepth === undefined ? {} : { inheritDepth: facet.inheritDepth }),
+        ...(facet.inheritEntrance === undefined ? {} : { inheritEntrance: facet.inheritEntrance }),
       };
     }
   };
@@ -3070,6 +3095,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       );
       // 生成時の要件 ID を、答える役へ渡すために対応を残す（Issue #444）
       surfaceIssueRequirements.set(ambiguity.id, ambiguity.requirementId);
+      // 前の答えとの関係を、入口の判定に使うため控える（Issue #1016）
+      if (ambiguity.relation !== undefined) surfaceIssueRelations.set(ambiguity.id, ambiguity.relation);
     }
     // コードが目録から作った事項を、開いている事項に足す（04 §3・Issue #408）。**ID の接頭辞は解析
     // しない**——モデルが同じ形（`OI:catalog:`）の ID を作っても、この対応には入らないので既定の対象に
@@ -3310,6 +3337,24 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     const recordAnswerContext = (answerId: string, question: PlanQuestion, requirementText: string): void => {
       answerIssueIds.set(answerId, [question.openIssueId, ...alsoClosesOf(question)]);
       answerDerivedRequirements.push({ id: `R:${answerId}`, text: requirementText });
+      // 入口の材料（問いの主の事項の出どころ・関係・対象の要件。Issue #1016）。出どころと関係は記録から写す
+      const mainIndex = openIssues.findIndex((issue) => issue.id === question.openIssueId);
+      const mainIssue = mainIndex < 0 ? undefined : openIssues[mainIndex];
+      if (mainIssue !== undefined) {
+        const origin = openIssueOrigins[mainIndex] ?? openIssueSources[mainIndex] ?? "unresolved";
+        const relation = surfaceIssueRelations.get(question.openIssueId);
+        // 対象の要件 ID は、この答えの閉じた記録の主の行から写す（引けなければ null）
+        const mainRow = answerClosures
+          .find((closure) => closure.answerId === answerId)
+          ?.closed.find((row) => row.how === "main");
+        answerMainIssues.set(answerId, {
+          issueId: question.openIssueId,
+          origin,
+          ...(relation === undefined ? {} : { relation }),
+          requirementId: mainRow?.requirementId ?? null,
+        });
+        // 入口の材料を残す（Issue #1016）
+      }
     };
 
     /** 依頼文で閉じた事項を、聞かずに決めたこと（`decisions`）にして閉じる（04 §3 P4・Issue #370） */
@@ -3427,6 +3472,9 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         inheritNoParent: 0,
         inheritMultipleParents: 0,
         inheritMisses: new Map(),
+        inheritAncestor: 0,
+        inheritEntrance: 0,
+        inheritStopped: 0,
         openBySource: new Map(),
       };
       diffReviews.push(reviewRecord);
@@ -3555,6 +3603,15 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       const inheritanceKinds = new Map<string, number>();
       let inheritanceNoParent = 0;
       let inheritanceMultipleParents = 0;
+      let inheritanceEntrance = 0;
+      let inheritanceAncestor = 0;
+      let inheritanceStopped = 0;
+      // 祖先の判定に使う、**この往復の差分の目録の結果をその場で控えた写し**（書き出した記録は読まない。Issue #1016 の 3）
+      const diffStatusTargets: readonly InheritFacetCatalogTarget[] = (diffCatalog.trace ?? []).map((target) => ({
+        requirementId: target.requirementId,
+        facetId: target.facetId,
+        status: target.status,
+      }));
       for (const requirement of diff) {
         const change = requirement.change;
         if (change === undefined || change.kind !== "added") continue;
@@ -3594,9 +3651,16 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
             decisionId: entry.decisionId,
             value: entry.value,
           })),
+          // 穴 1 の入口と、穴 2 の祖先（系統の関数の並びそのもの。Issue #1016）
+          ...(answerMainIssues.get(answerId) === undefined ? {} : { mainIssue: answerMainIssues.get(answerId) as InheritFacetMainIssue }),
+          ancestors: ancestorRequirementIdsOf(requirement.id, answerClosures),
+          catalogTargets: diffStatusTargets,
         });
         inheritanceNoParent += result.noParent;
         inheritanceMultipleParents += result.multipleParents;
+        inheritanceEntrance += result.entranceInherited ?? 0;
+        inheritanceAncestor += result.ancestorInherited ?? 0;
+        inheritanceStopped += result.stoppedAtIntermediate ?? 0;
         for (const miss of result.unresolved) {
           inheritanceMisses.set(miss.kind, (inheritanceMisses.get(miss.kind) ?? 0) + miss.count);
         }
@@ -3624,6 +3688,9 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       }
       reviewRecord.inheritNoParent += inheritanceNoParent;
       reviewRecord.inheritMultipleParents += inheritanceMultipleParents;
+      reviewRecord.inheritEntrance += inheritanceEntrance;
+      reviewRecord.inheritAncestor += inheritanceAncestor;
+      reviewRecord.inheritStopped += inheritanceStopped;
       const effectiveUnspecified = diffCatalog.unspecified.filter(
         (facet) => !inheritedSkip.has(`${facet.requirementId}\u0000${facet.facetId}`),
       );
@@ -3826,6 +3893,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         addOpenIssue({ id: ambiguity.id, text: ambiguity.text, critical: ambiguity.critical, status: "open" }, "surface");
         // 生成時の要件 ID を、答える役へ渡すために対応を残す（Issue #444）
         surfaceIssueRequirements.set(ambiguity.id, ambiguity.requirementId);
+        // 前の答えとの関係を、入口の判定に使うため控える（Issue #1016）
+        if (ambiguity.relation !== undefined) surfaceIssueRelations.set(ambiguity.id, ambiguity.relation);
       }
       // コードが目録から作った事項を、開いている事項に足す（`catalogIssueFacets` にも入れて既定の対象にする）。
       // **引き継いだ観点はここに入れない**——開いた事項として足さず、既定の対応にも入れない（Issue #461）。
@@ -3856,6 +3925,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           requirementId: diffFacet.requirementId,
           facetId: facet.facetId,
           inheritKind: facet.kind,
+          ...(facet.depth === undefined ? {} : { inheritDepth: facet.depth }),
+          ...(facet.entrance === undefined ? {} : { inheritEntrance: facet.entrance }),
         })),
         "inherited",
       );
