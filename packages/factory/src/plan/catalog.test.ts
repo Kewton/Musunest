@@ -1843,6 +1843,51 @@ describe("答えから生まれた要件の引き継ぎ（04 §3 P4・§6 の 1�
     expect(result.entranceInherited).toBeUndefined();
   });
 
+  it("差分再確認 4（codex の走り）：主が洗い出し・alsoCloses が別要件の目録のとき、閉じた要件が 2 つでも (a) だけ", () => {
+    // codex の走り（1 往復目に入口で引き継ぎ・2 往復目に主が洗い出しで別要件の目録を alsoCloses）。
+    // 主 OI-diff は洗い出しの事項なので `parentEntries` には入らない（base の 687–721 行）。base は
+    // `parentRequirementIds.size === 1`（alsoCloses の R:A:Q1-2 だけ）なので (b)〜(d) を辿り、R:A:Q1-2 の
+    // **period の既定 (c) を引き継ぐ**（孫の period が inherited）。HEAD は閉じた要件が 2 つ（R:A:Q1-1・
+    // R:A:Q1-2）なので (a) だけにし、period を開いたまま既定へ進める。**この差が受入条件の衝突**（§申告）。
+    const result = inheritFacetsForAnswer({
+      answerId: "A:Q2-1",
+      issueIds: ["OI-diff", "OI:catalog:R:A:Q1-2:editable-by"],
+      issues: [
+        { id: "OI-diff", status: "resolved", resolution: { answer_id: "A:Q2-1" } },
+        { id: "OI:catalog:R:A:Q1-2:editable-by", status: "resolved", resolution: { answer_id: "A:Q2-1" } },
+        { id: "OI:catalog:R:A:Q1-2:period", status: "resolved", resolution: { decision_id: "D:def:period" } },
+      ],
+      catalogFacets: [
+        { issueId: "OI:catalog:R:A:Q1-2:editable-by", requirementId: "R:A:Q1-2", facetId: "editable-by" },
+        { issueId: "OI:catalog:R:A:Q1-2:period", requirementId: "R:A:Q1-2", facetId: "period" },
+      ],
+      answerRequirements: [{ id: "R:A:Q2-1", text: "孫の答え" }],
+      decisions: [{ id: "D:def:period", value: "期間の条件を足さない" }],
+      defaultClosures: [
+        {
+          issueId: "OI:catalog:R:A:Q1-2:period",
+          facetId: "period",
+          decisionId: "D:def:period",
+          value: "期間の条件を足さない",
+        },
+      ],
+      sourceClosures: [],
+      previous: [],
+      mainIssue: { issueId: "OI-diff", origin: "surface", relation: "new", requirementId: "R:A:Q1-1" },
+      closedRequirementIds: ["R:A:Q1-1", "R:A:Q1-2"],
+      openedFacets: ["period"],
+    });
+    // **引く観点は (a) の 1 件だけ**（period は引かない。base は period を (c) で引いていた）
+    expect(result.facets.map((facet) => [facet.facetId, facet.kind])).toEqual([["editable-by", "a"]]);
+    // 旧診断：base と同じ件数（noParent 0・multipleParents 0・件数 0）。`65d4fe7` の multipleParents:1 にはしない
+    expect(result.noParent).toBe(0);
+    expect(result.multipleParents).toBe(0);
+    expect(result.unresolved).toEqual(NO_MISSES);
+    expect(result.ancestorInherited).toBeUndefined();
+    expect(result.entranceInherited).toBeUndefined();
+    expect(result.stoppedAtIntermediate).toBeUndefined();
+  });
+
   it("指摘 9（追加）：親の行と祖先の行が混じっても、#461 の親の対応順を保ち、新しい分だけ後ろに載せる", () => {
     // 親 R:p に period（既定=c）と aggregation（引き継ぎ=d）。差分は aggregation→period の順に開いた。
     // 孫の引き継ぎの並びは、開いた目録順ではなく **#461 の親の対応順**（period, aggregation）になる。
