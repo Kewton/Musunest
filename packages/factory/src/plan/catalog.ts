@@ -548,6 +548,13 @@ export function catalogOpenIssue(facet: UnspecifiedFacet): {
 export const INHERIT_FACET_KINDS = ["a", "b", "c", "d"] as const;
 export type InheritFacetKind = (typeof INHERIT_FACET_KINDS)[number];
 
+/**
+ * 引き継ぎの入口の種類（有限の 2 つ。Issue #1016）。問いの主の事項が洗い出し（`surface`）か
+ * 申告の点検（`surface-check`）の事項のときだけ、その対象の要件を親にする（穴 1）。
+ */
+export const INHERIT_FACET_ENTRANCES = ["surface", "surface-check"] as const;
+export type InheritFacetEntrance = (typeof INHERIT_FACET_ENTRANCES)[number];
+
 /** 根拠が引けず引き継がなかった分類（欠落・複数・不一致。Issue #461） */
 export const INHERIT_FACET_MISSES = ["missing", "multiple", "mismatch"] as const;
 export type InheritFacetMissKind = (typeof INHERIT_FACET_MISSES)[number];
@@ -604,6 +611,31 @@ export interface InheritFacetValue {
 }
 
 /**
+ * 問いの主の事項の、引き継ぎの入口の材料（Issue #1016）。穴 1 の入口（主が洗い出しか申告の点検の
+ * 事項のとき、その対象の要件を親にする）を、**素のデータだけ**で判定するために渡す。
+ */
+export interface InheritFacetMainIssue {
+  /** 主の事項の ID */
+  readonly issueId: string;
+  /** 主の事項の出どころ（有限。`surface`・`surface-check` のときだけ入口に使う） */
+  readonly origin: string;
+  /** 主の事項の前の答えとの関係（洗い出しの事項だけが持つ。`contradicts-answer` は入口にしない） */
+  readonly relation?: string;
+  /** その事項が指す対象の要件 ID（引けなければ `null`） */
+  readonly requirementId: string | null;
+}
+
+/**
+ * 引き継ぎの祖先の判定に使う、祖先の要件の上の差分の目録の判定（Issue #1016）。要件 × 観点ごとに、
+ * 目録がその観点を「決まっている」か「判定不明」と判定していれば、そこで辿るのを止める（範囲の反例）。
+ */
+export interface InheritFacetCatalogTarget {
+  readonly requirementId: string;
+  readonly facetId: string;
+  readonly status: CatalogTargetStatus;
+}
+
+/**
  * 引き継ぐ観点を決める純関数の入力（**素のデータだけ**。Plan の実行の型を持ち込まない。Issue #461）。
  */
 export interface InheritFacetInput {
@@ -625,6 +657,33 @@ export interface InheritFacetInput {
   readonly sourceClosures: readonly InheritFacetSourceClosure[];
   /** それまでの引き継ぎの表 */
   readonly previous: readonly InheritFacetPrevious[];
+  /**
+   * 問いの主の事項（入口の判定に使う。Issue #1016）。省くと穴 1 の入口を使わない（今までどおり）。
+   */
+  readonly mainIssue?: InheritFacetMainIssue;
+  /**
+   * 親の要件を先頭にした、系統の要件 ID の並び（近い順。Issue #938・#1007 の系統の関数
+   * `ancestorRequirementIdsOf` が返す並びそのもの）。省く・空なら親の要件だけを見る（今までどおり。Issue #1016）。
+   */
+  readonly ancestors?: readonly string[];
+  /**
+   * 系統の祖先の要件の上の、差分の目録の判定（Issue #1016）。祖先の要件で行が無い観点について、
+   * 「決まっている」「判定不明」なら辿るのを止める。省くと止めない。**前の往復の判定も含めて渡す**
+   * （呼ぶ側が往復をまたいで控える。Issue #1016 の 1）。
+   */
+  readonly catalogTargets?: readonly InheritFacetCatalogTarget[];
+  /**
+   * この往復の差分の目録が**開いた観点**の ID（この答え由来の要件の上で。Issue #1016 の 4）。渡すと、
+   * 入口・祖先の件数と止めた件数は、**この観点に限って**数える——差分が開かなかった観点を引き継ぎに
+   * 数えないためである。省くと、行のある観点すべてを対象にする（純関数の試験用）。
+   */
+  readonly openedFacets?: readonly string[];
+  /**
+   * この答えが閉じた行の、対象の要件 ID（主の行と `alsoCloses` の行。重複なし・`null` を除く。Issue #1016 の 2）。
+   * **複数の要件を閉じたら (a) に限り祖先を辿らない**——主が洗い出しの要件 A・`alsoCloses` が目録の要件 B のとき、
+   * 親を B に選びながら A の系統を辿る食い違いを防ぐ。省くと（または 1 件以下なら）今までどおり。
+   */
+  readonly closedRequirementIds?: readonly string[];
 }
 
 /** 引き継ぐ観点 1 つ（種類・根拠・値。Issue #461） */
@@ -641,6 +700,10 @@ export interface InheritedFacet {
   readonly value: string;
   /** 引き継ぎの出どころになった事項の ID（決定の理由に使う） */
   readonly sourceIssueId: string;
+  /** 祖先を辿った深さ（親が 1・孫が 2 以上。1 のときは持たない。Issue #1016） */
+  readonly depth?: number;
+  /** 入口が洗い出しか申告の点検だった印（そのときだけ持つ。Issue #1016） */
+  readonly entrance?: InheritFacetEntrance;
 }
 
 /** 根拠が引けず引き継がなかった件数（分類別。Issue #461） */
@@ -653,12 +716,18 @@ export interface InheritFacetMissCount {
 export interface InheritFacetResult {
   /** 引き継ぐ観点（種類・根拠・値）。同じ入力からは同じ並びになる */
   readonly facets: readonly InheritedFacet[];
-  /** 親なし（集合のどこにもコード作の目録の事項が無い）の件数 */
+  /** 親なし（集合のどこにもコード作の目録の事項が無く、入口も無い）の件数 */
   readonly noParent: number;
   /** 親が複数で (a) だけにした件数 */
   readonly multipleParents: number;
   /** 根拠が引けず引き継がなかった件数（分類別） */
   readonly unresolved: readonly InheritFacetMissCount[];
+  /** 洗い出しの入口から引き継いだ件数（1 以上のときだけ欄を出す。Issue #1016） */
+  readonly entranceInherited?: number;
+  /** 祖先の要件から引き継いだ件数（深さ 2 以上。1 以上のときだけ欄を出す。Issue #1016） */
+  readonly ancestorInherited?: number;
+  /** 間の答えの要件の目録が「決まっている」「判定不明」で辿るのを止めた件数（1 以上のときだけ。Issue #1016） */
+  readonly stoppedAtIntermediate?: number;
 }
 
 /**
@@ -684,196 +753,388 @@ export function inheritFacetsForAnswer(input: InheritFacetInput): InheritFacetRe
     else list.push(entry);
   }
 
-  // 親の事項＝問いが指した集合のうち、コード作の目録の事項で、この答えで一意に解けたもの
+  // ── 親の選択（穴 1：問いの主の事項の対象の要件も入口にする。Issue #1016）──────
+  // 目録の事項（問いが指した集合のうち、コード作の目録の事項で、この答えで一意に解けたもの）
   const parentEntries: InheritFacetCatalogEntry[] = [];
   for (const issueId of input.issueIds) {
     const entries = catalogEntriesById.get(issueId) ?? [];
     if (entries.length > 1) {
-      // 対応が 2 つ以上ある
       miss.multiple += 1;
       continue;
     }
     const entry = entries[0];
     if (entry === undefined) continue;
     const rows = rowsById.get(issueId) ?? [];
-    // 同じ ID の行が 2 行以上なら、一意に選べない（「複数」）
     if (rows.length >= 2) {
       miss.multiple += 1;
       continue;
     }
     const row = rows[0];
-    // 解決 0 行・open のまま・別の答えで resolved は、この答えの親にしない（親なし側に倒す）
     if (row === undefined || row.status !== "resolved") continue;
     const answerId = row.resolution?.answer_id;
     const decisionId = row.resolution?.decision_id;
     if (answerId !== undefined && decisionId !== undefined) {
-      // 参照先が 2 つ以上（答えと決定の両方）
       miss.multiple += 1;
       continue;
     }
     if (answerId === undefined) {
-      // 根拠が無い（決定だけ・何も無い）——この答えの親ではない
       if (decisionId === undefined) miss.missing += 1;
       continue;
     }
     if (answerId !== input.answerId) continue;
     parentEntries.push(entry);
   }
+  // 穴 1 の入口は「問いが指した集合に目録の事項が 1 つも無い」ときだけ働く（Issue の条件）。集合に目録の
+  // 事項が在れば、この答えで解けていなくても（別の決定で閉じていても）入口は使わない（Issue #1016 の 3）。
+  const setHasCatalogEntry = input.issueIds.some((issueId) => (catalogEntriesById.get(issueId)?.length ?? 0) > 0);
+  const entranced =
+    !setHasCatalogEntry && parentEntries.length === 0 ? entranceParentRequirementId(input) : undefined;
 
-  if (parentEntries.length === 0) {
+  if (parentEntries.length === 0 && entranced === undefined) {
     return { facets: [], noParent: 1, multipleParents: 0, unresolved: unresolved() };
   }
 
-  // (a) の値は、この答えから生まれた要件 R:<答えの ID> の文（答え由来の要件がちょうど 1 つ）
-  const answerValue = uniqueRequirementText(input.answerRequirements, `R:${input.answerId}`);
-  if (answerValue.kind !== "one") {
-    if (answerValue.kind === "none") miss.missing += parentEntries.length;
-    else miss.multiple += parentEntries.length;
-    return { facets: [], noParent: 0, multipleParents: 0, unresolved: unresolved() };
+  // (a) の値は、この答えから生まれた要件 R:<答えの ID> の文（答え由来の要件がちょうど 1 つ）。入口の
+  // 経路では (a) を作らない——親の要件も答え由来だが、答えが解いた観点ではなく入口である。
+  const entrance: InheritFacetEntrance | undefined =
+    entranced === undefined ? undefined : (input.mainIssue?.origin as InheritFacetEntrance);
+  const aFacets: InheritedFacet[] = [];
+  if (entranced === undefined) {
+    const answerValue = uniqueRequirementText(input.answerRequirements, `R:${input.answerId}`);
+    if (answerValue.kind !== "one") {
+      if (answerValue.kind === "none") miss.missing += parentEntries.length;
+      else miss.multiple += parentEntries.length;
+      return { facets: [], noParent: 0, multipleParents: 0, unresolved: unresolved() };
+    }
+    for (const entry of parentEntries) {
+      aFacets.push({
+        parentRequirementId: entry.requirementId,
+        facetId: entry.facetId,
+        kind: "a",
+        basis: input.answerId,
+        value: answerValue.value,
+        sourceIssueId: entry.issueId,
+      });
+    }
   }
 
-  const aFacets: InheritedFacet[] = parentEntries.map((entry) => ({
-    parentRequirementId: entry.requirementId,
-    facetId: entry.facetId,
-    kind: "a",
-    basis: input.answerId,
-    value: answerValue.value,
-    sourceIssueId: entry.issueId,
-  }));
-
-  // 親の要件が 2 つ以上なら (a) だけ（`alsoCloses` が別の要件の事項を含む）
-  const parentRequirementIds = new Set(parentEntries.map((entry) => entry.requirementId));
-  if (parentRequirementIds.size !== 1) {
-    return { facets: aFacets, noParent: 0, multipleParents: 1, unresolved: unresolved() };
+  // 親の要件が 2 つ以上なら (a) だけ（`alsoCloses` が別の要件の事項を含む）。
+  // **閉じた行の要件が 2 つ以上にまたがるなら (a) に限る**（Issue #1016 の 2）——主が洗い出しで A、
+  // `alsoCloses` が別の要件 B のとき、親を B に選びながら A の系統を辿る食い違いを防ぐ。
+  // **入口の経路にも同じ制限を掛ける**（両方が洗い出しで別要件を 2 件閉じると、入口の複数親の検査を
+  // 飛ばして孫が祖先の値を引き継ぐ。Review 指摘 2）。
+  const closedRequirementIds = Array.from(
+    new Set((input.closedRequirementIds ?? []).filter((id): id is string => typeof id === "string")),
+  );
+  if (entranced === undefined) {
+    const parentRequirementIds = new Set(parentEntries.map((entry) => entry.requirementId));
+    if (parentRequirementIds.size !== 1) {
+      return { facets: aFacets, noParent: 0, multipleParents: 1, unresolved: unresolved() };
+    }
   }
-  const parentRequirementId = parentEntries[0]?.requirementId as string;
-  const aIssueIds = new Set(parentEntries.map((entry) => entry.issueId));
+  // **複数の要件を閉じたら (a) だけにする**（Issue #1016 の 2）。祖先を辿らないだけでなく、親の要件の
+  // (b)〜(d) の行も適用しない——主が洗い出し（要件 A）で `alsoCloses` が別要件 B の目録の事項のとき、
+  // 親を B に選びながら B の既定・答えを持ち込む食い違いを防ぐ（Review 差分再確認 4 の新規指摘）。
+  // 旧診断（`noParent`・`multipleParents`・`unresolved`）は base のまま——(A) は miss だけを数え、
+  // 引き継ぐ観点は (a) に限る（Review 指摘 4 を壊さない）。
+  const suppressAncestors = closedRequirementIds.length > 1;
+  const parentRequirementId = entranced ?? (parentEntries[0]?.requirementId as string);
 
-  // 親の要件の、コード作の目録の事項（既に引き継いだ観点も含む）を、観点ごとに根拠から辿る。
-  // **対応表もここで件数つきに引く**——問いが指す親の選択だけでなく、**親の別観点を辿るこの経路にも
-  // 門を掛ける**（同じ事項 ID の対応が 2 つ以上あれば、その観点は引き継がず分類する。F1 の残り）。
-  const facetEntriesById = new Map<string, InheritFacetCatalogEntry[]>();
-  const addFacetEntry = (entry: InheritFacetCatalogEntry): void => {
-    const list = facetEntriesById.get(entry.issueId);
-    if (list === undefined) facetEntriesById.set(entry.issueId, [entry]);
+  // ── 索引（Issue #1016 の 2・5）──────────────────────────────────────────────
+  // `catalogFacets` と `previous` を合わせて、事項 ID → 対応（base と同じ順＝対応表→引き継ぎの表）と、
+  // 要件 × 観点 → その行を持つ事項 ID を保つ。同じ事項 ID の対応が 2 つ以上ある事項は、**その事項が
+  // 現れる要件×観点でだけ**曖昧として止める（観点を探す前に一括で除かない）。
+  const entriesByIssue = new Map<string, InheritFacetCatalogEntry[]>();
+  const addEntry = (entry: InheritFacetCatalogEntry): void => {
+    const list = entriesByIssue.get(entry.issueId);
+    if (list === undefined) entriesByIssue.set(entry.issueId, [entry]);
     else list.push(entry);
   };
-  for (const entry of input.catalogFacets) addFacetEntry(entry);
+  for (const entry of input.catalogFacets) addEntry(entry);
   for (const entry of input.previous) {
-    addFacetEntry({ issueId: entry.issueId, requirementId: entry.requirementId, facetId: entry.facetId });
+    addEntry({ issueId: entry.issueId, requirementId: entry.requirementId, facetId: entry.facetId });
   }
-  const facets: InheritedFacet[] = [...aFacets];
-  for (const [issueId, entries] of facetEntriesById) {
-    if (aIssueIds.has(issueId)) continue;
-    // 親の要件の観点だけを辿る（別の要件の事項はここでは見ない）
-    if (!entries.some((candidate) => candidate.requirementId === parentRequirementId)) continue;
-    // 同じ事項 ID の対応が 2 つ以上あれば、一意に選べない（引き継がず複数に分類する）
-    if (entries.length > 1) {
-      miss.multiple += 1;
-      continue;
-    }
-    const entry = entries[0] as InheritFacetCatalogEntry;
-    const base = {
-      parentRequirementId,
-      facetId: entry.facetId,
-      sourceIssueId: entry.issueId,
-    } as const;
-    const rows = rowsById.get(entry.issueId) ?? [];
-    if (rows.length >= 2) {
-      miss.multiple += 1;
-      continue;
-    }
-    const row = rows[0];
-    if (row === undefined || row.status !== "resolved") continue;
-    const resolution = row.resolution;
-    if (resolution === undefined) {
-      miss.missing += 1;
-      continue;
-    }
-    const hasAnswer = resolution.answer_id !== undefined;
-    const hasDecision = resolution.decision_id !== undefined;
-    if (hasAnswer && hasDecision) {
-      miss.multiple += 1;
-      continue;
-    }
-    if (hasAnswer) {
-      const value = uniqueRequirementText(input.answerRequirements, `R:${resolution.answer_id ?? ""}`);
-      if (value.kind === "none") {
-        miss.missing += 1;
-        continue;
-      }
-      if (value.kind === "many") {
-        miss.multiple += 1;
-        continue;
-      }
-      facets.push({ ...base, kind: "b", basis: resolution.answer_id as string, value: value.value });
-      continue;
-    }
-    if (!hasDecision) {
-      miss.missing += 1;
-      continue;
-    }
-    const decisionId = resolution.decision_id as string;
-    // 決定は**件数つきで**引く——同じ ID の決定が 2 行以上あれば、一意に選べない（値も含めて引く）
-    const decisionValue = uniqueDecisionValue(input.decisions, decisionId);
-    if (decisionValue.kind === "none") {
-      miss.missing += 1;
-      continue;
-    }
-    if (decisionValue.kind === "many") {
-      miss.multiple += 1;
-      continue;
-    }
-    // 閉じた記録（既定・依頼文・引き継ぎ）は、3 種類を合わせて**ちょうど 1 件**であること
-    const defs = input.defaultClosures.filter((candidate) => candidate.issueId === entry.issueId);
-    const srcs = input.sourceClosures.filter((candidate) => candidate.issueId === entry.issueId);
-    const prevs = input.previous.filter((candidate) => candidate.issueId === entry.issueId);
-    const referenced = defs.length + srcs.length + prevs.length;
-    if (referenced === 0) {
-      // 参照先（決定・記録）が無い
-      miss.missing += 1;
-      continue;
-    }
-    if (referenced > 1) {
-      // 同じ事項の記録が 2 行以上（種類をまたぐ重なりも含む）
-      miss.multiple += 1;
-      continue;
-    }
-    const def = defs[0];
-    if (def !== undefined) {
-      // 記録の観点・決定・値が、行の根拠と一致すること
-      if (def.facetId !== entry.facetId || def.decisionId !== decisionId || def.value !== decisionValue.value) {
-        miss.mismatch += 1;
-        continue;
-      }
-      facets.push({ ...base, kind: "c", basis: decisionId, value: decisionValue.value });
-      continue;
-    }
-    const src = srcs[0];
-    if (src !== undefined) {
-      // 記録の決定・値が、行の根拠と一致すること
-      if (src.decisionId !== decisionId || src.value !== decisionValue.value) {
-        miss.mismatch += 1;
-        continue;
-      }
-      facets.push({ ...base, kind: "b", basis: decisionId, value: decisionValue.value });
-      continue;
-    }
-    const prev = prevs[0] as InheritFacetPrevious;
-    // 要件・観点・決定・値が、行の根拠・対応表・別の決定と一致すること
-    if (
-      prev.requirementId !== parentRequirementId ||
-      prev.facetId !== entry.facetId ||
-      prev.decisionId !== decisionId ||
-      prev.value !== decisionValue.value
-    ) {
-      miss.mismatch += 1;
-      continue;
-    }
-    facets.push({ ...base, kind: "d", basis: decisionId, value: decisionValue.value });
+  // (a) で引き継いだ事項は、この経路では見ない（二重に引かない）
+  const aIssueIds = new Set(parentEntries.map((entry) => entry.issueId));
+  const issuesAtRequirementFacet = new Map<string, Map<string, Set<string>>>(); // facet -> requirement -> issueIds
+  const recordRow = (entry: InheritFacetCatalogEntry): void => {
+    if (aIssueIds.has(entry.issueId)) return;
+    const byRequirement = issuesAtRequirementFacet.get(entry.facetId) ?? new Map<string, Set<string>>();
+    const ids = byRequirement.get(entry.requirementId) ?? new Set<string>();
+    ids.add(entry.issueId);
+    byRequirement.set(entry.requirementId, ids);
+    issuesAtRequirementFacet.set(entry.facetId, byRequirement);
+  };
+  for (const entry of input.catalogFacets) recordRow(entry);
+  for (const entry of input.previous) {
+    recordRow({ issueId: entry.issueId, requirementId: entry.requirementId, facetId: entry.facetId });
+  }
+  // 差分の目録の判定（祖先の要件で行が無い観点を止めるのに使う）
+  const statusByTarget = new Map<string, CatalogTargetStatus>();
+  for (const target of input.catalogTargets ?? []) {
+    statusByTarget.set(`${target.requirementId}\u0000${target.facetId}`, target.status);
   }
 
-  return { facets, noParent: 0, multipleParents: 0, unresolved: unresolved() };
+  // この往復の差分が開いた観点（省かれていれば「行のある観点すべて」＝純関数の試験用）。
+  const openedFacets = input.openedFacets === undefined ? undefined : new Set(input.openedFacets);
+  const isOpened = (facetId: string): boolean => openedFacets === undefined || openedFacets.has(facetId);
+
+  const facets: InheritedFacet[] = [...aFacets];
+  const ancestorInherited: InheritedFacet[] = [];
+  // 曖昧な事項（同じ ID の対応が 2 つ以上）は、**1 事項につき 1 回だけ**「複数」に数える（旧件数を保つ）
+  const countedAmbiguous = new Set<string>();
+  let entranceInherited = 0;
+  let stoppedAtIntermediate = 0;
+  /**
+   * B-1 の探索（祖先・入口）の miss は、**旧 `unresolved` に加算しない**（base は祖先も入口も持たず、
+   * 親の要件の行だけを数えた。探索の結果で旧診断を変えない。Review 指摘 4）。捨て先の器に数える。
+   */
+  const discardMiss: Record<InheritFacetMissKind, number> = { missing: 0, multiple: 0, mismatch: 0 };
+
+  // ── (A) 親の要件の行（#461。入口では作らない。base と同じ順・同じ miss の数え方）──────────
+  // `entriesByIssue` の挿入順（対応表→引き継ぎの表）で、親の要件の行を持つ事項だけを、親の要件だけで
+  // 決める。**差分が開かなかった観点も base どおり辿って miss を数える**（旧 `unresolved` を保つ。
+  // Review 指摘 4）。祖先へは進まない（近い方が勝つ）。
+  const parentLevelFacetIds = new Set<string>();
+  if (entrance === undefined) {
+    for (const [issueId, entries] of entriesByIssue) {
+      if (aIssueIds.has(issueId)) continue;
+      const entry = entries.find((candidate) => candidate.requirementId === parentRequirementId);
+      if (entry === undefined) continue;
+      parentLevelFacetIds.add(entry.facetId);
+      if (entries.length > 1) {
+        // 同じ事項 ID の対応が 2 つ以上ある（1 事項につき 1 回だけ数える。旧 unresolved を保つ）
+        if (!countedAmbiguous.has(issueId)) {
+          miss.multiple += 1;
+          countedAmbiguous.add(issueId);
+        }
+        continue;
+      }
+      const resolved = resolveFacetFromRequirement({
+        entry,
+        requirementId: parentRequirementId,
+        rowsById,
+        inheritInput: input,
+        miss,
+      });
+      // 複数の要件を閉じた走りは (a) だけにする——親の (b)〜(d) は引き継がない（miss は base どおり数える）。
+      // Issue #1016 の 2・Review 差分再確認 4 の新規指摘。
+      if (resolved !== undefined && !suppressAncestors) facets.push(resolved);
+    }
+  }
+
+  // ── (B) B-1 の探索（祖先・入口）。件数は差分が開いた観点に限る（Issue #1016 の 4）──────────
+  // 入口は親の要件も辿る（親の行が入口）。集合の経路は親を (A) で決めたので、祖先だけを辿る。
+  // **(a) で既に決まった観点は祖先探索と停止計数から外す**（Review 指摘 10）。
+  const aFacetIds = new Set(aFacets.map((facet) => facet.facetId));
+  // **親の要件も先頭に置く**——親にその観点の行が無く、差分の目録が「決まっている」なら、 ancestros より手前で
+  // 止める（親が中間になる系統の停止。Review 指摘 1・4）。(A) で行から決めた観点は下の `parentLevelFacetIds`
+  // で (B) から外すので、行の二重処理にはならない。
+  const requirementOrder: readonly string[] = [parentRequirementId, ...(input.ancestors ?? [])];
+  const facetIds = openedFacets === undefined ? [...issuesAtRequirementFacet.keys()] : [...openedFacets];
+  // **複数要件を閉じた走りは B-1 の探索をしない**（Issue #1016 の 2。祖先も入口も辿らない）。
+  // 旧診断は (A) と親の選択だけで決め、B-1 の探索結果を足さない（Review 指摘 4）。
+  for (const facetId of suppressAncestors ? [] : facetIds) {
+    if (aFacetIds.has(facetId)) continue;
+    if (entrance === undefined && parentLevelFacetIds.has(facetId)) continue;
+    const byRequirement = issuesAtRequirementFacet.get(facetId);
+    for (let depthIndex = 0; depthIndex < requirementOrder.length; depthIndex += 1) {
+      const requirementId = requirementOrder[depthIndex] as string;
+      const issueIdsHere = byRequirement?.get(requirementId);
+      if (issueIdsHere === undefined || issueIdsHere.size === 0) {
+        // 行が無い。間の答えの要件の目録が「決まっている」「判定不明」なら止める（引き継がない）
+        const status = statusByTarget.get(`${requirementId}\u0000${facetId}`);
+        if (status === "決まっている" || status === "判定不明") {
+          if (isOpened(facetId)) stoppedAtIntermediate += 1;
+          break;
+        }
+        continue;
+      }
+      // B-1 の探索の miss は旧 `unresolved` に足さない（親の行は (A) が数え終えている。Review 指摘 4）
+      if (issueIdsHere.size > 1) {
+        discardMiss.multiple += 1;
+        break;
+      }
+      const issueId = [...issueIdsHere][0] as string;
+      const entries = entriesByIssue.get(issueId) ?? [];
+      if (entries.length > 1) {
+        if (!countedAmbiguous.has(issueId)) {
+          discardMiss.multiple += 1;
+          countedAmbiguous.add(issueId);
+        }
+        break;
+      }
+      const entry = entries[0] as InheritFacetCatalogEntry;
+      const resolved = resolveFacetFromRequirement({
+        entry,
+        requirementId,
+        rowsById,
+        inheritInput: input,
+        miss: discardMiss,
+      });
+      if (resolved !== undefined) {
+        // 入口の経路は、親の要件の上の行も入口と同じ印を持つ（入口から引き継いだ観点として数える）
+        const fromEntrance = entrance !== undefined;
+        // 深さ: どちらの経路も `requirementOrder` の先頭（親）が 1。祖先の先頭が 2。
+        const depth = depthIndex + 1;
+        const facet: InheritedFacet = {
+          ...resolved,
+          ...(depth >= 2 ? { depth } : {}),
+          ...(fromEntrance ? { entrance } : {}),
+        };
+        facets.push(facet);
+        if (fromEntrance) entranceInherited += 1;
+        if (depth >= 2) ancestorInherited.push(facet);
+      }
+      // 行があれば、そこで決める（開いている・根拠が引けない・不一致でも、それより上へ行かない）
+      break;
+    }
+  }
+
+  // 入口の経路で 1 つも引き継がなかった走りは、親なしとして報告する——入口で何も引き継がない
+  // 走りの記録を変更前と同じにする（Issue #1016。入口は (a) を持たず、辿るだけで 1 つも取れない）。
+  // **範囲の反例で止まった件数は落とさない**（対象の観点ごとに残す。Issue #1016 の 4）。
+  if (entrance !== undefined && facets.length === 0) {
+    return {
+      facets: [],
+      noParent: 1,
+      multipleParents: 0,
+      unresolved: unresolved(),
+      ...(stoppedAtIntermediate === 0 ? {} : { stoppedAtIntermediate }),
+    };
+  }
+
+  return {
+    facets,
+    noParent: 0,
+    multipleParents: 0,
+    unresolved: unresolved(),
+    ...(entranceInherited === 0 ? {} : { entranceInherited }),
+    ...(ancestorInherited.length === 0 ? {} : { ancestorInherited: ancestorInherited.length }),
+    ...(stoppedAtIntermediate === 0 ? {} : { stoppedAtIntermediate }),
+  };
+}
+
+/**
+ * ある観点を、ある要件の上の行から引く（Issue #1016）。行が親か祖先かで分類の確認先が変わる
+ * （親の行は今と同じ・祖先の行は根拠を引く）。引けなければ `undefined` を返し、分類だけ数える。
+ */
+function resolveFacetFromRequirement(input: {
+  readonly entry: InheritFacetCatalogEntry;
+  readonly requirementId: string;
+  readonly rowsById: ReadonlyMap<string, readonly InheritFacetIssueRow[]>;
+  readonly inheritInput: InheritFacetInput;
+  readonly miss: Record<InheritFacetMissKind, number>;
+}): { readonly parentRequirementId: string; readonly facetId: string; readonly kind: InheritFacetKind; readonly basis: string; readonly value: string; readonly sourceIssueId: string } | undefined {
+  const { entry, requirementId, rowsById, inheritInput, miss } = input;
+  const issueId = entry.issueId;
+  const facetId = entry.facetId;
+  const base = { parentRequirementId: requirementId, facetId, sourceIssueId: issueId };
+  const rows = rowsById.get(issueId) ?? [];
+  if (rows.length >= 2) {
+    miss.multiple += 1;
+    return undefined;
+  }
+  const row = rows[0];
+  if (row === undefined || row.status !== "resolved") return undefined;
+  const resolution = row.resolution;
+  if (resolution === undefined) {
+    miss.missing += 1;
+    return undefined;
+  }
+  const hasAnswer = resolution.answer_id !== undefined;
+  const hasDecision = resolution.decision_id !== undefined;
+  if (hasAnswer && hasDecision) {
+    miss.multiple += 1;
+    return undefined;
+  }
+  if (hasAnswer) {
+    const value = uniqueRequirementText(inheritInput.answerRequirements, `R:${resolution.answer_id ?? ""}`);
+    if (value.kind === "none") {
+      miss.missing += 1;
+      return undefined;
+    }
+    if (value.kind === "many") {
+      miss.multiple += 1;
+      return undefined;
+    }
+    return { ...base, kind: "b", basis: resolution.answer_id as string, value: value.value };
+  }
+  if (!hasDecision) {
+    miss.missing += 1;
+    return undefined;
+  }
+  const decisionId = resolution.decision_id as string;
+  const decisionValue = uniqueDecisionValue(inheritInput.decisions, decisionId);
+  if (decisionValue.kind === "none") {
+    miss.missing += 1;
+    return undefined;
+  }
+  if (decisionValue.kind === "many") {
+    miss.multiple += 1;
+    return undefined;
+  }
+  const defs = inheritInput.defaultClosures.filter((candidate) => candidate.issueId === issueId);
+  const srcs = inheritInput.sourceClosures.filter((candidate) => candidate.issueId === issueId);
+  const prevs = inheritInput.previous.filter((candidate) => candidate.issueId === issueId);
+  const referenced = defs.length + srcs.length + prevs.length;
+  if (referenced === 0) {
+    miss.missing += 1;
+    return undefined;
+  }
+  if (referenced > 1) {
+    miss.multiple += 1;
+    return undefined;
+  }
+  const def = defs[0];
+  if (def !== undefined) {
+    if (def.facetId !== entry.facetId || def.decisionId !== decisionId || def.value !== decisionValue.value) {
+      miss.mismatch += 1;
+      return undefined;
+    }
+    return { ...base, kind: "c", basis: decisionId, value: decisionValue.value };
+  }
+  const src = srcs[0];
+  if (src !== undefined) {
+    if (src.decisionId !== decisionId || src.value !== decisionValue.value) {
+      miss.mismatch += 1;
+      return undefined;
+    }
+    return { ...base, kind: "b", basis: decisionId, value: decisionValue.value };
+  }
+  const prev = prevs[0] as InheritFacetPrevious;
+  if (
+    prev.requirementId !== requirementId ||
+    prev.facetId !== entry.facetId ||
+    prev.decisionId !== decisionId ||
+    prev.value !== decisionValue.value
+  ) {
+    miss.mismatch += 1;
+    return undefined;
+  }
+  return { ...base, kind: "d", basis: decisionId, value: decisionValue.value };
+}
+
+/**
+ * 穴 1 の入口：問いが指した集合に目録の事項が 1 つも無く、主の事項が洗い出しか申告の点検の事項で、
+ * この答えで解け、対象の要件 ID が 1 つに引け、関係が `contradicts-answer` でないとき、その要件 ID を
+ * 返す（親にする）。そうでなければ `undefined`（Issue #1016）。
+ */
+function entranceParentRequirementId(input: InheritFacetInput): string | undefined {
+  const main = input.mainIssue;
+  if (main === undefined) return undefined;
+  // 入口は洗い出しと申告の点検だけ（目録の事項は上の集合の経路で親になる）
+  if (main.origin !== "surface" && main.origin !== "surface-check") return undefined;
+  // 矛盾を解く問いへの答えは入口にしない（負けた側の値を運びうる）
+  if (main.relation === "contradicts-answer") return undefined;
+  if (main.requirementId === null) return undefined;
+  // この答えで解けた主の事項であること（同じ ID の行が 1 行・resolved・答えが一致）
+  const rows = input.issues.filter((row) => row.id === main.issueId);
+  if (rows.length !== 1) return undefined;
+  const row = rows[0];
+  if (row === undefined || row.status !== "resolved") return undefined;
+  if (row.resolution?.answer_id !== input.answerId) return undefined;
+  return main.requirementId;
 }
 
 /** 同じ ID の要件の文を、ちょうど 1 つ引く（0 件は none、2 件以上は many。Issue #461） */
