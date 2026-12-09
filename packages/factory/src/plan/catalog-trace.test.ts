@@ -11,6 +11,7 @@ import {
   type CatalogRequirement,
 } from "./catalog.js";
 import {
+  ancestorRequirementIdsOf,
   answerLineageOf,
   buildAnswerLineageRow,
   buildAnswerLineageRows,
@@ -250,6 +251,29 @@ describe("答え由来の要件の系統の行（Issue #1007）", () => {
     expect(answerLineageOf("R:A:1", cycle)).toEqual(surfaceAnswerLineage("R:A:1", cycle));
     // 答え由来でない要件は空
     expect(answerLineageOf("R-1", chain)).toEqual(surfaceAnswerLineage("R-1", chain));
+  });
+
+  it("祖先の並びが、系統の関数（`surfaceAnswerLineage`）と同じ並びから導かれる（親より上の近い順）", () => {
+    const chain = [closure("A:1", "R:A:2"), closure("A:2", "R:A:3"), closure("A:3", "R-1")];
+    // 系統の答えの並びは [A:1, A:2, A:3]。各答えの主の要件は [R:A:2, R:A:3, R-1]。
+    // 親より上は、その 2 件目から（近い順）
+    expect(ancestorRequirementIdsOf("R:A:1", chain)).toEqual(["R:A:3", "R-1"]);
+    // 系統の照合（#938）の並びを先頭から 1 つずつ送り、主の要件を引いたものと一致する
+    const lineage = surfaceAnswerLineage("R:A:1", chain);
+    expect(lineage).toEqual(["A:1", "A:2", "A:3"]);
+    // 循環しても止まり、**循環を閉じる要件を候補に戻さない**（Issue #1016 の 6）。
+    // `R:A:1 → R:A:2 → R:A:1` の系統の並びは [A:1, A:2] で止まる。最後の答え A:2 の主の要件は R:A:1（辿り始め）
+    // ——再訪なので候補に入れず、祖先は空になる（自身を祖先として返さない）。
+    const cycle = [closure("A:1", "R:A:2"), closure("A:2", "R:A:1")];
+    expect(surfaceAnswerLineage("R:A:1", cycle)).toEqual(["A:1", "A:2"]);
+    expect(ancestorRequirementIdsOf("R:A:1", cycle)).toEqual([]);
+    // **親の要件 ID も初めから再訪の集合に入れる**（Review 指摘 6）。閉鎖記録 `A1→A2→A3→A2` では、
+    // 既に通った親 R:A:2 が祖先列に戻らない（辿り始めだけでは足りない）。
+    const revisitParent = [closure("A:1", "R:A:2"), closure("A:2", "R:A:3"), closure("A:3", "R:A:2")];
+    expect(surfaceAnswerLineage("R:A:1", revisitParent)).toEqual(["A:1", "A:2", "A:3"]);
+    expect(ancestorRequirementIdsOf("R:A:1", revisitParent)).toEqual(["R:A:3"]);
+    // 答え由来でない要件は空
+    expect(ancestorRequirementIdsOf("R-1", chain)).toEqual([]);
   });
 
   it("答え由来の要件ごとに 1 行を、受理した答えの順に作る（要件を持たない答えは作らない）", () => {
