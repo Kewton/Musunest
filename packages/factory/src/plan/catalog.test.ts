@@ -1500,6 +1500,92 @@ describe("答えから生まれた要件の引き継ぎ（04 §3 P4・§6 の 1�
     expect(result.ancestorInherited).toBeUndefined();
   });
 
+  // ── V-1：間の祖先の行が止める観点で、それより上の根の解決を引き継がない（Issue #1018）──────────
+  it("V-1：間の祖先の行が「開いている」「根拠が引けない」「不一致」なら、それより上の根の解決を引き継がない", () => {
+    const middleIssueId = "OI:catalog:R:A:Q1-1:aggregation";
+    const cases: readonly {
+      readonly label: string;
+      readonly row: {
+        readonly id: string;
+        readonly status: string;
+        readonly resolution?: { readonly answer_id?: string; readonly decision_id?: string; readonly reason?: string };
+      };
+      readonly decisions?: readonly { readonly id: string; readonly value: string }[];
+      readonly defaultClosures?: readonly {
+        readonly issueId: string;
+        readonly facetId: string;
+        readonly decisionId: string;
+        readonly value: string;
+      }[];
+    }[] = [
+      // 中間の祖先 R:A:Q1-1 の aggregation が open（行はあるが解決していない）
+      { label: "開いている", row: { id: middleIssueId, status: "open" } },
+      // resolved だが根拠（answer_id・decision_id）が無い
+      { label: "根拠が引けない", row: { id: middleIssueId, status: "resolved" } },
+      // resolved で決定を指すが、既定の記録の観点と食い違う（不一致）
+      {
+        label: "不一致",
+        row: { id: middleIssueId, status: "resolved", resolution: { decision_id: "D:mid" } },
+        decisions: [{ id: "D:mid", value: "中" }],
+        defaultClosures: [{ issueId: middleIssueId, facetId: "period", decisionId: "D:mid", value: "中" }],
+      },
+    ];
+    for (const one of cases) {
+      const base = lineageInput();
+      const result = inheritFacetsForAnswer({
+        ...base,
+        // 中間の祖先 R:A:Q1-1 に aggregation の行を足す（根 R-root には別の値の解決がある）
+        catalogFacets: [
+          ...base.catalogFacets,
+          { issueId: middleIssueId, requirementId: "R:A:Q1-1", facetId: "aggregation" },
+        ],
+        issues: [...base.issues, one.row],
+        ...(one.decisions === undefined ? {} : { decisions: one.decisions }),
+        ...(one.defaultClosures === undefined ? {} : { defaultClosures: one.defaultClosures }),
+      });
+      // 中間で止まるので、根 R-root の答え A:Q0-1 の値「根の答えの文」を引き継がない
+      expect(result.facets.map((facet) => facet.facetId)).toEqual(["counted-state"]);
+      expect(result.facets.some((facet) => facet.value === "根の答えの文")).toBe(false);
+      expect(result.ancestorInherited).toBeUndefined();
+    }
+  });
+
+  // ── V-2：集合に目録の事項があれば、別の決定で閉じていても洗い出しの入口を使わない（Issue #1018）──
+  it("V-2：集合に目録の事項があれば（別の決定で閉じていても）入口を使わない——親に解決済みの行が 1 つだけでも", () => {
+    // `setHasCatalogEntry` の条件を消すと、集合の目録の事項 M を親にできないまま入口が発火し、親 R-1 の
+    // 解決済みの period（1 行だけ）を引き継いでしまう。条件があるので入口は働かず、親なしのまま。
+    const result = inheritFacetsForAnswer({
+      answerId: "A:new",
+      // 集合に目録の事項 M（別の決定 D-other で閉じる）と、モデル作の主の事項 OI-surface が両方ある
+      issueIds: ["M", "OI-surface"],
+      issues: [
+        { id: "M", status: "resolved", resolution: { decision_id: "D-other" } },
+        { id: "OI-surface", status: "resolved", resolution: { answer_id: "A:new" } },
+        // 親 R-1 の period に、解決済みの行が 1 つだけある（入口から引ける解決）
+        { id: "OI:catalog:R-1:period", status: "resolved", resolution: { decision_id: "D:def" } },
+      ],
+      catalogFacets: [
+        { issueId: "M", requirementId: "R-1", facetId: "aggregation" },
+        { issueId: "OI:catalog:R-1:period", requirementId: "R-1", facetId: "period" },
+      ],
+      answerRequirements: [{ id: "R:A:new", text: "V-new" }],
+      decisions: [
+        { id: "D-other", value: "x" },
+        { id: "D:def", value: "数える" },
+      ],
+      defaultClosures: [
+        { issueId: "OI:catalog:R-1:period", facetId: "period", decisionId: "D:def", value: "数える" },
+      ],
+      sourceClosures: [],
+      previous: [],
+      mainIssue: { issueId: "OI-surface", origin: "surface", requirementId: "R-1" },
+    });
+    // 集合に目録の事項 M があるので入口は働かず、この答えで解けた目録の事項も無いので親なし
+    expect(result.facets).toEqual([]);
+    expect(result.noParent).toBe(1);
+    expect(result.entranceInherited).toBeUndefined();
+  });
+
   // ── 差し戻し（codex 独立レビュー）で足した試験 ─────────────────────────────
 
   // 指摘 2：別要件の alsoCloses で親と祖先の系統が食い違う

@@ -6645,6 +6645,48 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     expect(traceRow?.inheritDepth).toBeUndefined();
   });
 
+  // ── V-3：run-plan が差分の開いた観点（openedFacets）を引き継ぎへ渡す配線（Issue #1018）──────────
+  it("V-3：実経路で、差分が開かなかった観点は入口から引かない（openedFacets を渡さないと noParent が変わる）", async () => {
+    // 洗い出しの事項 OI-extra（対象の要件 R-1）に答え、入口の主の事項になる。親 R-1 の period は既定で
+    // 閉じた行（入口から引ける解決）だが、差分の目録は R:A:Q1-1 の period を開かない（何も未指定としない）。
+    // だから入口は period を引かず、親なし（noParent 1）になる——`openedFacets` を渡さないと、行のある
+    // 観点すべてを対象にして period を引き継ぎ、`noParent` が 0 に変わる。
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(questionsFor("OI-extra")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      // 初回の目録：R-1 の period（重大でない）を未指定にし、既定で閉じる（入口が引ける解決）
+      ...catalogUnspecifiedFor({ "R-1": ["period"] }),
+      // 差分の目録：R:A:Q1-1 は何も開かない
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+    });
+    const spy = vi.spyOn(catalogModule, "inheritFacetsForAnswer");
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    const inputs = spy.mock.calls.map((call) => call[0] as InheritFacetInput);
+    spy.mockRestore();
+
+    expect(result.kind).toBe("confirmed");
+    // 入口は period を引かず、親なし（noParent 1）になる——`openedFacets` を渡さないと period を引き継ぎ、
+    // この値が 0 に変わる（差分が開かなかった観点を入口から引かない）。**旧診断の差を先に固定する**
+    expect(result.diffReviews[0]?.inherit.noParent).toBe(1);
+    expect(result.diffReviews[0]?.inherit).not.toHaveProperty("entranceInherited");
+    // 入口が発火した（主の事項は洗い出しで、対象の要件 R-1 が引ける）ことを、渡った材料で名指しする
+    const entranceCall = inputs.find((input) => input.answerId === "A:Q1-1");
+    expect(entranceCall?.mainIssue?.origin).toBe("surface");
+    expect(entranceCall?.mainIssue?.requirementId).toBe("R-1");
+    // 差分が開いた観点は無い（空の並びが渡る）——渡さないと上の noParent が変わる
+    expect(entranceCall?.openedFacets).toEqual([]);
+    // 親 R-1 の period は既定で閉じている（入口から引ける解決が実際にある）
+    expect(result.closedByDefault).toEqual([
+      { issueId: "OI:catalog:R-1:period", facetId: "period", value: "期間の条件を足さない" },
+    ]);
+  });
+
   it("門：B-1 が引き継いだ同じ往復で、差分の洗い出しが食い違う事項（contradicts-answer）を返したら、その事項は今までどおり開いて問いになる", async () => {
     // 差分の洗い出しが、R:A:Q1-2 と食い違う事項を返す（relation: contradicts-answer）。引き継ぎは差分の
     // 目録が開いた観点を開かないことにするだけなので、洗い出しの事項は開いたまま残る。
