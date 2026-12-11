@@ -68,6 +68,7 @@ import {
   CATALOG_FACETS,
   INHERIT_FACET_KINDS,
   INHERIT_FACET_MISSES,
+  ancestorDefaultOutcome,
   catalogDefaultOf,
   catalogGateQuestionName,
   catalogOpenIssue,
@@ -75,6 +76,7 @@ import {
   runCatalog,
   type CatalogRequirement,
   type CatalogResult,
+  type CatalogRowRef,
   type CatalogTargetStatus,
   type InheritFacetCatalogTarget,
   type InheritFacetKind,
@@ -85,8 +87,10 @@ import {
 } from "./catalog.js";
 import {
   ancestorRequirementIdsOf,
+  buildAnswerLineageRow,
   buildAnswerLineageRows,
   buildCatalogTraceRows,
+  catalogTargetKey,
   surfaceAnswerLineage,
   type CatalogTrace,
   type CatalogTraceDisposition,
@@ -623,6 +627,10 @@ export interface PlanInheritRecord {
   readonly entranceInherited?: number;
   /** 間の答えの要件の目録が「決まっている」「判定不明」で辿るのを止めた件数（1 以上のときだけ。Issue #1016） */
   readonly stoppedAtIntermediate?: number;
+  /** 系統の祖先が「決まっている」ので既定を当てなかった件数（1 以上のときだけ欄を出す。Issue #1021） */
+  readonly defaultsNotApplied?: number;
+  /** 系統の祖先の判定が「判定不明」で止め、今までどおり既定を当てた件数（1 以上のときだけ。Issue #1021） */
+  readonly defaultsStoppedUnknown?: number;
 }
 
 /**
@@ -1851,6 +1859,9 @@ interface MutableDiffReview {
   inheritAncestor: number;
   inheritEntrance: number;
   inheritStopped: number;
+  /** 既定を当てなかった件数・判定不明で止めた件数（Issue #1021） */
+  defaultsNotApplied: number;
+  defaultsStoppedUnknown: number;
   openBySource: Map<PlanDiffOpenIssueSource, number>;
 }
 
@@ -2012,6 +2023,8 @@ function finalizeDiffReview(review: MutableDiffReview): PlanDiffReviewRecord {
       ...(review.inheritAncestor === 0 ? {} : { ancestorInherited: review.inheritAncestor }),
       ...(review.inheritEntrance === 0 ? {} : { entranceInherited: review.inheritEntrance }),
       ...(review.inheritStopped === 0 ? {} : { stoppedAtIntermediate: review.inheritStopped }),
+      ...(review.defaultsNotApplied === 0 ? {} : { defaultsNotApplied: review.defaultsNotApplied }),
+      ...(review.defaultsStoppedUnknown === 0 ? {} : { defaultsStoppedUnknown: review.defaultsStoppedUnknown }),
     },
   };
 }
@@ -2368,6 +2381,17 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
    * 往復の孫の走査が止められるようにするためである（今の差分の `CatalogResult.trace` だけでは届かない）。
    */
   const catalogStatusByTarget = new Map<string, CatalogTargetStatus>();
+  /**
+   * 既定を当てる前の系統の確認に使う、目録の判定の控え（要件 × 観点 → 判定の状態。Issue #1021）。
+   * **初回の目録と差分の目録の両方**からその場で控える（書き出した記録は読み直さない）。B-1 に渡す
+   * `catalogStatusByTarget`（差分だけ）とは別に持つ——初回の判定を足しても B-1 の止めた数を変えない。
+   */
+  const defaultAncestorStatusByTarget = new Map<string, CatalogTargetStatus>();
+  /**
+   * 既定を当てないと決めた観点の控え（要件 × 観点 → 根拠の祖先の要件 ID。Issue #1021）。差分点検で 1 回だけ
+   * 決めて控え、`applyDefaults` と仮の既定はこの控えを引く（往復ごとに数え直さない）。
+   */
+  const defaultSuppressedByTarget = new Map<string, string>();
   let currentIssueFlow: MutableIssueFlowRow | null = null;
   /** いま開いている事項の件数（重大・重大でない別） */
   const openIssueCounts = (): PlanIssueFlowOpenCounts => {
@@ -2803,6 +2827,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     defaults: reviewed.unspecified.flatMap((facet) => {
       // 重大な事項は既定の対象にしない（Issue #408）
       if (facet.critical) return [];
+      // 系統の祖先が「決まっている」と判定した観点は、既定を当てずに開いたままにする（Issue #1021）
+      if (defaultSuppressedByTarget.has(catalogTargetKey(facet.requirementId, facet.facetId))) return [];
       const applied = defaultFor(facet);
       if (applied === undefined) return [];
       return [
@@ -3042,6 +3068,10 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     );
     // 目録の門の判定を、既定の適用条件の事実として組む（Issue #408・#434。初回と差分で同じ関数）。
     recordAggregates(catalog);
+    // 初回の判定も、既定を当てる前の系統の確認の控えに足す（Issue #1021）。B-1 の控えには足さない。
+    for (const target of catalog.trace ?? []) {
+      defaultAncestorStatusByTarget.set(catalogTargetKey(target.requirementId, target.facetId), target.status);
+    }
     // 初回の目録の行を残す（Issue #1007）。点検の版は初回が 1（洗い出しの記録の版と同じ数え方）、往復の版は
     // そのときの `revision`。**事項はまだ開いていない**ので、扱いはすべて `not-open` で積み、洗い出しが
     // 成功して事項を登録した直後に `opened` へ変える。
@@ -3406,6 +3436,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         const issue = openIssues[index];
         // 重大な事項は既定の対象にしない
         if (issue === undefined || issue.critical) continue;
+        // 系統の祖先が「決まっている」と判定した観点は、既定で閉じない（開いたまま聞く。Issue #1021）
+        if (defaultSuppressedByTarget.has(catalogTargetKey(facet.requirementId, facet.facetId))) continue;
         const applied = defaultFor(facet);
         // 表に無い観点・適用条件に合わない（no-match）・判定できない（unknown）は閉じない
         if (applied === undefined) continue;
@@ -3482,6 +3514,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         inheritAncestor: 0,
         inheritEntrance: 0,
         inheritStopped: 0,
+        defaultsNotApplied: 0,
+        defaultsStoppedUnknown: 0,
         openBySource: new Map(),
       };
       diffReviews.push(reviewRecord);
@@ -3616,7 +3650,10 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       // 目録の判定を**往復をまたいで**控える（Issue #1016 の 1）。今の差分の判定で上書きし、前の往復の
       // 「決まっている」「判定不明」も後の往復の孫の走査へ届ける。書き出した記録は読み直さない（その場で控える）。
       for (const target of diffCatalog.trace ?? []) {
-        catalogStatusByTarget.set(`${target.requirementId}\u0000${target.facetId}`, target.status);
+        const key = catalogTargetKey(target.requirementId, target.facetId);
+        catalogStatusByTarget.set(key, target.status);
+        // 既定を当てる前の系統の確認の控えにも、同じ差分の判定を足す（Issue #1021。B-1 の控えとは別）
+        defaultAncestorStatusByTarget.set(key, target.status);
       }
       const diffStatusTargets: readonly InheritFacetCatalogTarget[] = [...catalogStatusByTarget.entries()].map(
         ([key, status]) => {
@@ -3624,6 +3661,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           return { requirementId: requirementId as string, facetId: facetId as string, status };
         },
       );
+      // 答え由来の要件ごとの、系統の並び（親を先頭に近い順。Issue #1021）。既定を当てる前の確認に使う。
+      const answerRequirementLineage = new Map<string, readonly string[]>();
       for (const requirement of diff) {
         const change = requirement.change;
         if (change === undefined || change.kind !== "added") continue;
@@ -3643,6 +3682,23 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         const openedFacets = diffCatalog.unspecified
           .filter((facet) => facet.requirementId === requirement.id)
           .map((facet) => facet.facetId);
+        // 系統の並び（親を先頭に近い順。Issue #1021）。親は系統の行の親（#1007 と同じ関数）、その上は
+        // `ancestorRequirementIdsOf`（#1016 と同じ関数）——辿り方を新しく作らない。
+        const parentRequirementId = buildAnswerLineageRow({
+          answerId,
+          requirementId: requirement.id,
+          answerClosures,
+        }).parentRequirementId;
+        const ancestors = ancestorRequirementIdsOf(requirement.id, answerClosures);
+        // 答えが 2 つ以上の要件を閉じたとき（主と `alsoCloses` が別の要件）は、系統の親の選び方が 1 つに
+        // 定まらない（B-1 の #1016 と同じ理由）。この規則は既定を当てずに聞くだけで誤った値は入れないが、
+        // どの祖先の文を根拠にするかを 1 つに選ばない——規則を働かせない。
+        if (closedRequirementIds.length <= 1) {
+          answerRequirementLineage.set(
+            requirement.id,
+            parentRequirementId === null ? ancestors : [parentRequirementId, ...ancestors],
+          );
+        }
         const result = inheritFacetsForAnswer({
           answerId,
           issueIds: answerIssueIds.get(answerId) ?? [],
@@ -3678,7 +3734,7 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           })),
           // 穴 1 の入口と、穴 2 の祖先（系統の関数の並びそのもの。Issue #1016）
           ...(answerMainIssues.get(answerId) === undefined ? {} : { mainIssue: answerMainIssues.get(answerId) as InheritFacetMainIssue }),
-          ancestors: ancestorRequirementIdsOf(requirement.id, answerClosures),
+          ancestors,
           catalogTargets: diffStatusTargets,
           openedFacets,
           closedRequirementIds,
@@ -3724,6 +3780,48 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       const effectiveUnspecified = diffCatalog.unspecified.filter(
         (facet) => !inheritedSkip.has(`${facet.requirementId}\u0000${facet.facetId}`),
       );
+      // ── 既定を当てる前に系統の祖先を見る（Issue #1021）────────────────────────────
+      // この往復で開く観点（引き継いだ観点は除く）のうち、既定があるものについて 1 回だけ判定し、控える。
+      // `applyDefaults` と仮の既定（`buildCatalogData`）は、この控えを引く——往復ごとに数え直さない。
+      const defaultStatuses: readonly InheritFacetCatalogTarget[] = [...defaultAncestorStatusByTarget.entries()].map(
+        ([key, status]) => {
+          const [requirementId, facetId] = key.split("\u0000");
+          return { requirementId: requirementId as string, facetId: facetId as string, status };
+        },
+      );
+      // 「その観点の事項の行がある」は、目録の事項と引き継いだ観点の表の両方から作る（Issue #1021）
+      const defaultRows: readonly CatalogRowRef[] = [
+        ...[...catalogIssueFacets.values()].map((facet) => ({
+          requirementId: facet.requirementId,
+          facetId: facet.facetId,
+        })),
+        ...[...inheritedFacetTable.values()].map((entry) => ({
+          requirementId: entry.requirementId,
+          facetId: entry.facetId,
+        })),
+      ];
+      for (const [requirementId, lineage] of answerRequirementLineage) {
+        for (const facet of effectiveUnspecified) {
+          if (facet.requirementId !== requirementId) continue;
+          // 重大な観点・既定の無い観点は、そもそも既定を当てない（規則の対象外）
+          if (facet.critical) continue;
+          if (defaultFor(facet) === undefined) continue;
+          const key = catalogTargetKey(facet.requirementId, facet.facetId);
+          const outcome = ancestorDefaultOutcome({
+            requirementId,
+            facetId: facet.facetId,
+            lineage,
+            statuses: defaultStatuses,
+            rows: defaultRows,
+          });
+          if (outcome.verdict === "suppress") {
+            defaultSuppressedByTarget.set(key, outcome.ancestorRequirementId as string);
+            reviewRecord.defaultsNotApplied += 1;
+          } else if (outcome.verdict === "stopped-unknown") {
+            reviewRecord.defaultsStoppedUnknown += outcome.stoppedUnknown;
+          }
+        }
+      }
       const diffCatalogData = buildCatalogData({ ...diffCatalog, unspecified: effectiveUnspecified });
 
       // 差分の目録の行を残す（Issue #1007）。点検の版は、この往復の洗い出しの記録と同じ数え方
@@ -3737,6 +3835,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           round: revision,
           opened: new Set(),
           inherited: new Map(),
+          // 既定を当てなかった行にだけ、根拠の祖先の要件 ID を持たせる（Issue #1021）
+          suppressedByAncestor: defaultSuppressedByTarget,
         }),
       );
 

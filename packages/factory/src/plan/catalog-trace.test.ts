@@ -167,6 +167,41 @@ describe("目録の行（Issue #1007）", () => {
     expect(rows.filter((row) => row.disposition !== "inherited").every((row) => !("inheritKind" in row))).toBe(true);
     expect(rows.filter((row) => row.disposition === "not-open")).toHaveLength(2 * CATALOG_FACETS.length - 2);
   });
+
+  it("既定を当てなかった行だけが、根拠の祖先の要件 ID を持ち、省いたときはどの行も持たない（Issue #1021）", async () => {
+    const judge = judgeWith({});
+    const result = await runCatalog({
+      requirements: [
+        { id: "R:A:Q1-1", text: "全員を数える" },
+        { id: "R:A:Q1-2", text: "今日の分を数える" },
+      ],
+      judge,
+      source: SOURCE,
+      threshold: THRESHOLD,
+    });
+    const suppressedKey = catalogTargetKey("R:A:Q1-1", "period");
+    const rows = buildCatalogTraceRows({
+      targets: result.trace ?? [],
+      check: 2,
+      round: 2,
+      opened: new Set([suppressedKey]),
+      inherited: new Map(),
+      suppressedByAncestor: new Map([[suppressedKey, "R-1"]]),
+    });
+    const suppressed = rows.find((row) => row.requirementId === "R:A:Q1-1" && row.facetId === "period");
+    expect(suppressed?.defaultAncestorRequirementId).toBe("R-1");
+    // 当てなかった行だけが持つ
+    expect(rows.filter((row) => row.defaultAncestorRequirementId !== undefined)).toHaveLength(1);
+    // 省くと（初回の目録など）どの行も持たない
+    const without = buildCatalogTraceRows({
+      targets: result.trace ?? [],
+      check: 1,
+      round: 1,
+      opened: new Set(),
+      inherited: new Map(),
+    });
+    expect(without.every((row) => row.defaultAncestorRequirementId === undefined)).toBe(true);
+  });
 });
 
 describe("答え由来の要件の系統の行（Issue #1007）", () => {

@@ -41,6 +41,8 @@ export interface CatalogTraceRow {
   readonly inheritDepth?: number;
   /** 入口が洗い出しだった行だけが持つ印（Issue #1016） */
   readonly inheritEntrance?: string;
+  /** 既定を当てなかった行だけが持つ、根拠の祖先の要件 ID（Issue #1021） */
+  readonly defaultAncestorRequirementId?: string;
 }
 
 /** 答え由来の要件 1 つぶんの系統の行（Issue #1007） */
@@ -79,10 +81,16 @@ export function buildCatalogTraceRows(input: {
   readonly round: number;
   readonly opened: ReadonlySet<string>;
   readonly inherited: ReadonlyMap<string, InheritFacetKind>;
+  /**
+   * 既定を当てなかった対象の鍵（要件 × 観点）→ 根拠の祖先の要件 ID（Issue #1021）。**該当する行だけ**が
+   * `defaultAncestorRequirementId` を持つ——省くと（初回の目録など）どの行も持たない。
+   */
+  readonly suppressedByAncestor?: ReadonlyMap<string, string>;
 }): readonly CatalogTraceRow[] {
   return input.targets.map((target) => {
     const key = catalogTargetKey(target.requirementId, target.facetId);
     const inheritKind = input.inherited.get(key);
+    const defaultAncestor = input.suppressedByAncestor?.get(key);
     const disposition: CatalogTraceDisposition =
       inheritKind !== undefined ? "inherited" : input.opened.has(key) ? "opened" : "not-open";
     return {
@@ -96,6 +104,7 @@ export function buildCatalogTraceRows(input: {
       status: target.status,
       disposition,
       ...(inheritKind === undefined ? {} : { inheritKind }),
+      ...(defaultAncestor === undefined ? {} : { defaultAncestorRequirementId: defaultAncestor }),
     };
   });
 }

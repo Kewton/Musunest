@@ -19,6 +19,7 @@ import {
   CATALOG_TARGET_STATUSES,
   INHERIT_FACET_KINDS,
   INHERIT_FACET_MISSES,
+  ancestorDefaultOutcome,
   catalogAppliesQuestionName,
   catalogDefaultOf,
   catalogGateQuestionName,
@@ -31,7 +32,7 @@ import {
   type CatalogRequirement,
   type InheritFacetInput,
 } from "./catalog.js";
-import { ancestorRequirementIdsOf } from "./catalog-trace.js";
+import { ancestorRequirementIdsOf, catalogTargetKey } from "./catalog-trace.js";
 import type { PlanAnswerClosure } from "./run-plan.js";
 
 /** 答え 1 つぶんの閉じた記録（主の行のみ。実際の閉鎖記録として系統を導くのに使う。Issue #1016 の 6） */
@@ -2039,3 +2040,156 @@ describe("答えから生まれた要件の引き継ぎ（04 §3 P4・§6 の 1�
     expect(result.stoppedAtIntermediate).toBeUndefined();
   });
 });
+
+/** 要件 × 観点の判定の控え（Issue #1021 の純関数の試験用） */
+type AncestorStatusEntry = {
+  readonly requirementId: string;
+  readonly facetId: string;
+  readonly status: "当てはまらない" | "決まっている" | "開いている" | "判定不明";
+};
+
+/** 判定の控えをそのまま返す（試験の可読性のためだけの補助） */
+function descendantStatuses(entries: readonly AncestorStatusEntry[]): readonly AncestorStatusEntry[] {
+  return entries;
+}
+
+/** 事項の行がある要件 × 観点をそのまま返す（試験の可読性のためだけの補助） */
+function descendantRows(entries: readonly { readonly requirementId: string; readonly facetId: string }[]) {
+  return entries;
+}
+
+describe("既定を当てる前の系統の確認（04 §3 P3・Issue #1021）", () => {
+  const ascendant = [
+    { requirementId: "R:mid", facetId: "period", status: "当てはまらない" as const },
+    { requirementId: "R:root", facetId: "period", status: "決まっている" as const },
+  ];
+
+  it("中間が「当てはまらない」で根が「決まっている」なら、既定を当てない（根の要件 ID）", () => {
+    expect(
+      ancestorDefaultOutcome({
+        requirementId: "R:child",
+        facetId: "period",
+        lineage: ["R:mid", "R:root"],
+        statuses: descendantStatuses(ascendant),
+        rows: descendantRows([]),
+      }),
+    ).toEqual({ verdict: "suppress", ancestorRequirementId: "R:root", stoppedUnknown: 0 });
+  });
+
+  it("中間を点検していない場合も、根が「決まっている」なら同じく当てない", () => {
+    expect(
+      ancestorDefaultOutcome({
+        requirementId: "R:child",
+        facetId: "period",
+        lineage: ["R:mid", "R:root"],
+        statuses: descendantStatuses([{ requirementId: "R:root", facetId: "period", status: "決まっている" }]),
+        rows: descendantRows([]),
+      }),
+    ).toEqual({ verdict: "suppress", ancestorRequirementId: "R:root", stoppedUnknown: 0 });
+  });
+
+  it("親が「決まっている」（深さ 1）でも同じく当てない", () => {
+    expect(
+      ancestorDefaultOutcome({
+        requirementId: "R:child",
+        facetId: "period",
+        lineage: ["R:parent"],
+        statuses: descendantStatuses([{ requirementId: "R:parent", facetId: "period", status: "決まっている" }]),
+        rows: descendantRows([]),
+      }),
+    ).toEqual({ verdict: "suppress", ancestorRequirementId: "R:parent", stoppedUnknown: 0 });
+  });
+
+  it("近い要件にその観点の行があれば、上に「決まっている」があっても働かない", () => {
+    expect(
+      ancestorDefaultOutcome({
+        requirementId: "R:child",
+        facetId: "period",
+        lineage: ["R:mid", "R:root"],
+        statuses: descendantStatuses(ascendant),
+        rows: descendantRows([{ requirementId: "R:mid", facetId: "period" }]),
+      }),
+    ).toEqual({ verdict: "none", stoppedUnknown: 0 });
+  });
+
+  it("中間が「判定不明」なら働かず、止めた数が 1 になる", () => {
+    expect(
+      ancestorDefaultOutcome({
+        requirementId: "R:child",
+        facetId: "period",
+        lineage: ["R:mid", "R:root"],
+        statuses: descendantStatuses([
+          { requirementId: "R:mid", facetId: "period", status: "判定不明" },
+          { requirementId: "R:root", facetId: "period", status: "決まっている" },
+        ]),
+        rows: descendantRows([]),
+      }),
+    ).toEqual({ verdict: "stopped-unknown", stoppedUnknown: 1 });
+  });
+
+  it("行が無く判定が「開いている」なら、上に「決まっている」があっても止める（規則は働かない）", () => {
+    expect(
+      ancestorDefaultOutcome({
+        requirementId: "R:child",
+        facetId: "period",
+        lineage: ["R:mid", "R:root"],
+        statuses: descendantStatuses([
+          { requirementId: "R:mid", facetId: "period", status: "開いている" },
+          { requirementId: "R:root", facetId: "period", status: "決まっている" },
+        ]),
+        rows: descendantRows([]),
+      }),
+    ).toEqual({ verdict: "none", stoppedUnknown: 0 });
+  });
+
+  it("系統の終わりでは働かない（当てはまらないだけ・判定が無いだけ）", () => {
+    expect(
+      ancestorDefaultOutcome({
+        requirementId: "R:child",
+        facetId: "period",
+        lineage: ["R:mid"],
+        statuses: descendantStatuses([{ requirementId: "R:mid", facetId: "period", status: "当てはまらない" }]),
+        rows: descendantRows([]),
+      }),
+    ).toEqual({ verdict: "none", stoppedUnknown: 0 });
+    expect(
+      ancestorDefaultOutcome({
+        requirementId: "R:child",
+        facetId: "period",
+        lineage: [],
+        statuses: descendantStatuses(ascendant),
+        rows: descendantRows([]),
+      }),
+    ).toEqual({ verdict: "none", stoppedUnknown: 0 });
+  });
+
+  it("系統が循環していても働かない（同じ要件を 2 度見ない）", () => {
+    expect(
+      ancestorDefaultOutcome({
+        requirementId: "R:child",
+        facetId: "period",
+        lineage: ["R:mid", "R:child", "R:root"],
+        statuses: descendantStatuses([
+          { requirementId: "R:root", facetId: "period", status: "決まっている" },
+        ]),
+        rows: descendantRows([]),
+      }),
+    ).toEqual({ verdict: "none", stoppedUnknown: 0 });
+  });
+
+  it("行の集合と判定の控えは、要件 × 観点の組で引く（別の観点・別の要件の行では止まらない）", () => {
+    // 行があるのは別の観点（同じ要件の aggregation）だけなので、period の判定は根まで届く
+    expect(
+      ancestorDefaultOutcome({
+        requirementId: "R:child",
+        facetId: "period",
+        lineage: ["R:mid", "R:root"],
+        statuses: descendantStatuses(ascendant),
+        rows: descendantRows([{ requirementId: "R:mid", facetId: "aggregation" }]),
+      }),
+    ).toEqual({ verdict: "suppress", ancestorRequirementId: "R:root", stoppedUnknown: 0 });
+    // `catalogTargetKey` で作った鍵と、内部の鍵の組み方が一致する（同じ入力で同じ結果）
+    expect(catalogTargetKey("R:mid", "aggregation")).toBe("R:mid\u0000aggregation");
+  });
+});
+

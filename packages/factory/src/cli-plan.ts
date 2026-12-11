@@ -512,6 +512,10 @@ export interface PlanCliInheritRecord {
   readonly entrance_inherited?: number;
   /** 間の答えの要件の目録が「決まっている」「判定不明」で辿るのを止めた件数（1 以上のときだけ。Issue #1016） */
   readonly stopped_at_intermediate?: number;
+  /** 系統の祖先が「決まっている」ので既定を当てなかった件数（1 以上のときだけ欄を出す。Issue #1021） */
+  readonly defaults_not_applied?: number;
+  /** 系統の祖先の判定が「判定不明」で止め、今までどおり既定を当てた件数（1 以上のときだけ。Issue #1021） */
+  readonly defaults_stopped_unknown?: number;
 }
 
 /** 記録に入れる、衝突した行の件数（既存の出どころ × 追加の出どころの組ごと。Issue #460） */
@@ -1389,6 +1393,8 @@ export interface PlanCliCatalogTraceRow {
   readonly inherit_depth?: number;
   /** 入口が洗い出しだった行だけが持つ印（Issue #1016） */
   readonly inherit_entrance?: string;
+  /** 既定を当てなかった行だけが持つ、根拠の祖先の要件 ID（Issue #1021） */
+  readonly default_ancestor_requirement_id?: string;
 }
 
 /** 系統の行 1 つ（`plan-catalog-trace.json`。Issue #1007） */
@@ -1434,6 +1440,9 @@ export function buildCatalogTraceDiagnostic(input: {
       ...(row.inheritKind === undefined ? {} : { inherit_kind: row.inheritKind }),
       ...(row.inheritDepth === undefined ? {} : { inherit_depth: row.inheritDepth }),
       ...(row.inheritEntrance === undefined ? {} : { inherit_entrance: row.inheritEntrance }),
+      ...(row.defaultAncestorRequirementId === undefined
+        ? {}
+        : { default_ancestor_requirement_id: row.defaultAncestorRequirementId }),
     })),
     lineage: (trace?.lineage ?? []).map((row) => ({
       answer_id: row.answerId,
@@ -1550,6 +1559,12 @@ export function buildPlanCliRecord(input: {
         ...(review.inherit.stoppedAtIntermediate === undefined
           ? {}
           : { stopped_at_intermediate: review.inherit.stoppedAtIntermediate }),
+        ...(review.inherit.defaultsNotApplied === undefined
+          ? {}
+          : { defaults_not_applied: review.inherit.defaultsNotApplied }),
+        ...(review.inherit.defaultsStoppedUnknown === undefined
+          ? {}
+          : { defaults_stopped_unknown: review.inherit.defaultsStoppedUnknown }),
       },
     })),
     open_issue_conflicts: {
