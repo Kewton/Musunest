@@ -483,6 +483,19 @@ export interface PlanDefaultClosure {
 }
 
 /**
+ * 系統の祖先の文で決まっていると判定した事項 1 つ（Issue #1032）。事項 ID・観点 ID・根拠の祖先の要件 ID を
+ * 持つ。**値（文）は持たない**——値と理由はコードが定めた文である。
+ */
+export interface PlanAncestorClosure {
+  /** 系統の祖先の文で閉じた事項の ID */
+  readonly issueId: string;
+  /** 当てないと決めた観点の ID */
+  readonly facetId: string;
+  /** 根拠の祖先の要件 ID */
+  readonly ancestorRequirementId: string;
+}
+
+/**
  * 点検 1 回ぶんの判定の記録（Issue #432・#434）。**点検の番号**（1 始まり。初回が 1）を添える——同じ問いの
  * 名前（`plan-triage:0` など）が点検ごとに繰り返すので、どの点検の判定かを一意に引けるようにする。
  */
@@ -744,6 +757,8 @@ export interface PlanIssueFlowClosed {
   readonly source: number;
   /** 許可の表の既定で閉じた件数 */
   readonly default: number;
+  /** 系統の祖先の文で決まっていると判定して閉じた件数（1 以上のときだけ欄を出す。Issue #1032） */
+  readonly ancestor?: number;
 }
 
 /** 終了時の、開いている事項の件数（重大・重大でない別。Issue #488） */
@@ -924,6 +939,11 @@ export interface PlanResultBase {
   /** 許可の表の既定で閉じた事項（04 §3・Issue #408） */
   readonly closedByDefault: readonly PlanDefaultClosure[];
   /**
+   * 系統の祖先の文で決まっていると判定して閉じた事項（1 以上のときだけ欄を出す。Issue #1032）。**値（文）は
+   * 持たない**——事項 ID・観点 ID・根拠の祖先の要件 ID だけである。
+   */
+  readonly closedByAncestor?: readonly PlanAncestorClosure[];
+  /**
    * P1/P2 の往復ごとの逆照合の落ちの内訳（種類ごと・出どころごと。Issue #430）。確定・確定できない・
    * 止まったの 3 つの結果に共通で、P1/P2 で止まったときは、止まるまでに得た往復の分だけを持つ。
    * **値は件数だけ**である（落ちの文言・引用・位置は入れない。`02-failure-modes.md` §1）。
@@ -1055,6 +1075,38 @@ export const DEFAULT_DECISION_PREFIX = "D:default:" as const;
 /** 既定で閉じた事項の決定の ID（`D:default:<事項 ID>`。事項 ID から安定して決まる） */
 export function defaultDecisionId(issueId: string): string {
   return `${DEFAULT_DECISION_PREFIX}${issueId}`;
+}
+
+/**
+ * 系統の祖先の文で決まっていると判定して閉じた事項から作る `decisions` の ID の頭
+ * （`D:ancestor:<事項 ID>`。Issue #1032）。
+ */
+export const ANCESTOR_DECISION_PREFIX = "D:ancestor:" as const;
+
+/** 系統の祖先の文で閉じた事項の決定の ID（事項 ID から安定して決まる。Issue #1032） */
+export function ancestorDecisionId(issueId: string): string {
+  return `${ANCESTOR_DECISION_PREFIX}${issueId}`;
+}
+
+/** その `decisions` が、系統の祖先の文で閉じた事項から作られたものか（Issue #1032） */
+export function isAncestorClosureDecision(decision: PlanDecision): boolean {
+  return decision.id.startsWith(ANCESTOR_DECISION_PREFIX);
+}
+
+/**
+ * 系統の祖先の文で閉じた決定の値（**コードが定めた文だけ**。依頼文・答えの本文・要件の文は入れない。
+ * Issue #1032）。
+ */
+export function ancestorDecisionValue(ancestorRequirementId: string): string {
+  return `依頼文と祖先の要件 ${ancestorRequirementId} の文で決まっているとおり`;
+}
+
+/**
+ * 系統の祖先の文で閉じた決定の理由（**コードが定めた文だけ**。Issue #1032）。目録へ渡す要件の文には
+ * 問いの文脈が含まれるので、そのことを文に書く（O-n4）。
+ */
+export function ancestorDecisionReason(ancestorRequirementId: string, facetId: string): string {
+  return `目録が系統の祖先の要件 ${ancestorRequirementId} の上で、依頼文と要件の文（問いの文脈を含む）からこの観点を「決まっている」と判定した（観点: ${facetId}）`;
 }
 
 /** 引き継いだ観点の決定の ID の頭（`D:inherit:<事項 ID>`。Issue #461） */
@@ -1877,6 +1929,8 @@ interface MutableIssueFlowRow {
   closedAlsoCloses: number;
   closedSource: number;
   closedDefault: number;
+  /** 系統の祖先の文で決まっていると判定して閉じた件数（Issue #1032） */
+  closedAncestor: number;
   inheritedResolved: number;
   endOpen: PlanIssueFlowOpenCounts | null;
   end: PlanIssueFlowEnd | null;
@@ -2209,6 +2263,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
   const closedBySource: PlanSourceClosure[] = [];
   // 許可の表の既定で閉じた事項（Issue #408）
   const closedByDefaults: PlanDefaultClosure[] = [];
+  // 系統の祖先の文で決まっていると判定して閉じた事項（Issue #1032）
+  const closedByAncestors: PlanAncestorClosure[] = [];
   // P1/P2 の往復ごとの逆照合の落ちの内訳（Issue #430）。止まったときは、止まるまでに得た分だけになる。
   let requirementsDiagnosis: ReverseCheckDiagnosis = emptyReverseCheckDiagnosis();
   // P1/P2 の逆照合の往復ごとの診断（Issue #919）。止まったときも、止まるまでに終えた往復の分を持つ。
@@ -2417,6 +2473,7 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       closedAlsoCloses: 0,
       closedSource: 0,
       closedDefault: 0,
+      closedAncestor: 0,
       inheritedResolved: 0,
       endOpen: null,
       end: null,
@@ -2467,11 +2524,18 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         }),
       },
       closed: {
-        total: row.closedAnswerMain + row.closedAlsoCloses + row.closedSource + row.closedDefault,
+        total:
+          row.closedAnswerMain +
+          row.closedAlsoCloses +
+          row.closedSource +
+          row.closedDefault +
+          row.closedAncestor,
         answerMain: row.closedAnswerMain,
         alsoCloses: row.closedAlsoCloses,
         source: row.closedSource,
         default: row.closedDefault,
+        // 系統の祖先の文で閉じた件数は、該当するときだけ出す（Issue #1032）
+        ...(row.closedAncestor === 0 ? {} : { ancestor: row.closedAncestor }),
       },
       inheritedResolved: row.inheritedResolved,
       endOpen: row.endOpen ?? { critical: 0, nonCritical: 0 },
@@ -2816,7 +2880,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
    * 目録の点検の結果から、P3 に渡す 3 つのデータを組む（Issue #419・#434）。**初回と差分で同じ関数**を
    * 使う——点検した対象・開いている事項・仮に適用した既定を、点検した分だけ組む（`reviewed.reviewed` は
    * 点検した要件の分だけになる）。値と理由はコードの定数（`defaultFor` の返す値と、表の理由）だけを
-   * 使う。依頼文・答えの本文は渡さない。
+   * 使う。系統の祖先が「決まっている」と判定した観点は、既定の代わりに `D:ancestor` の決定と同じ定めた文で
+   * 載せる（Issue #1032）。依頼文・答えの本文は渡さない。
    */
   const buildCatalogData = (reviewed: CatalogResult): SurfaceCatalogData => ({
     targets: reviewed.reviewed,
@@ -2827,8 +2892,23 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     defaults: reviewed.unspecified.flatMap((facet) => {
       // 重大な事項は既定の対象にしない（Issue #408）
       if (facet.critical) return [];
-      // 系統の祖先が「決まっている」と判定した観点は、既定を当てずに開いたままにする（Issue #1021）
-      if (defaultSuppressedByTarget.has(catalogTargetKey(facet.requirementId, facet.facetId))) return [];
+      // 系統の祖先が「決まっている」と判定した観点は、既定の代わりに、実際に閉じる `D:ancestor` の決定と
+      // 同じ控えから、同じ定めた文の値と理由で仮の既定に載せる（Issue #1032）
+      const suppressedAncestor = defaultSuppressedByTarget.get(
+        catalogTargetKey(facet.requirementId, facet.facetId),
+      );
+      if (suppressedAncestor !== undefined) {
+        if (defaultFor(facet) === undefined) return [];
+        return [
+          {
+            issueId: catalogOpenIssue(facet).id,
+            requirementId: facet.requirementId,
+            facetId: facet.facetId,
+            value: ancestorDecisionValue(suppressedAncestor),
+            reason: ancestorDecisionReason(suppressedAncestor, facet.facetId),
+          },
+        ];
+      }
       const applied = defaultFor(facet);
       if (applied === undefined) return [];
       return [
@@ -2864,6 +2944,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       judge: { calls_by_adapter: judgeBudget.callsByAdapter, cost_usd: judgeBudget.spentUsd },
       closedBySource: closedBySource.slice(),
       closedByDefault: closedByDefaults.slice(),
+      // 系統の祖先の文で閉じた事項は、該当するときだけ欄を出す（Issue #1032）
+      ...(closedByAncestors.length === 0 ? {} : { closedByAncestor: closedByAncestors.slice() }),
       requirementsDiagnosis,
       ...(reverseCheckTrace === undefined ? {} : { reverseCheckTrace }),
       surfaceCheck: aggregateSurfaceCheck(),
@@ -3421,10 +3503,11 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
      * 決めてよいものは聞かない」・Issue #408）。**最初の往復を含め、各往復で P4 の要否を決める前に**
      * 呼ぶ。閉じた事項は P4 の材料に含めず、問数・往復も消費しない。
      *
-     * 対象は、**コードが目録から作った事項**（`catalogIssueFacets`）だけである。モデルが同じ形
-     * （`OI:catalog:`）の ID を作った事項・重複した ID の事項・重大な事項は対象にしない。適用条件は、
-     * 目録の判定の結果（要件ごとの門の判定）だけを見る。**表の外の事項（権限・自由文・矛盾の再質問・
-     * P1 の未解決）は閉じない。**
+     * 系統の祖先が「決まっている」と判定した観点（`defaultSuppressedByTarget`）は、既定を当てずに
+     * `D:ancestor` の決定で閉じる（Issue #1032）。対象は、**コードが目録から作った事項**（`catalogIssueFacets`）
+     * だけである。モデルが同じ形（`OI:catalog:`）の ID を作った事項・重複した ID の事項・重大な事項は対象に
+     * しない。適用条件は、目録の判定の結果（要件ごとの門の判定）だけを見る。**表の外の事項（権限・自由文・
+     * 矛盾の再質問・P1 の未解決）は閉じない。**
      */
     const applyDefaults = (): void => {
       const counts = new Map<string, number>();
@@ -3436,11 +3519,32 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         const issue = openIssues[index];
         // 重大な事項は既定の対象にしない
         if (issue === undefined || issue.critical) continue;
-        // 系統の祖先が「決まっている」と判定した観点は、既定で閉じない（開いたまま聞く。Issue #1021）
-        if (defaultSuppressedByTarget.has(catalogTargetKey(facet.requirementId, facet.facetId))) continue;
         const applied = defaultFor(facet);
         // 表に無い観点・適用条件に合わない（no-match）・判定できない（unknown）は閉じない
         if (applied === undefined) continue;
+        // 系統の祖先が「決まっている」と判定した観点は、既定を当てずに `D:ancestor` の決定で閉じる
+        // （依頼文と祖先の要件の文を指す。Issue #1032）
+        const suppressedAncestor = defaultSuppressedByTarget.get(
+          catalogTargetKey(facet.requirementId, facet.facetId),
+        );
+        if (suppressedAncestor !== undefined) {
+          const decisionId = ancestorDecisionId(issueId);
+          const value = ancestorDecisionValue(suppressedAncestor);
+          const reason = ancestorDecisionReason(suppressedAncestor, facet.facetId);
+          decisions.push({ id: decisionId, subject: issue.text, value, reason });
+          openIssues[index] = { ...issue, status: "resolved", resolution: { decision_id: decisionId, reason } };
+          closedByAncestors.push({ issueId, facetId: facet.facetId, ancestorRequirementId: suppressedAncestor });
+          // 孫で B-1 が (d) として引き継げるよう、引き継ぎの表に足す（Issue #1032）
+          inheritedFacetTable.set(issueId, {
+            requirementId: facet.requirementId,
+            facetId: facet.facetId,
+            decisionId,
+            value,
+          });
+          // 事項の流れに、系統の祖先の文で閉じた件数を数える（`total` に含める。Issue #1032）
+          if (currentIssueFlow !== null) currentIssueFlow.closedAncestor += 1;
+          continue;
+        }
         const decisionId = defaultDecisionId(issueId);
         const reason = `${applied.reason}（観点: ${facet.facetId}）`;
         const decision: PlanDecision = { id: decisionId, subject: issue.text, value: applied.value, reason };
@@ -3647,6 +3751,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       let inheritanceEntrance = 0;
       let inheritanceAncestor = 0;
       let inheritanceStopped = 0;
+      // `D:ancestor` で閉じた事項の ID（B-1 に渡す `catalogFacets` からだけ除く。Issue #1032）
+      const ancestorClosedIssueIds = new Set(closedByAncestors.map((closure) => closure.issueId));
       // 目録の判定を**往復をまたいで**控える（Issue #1016 の 1）。今の差分の判定で上書きし、前の往復の
       // 「決まっている」「判定不明」も後の往復の孫の走査へ届ける。書き出した記録は読み直さない（その場で控える）。
       for (const target of diffCatalog.trace ?? []) {
@@ -3691,8 +3797,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         }).parentRequirementId;
         const ancestors = ancestorRequirementIdsOf(requirement.id, answerClosures);
         // 答えが 2 つ以上の要件を閉じたとき（主と `alsoCloses` が別の要件）は、系統の親の選び方が 1 つに
-        // 定まらない（B-1 の #1016 と同じ理由）。この規則は既定を当てずに聞くだけで誤った値は入れないが、
-        // どの祖先の文を根拠にするかを 1 つに選ばない——規則を働かせない。
+        // 定まらない（B-1 の #1016 と同じ理由）。**根拠の祖先を 1 つに選べない**ので、どの祖先の文を指す
+        // 決定にするかを決められない——規則を働かせない（Issue #1032）。
         if (closedRequirementIds.length <= 1) {
           answerRequirementLineage.set(
             requirement.id,
@@ -3707,11 +3813,16 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
             status: issue.status,
             ...(issue.resolution === undefined ? {} : { resolution: issue.resolution }),
           })),
-          catalogFacets: [...catalogIssueFacets.entries()].map(([issueId, facet]) => ({
-            issueId,
-            requirementId: facet.requirementId,
-            facetId: facet.facetId,
-          })),
+          // `D:ancestor` で閉じた事項は、B-1 に渡す `catalogFacets` からだけ除く（`catalogIssueFacets` からは
+          // 除かない）。除かないと同じ事項 ID が `catalogFacets` と `previous` の両方から届き、B-1 は
+          // `multiple` に数えて (d) に届かない（Issue #1032）。
+          catalogFacets: [...catalogIssueFacets.entries()]
+            .filter(([issueId]) => !ancestorClosedIssueIds.has(issueId))
+            .map(([issueId, facet]) => ({
+              issueId,
+              requirementId: facet.requirementId,
+              facetId: facet.facetId,
+            })),
           answerRequirements: answerDerivedRequirements.slice(),
           decisions: decisions.map((decision) => ({ id: decision.id, value: decision.value })),
           defaultClosures: closedByDefaults.map((closure) => ({
@@ -3782,7 +3893,9 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       );
       // ── 既定を当てる前に系統の祖先を見る（Issue #1021）────────────────────────────
       // この往復で開く観点（引き継いだ観点は除く）のうち、既定があるものについて 1 回だけ判定し、控える。
-      // `applyDefaults` と仮の既定（`buildCatalogData`）は、この控えを引く——往復ごとに数え直さない。
+      // 「当てない」を返した観点は、`applyDefaults` が `D:ancestor` の決定で閉じ、仮の既定
+      // （`buildCatalogData`）は同じ定めた文で載せる——どちらもこの控えを引く（往復ごとに数え直さない。
+      // Issue #1032）。
       const defaultStatuses: readonly InheritFacetCatalogTarget[] = [...defaultAncestorStatusByTarget.entries()].map(
         ([key, status]) => {
           const [requirementId, facetId] = key.split("\u0000");
