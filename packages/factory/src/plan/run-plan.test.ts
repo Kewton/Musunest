@@ -29,6 +29,8 @@ import type {
 import type { RecordedCall } from "../llm-fake.js";
 import {
   DEFAULT_PLAN_JUDGE_THRESHOLD,
+  ancestorDecisionReason,
+  ancestorDecisionValue,
   buildPlanDiffInputTrace,
   checkSurfaceAnswerLineage,
   diffChangeKey,
@@ -11472,22 +11474,29 @@ describe("差分点検：既定を当てる前に系統の祖先を見る（Issu
     });
     expect(result.kind).toBe("confirmed");
     if (result.kind !== "confirmed") return;
-    // 既定の決定を作らず、事項は開いたまま P4 の入力に入る（3 往復目に聞かれ、答えで閉じる）
+    // 既定の決定を作らず、系統の祖先の文を指す D:ancestor の決定で閉じる（3 往復目に聞かない。Issue #1032）
     expect(result.plan.decisions.some((decision) => decision.id === `D:default:${PERIOD_ISSUE}`)).toBe(false);
     expect(result.closedByDefault).toEqual([]);
-    expect(asked[2]?.questions.map((question) => question.openIssueId)).toContain(PERIOD_ISSUE);
+    expect(asked.flatMap((round) => round.questions.map((question) => question.openIssueId))).not.toContain(PERIOD_ISSUE);
     expect(result.plan.open_issues.find((issue) => issue.id === PERIOD_ISSUE)?.resolution).toEqual({
-      answer_id: "A:Q3-1",
+      decision_id: `D:ancestor:${PERIOD_ISSUE}`,
+      reason: ancestorDecisionReason("R-1", "period"),
     });
     // 当てなかった件数を、事項を開いた差分点検の記録に出す（判定不明で止めた件数は出さない）
     expect(result.diffReviews[1]?.inherit.defaultsNotApplied).toBe(1);
     expect(result.diffReviews[1]?.inherit.defaultsStoppedUnknown).toBeUndefined();
-    // 差分の洗い出しへ渡す仮の既定にも載らない（実際に当てる既定と食い違わせない）
+    // 差分の洗い出しへ渡す仮の既定にも、実際に閉じる D:ancestor と同じ定めた文の値と理由で載る（Issue #1032）
     expect(
-      result.diffInputTrace?.[1]?.surface?.catalog.defaults.some(
+      result.diffInputTrace?.[1]?.surface?.catalog.defaults.find(
         (entry) => entry.requirementId === "R:A:Q2-1" && entry.facetId === "period",
-      ) ?? false,
-    ).toBe(false);
+      ),
+    ).toEqual({
+      issueId: PERIOD_ISSUE,
+      requirementId: "R:A:Q2-1",
+      facetId: "period",
+      value: ancestorDecisionValue("R-1"),
+      reason: ancestorDecisionReason("R-1", "period"),
+    });
     expect(
       result.diffInputTrace?.[1]?.surface?.catalog.openIssues.some((entry) => entry.id === PERIOD_ISSUE) ?? false,
     ).toBe(true);
@@ -11518,6 +11527,22 @@ describe("差分点検：既定を当てる前に系統の祖先を見る（Issu
     const trace = buildCatalogTraceDiagnostic({ result, planId: "plan-1" });
     const row = trace.catalog.find((entry) => entry.requirement_id === "R:A:Q2-1" && entry.facet_id === "period");
     expect(row?.default_ancestor_requirement_id).toBe("R-1");
+    // 結果の新しい欄（事項 ID・観点 ID・祖先の要件 ID。値は持たない）と、CLI の記録の最上位の欄
+    expect(result.closedByAncestor).toEqual([
+      { issueId: PERIOD_ISSUE, facetId: "period", ancestorRequirementId: "R-1" },
+    ]);
+    expect(record.closed_by_ancestor).toEqual([
+      { issue_id: PERIOD_ISSUE, facet_id: "period", ancestor_requirement_id: "R-1" },
+    ]);
+    expect(record.closed_by_default).toEqual([]);
+    // 事項の流れ：既定ではなく ancestor の件数として数え、total に含めて収支を保つ（Issue #1032）
+    const flowRow = result.issueFlow.find((one) => one.closed.ancestor === 1);
+    expect(flowRow).toBeDefined();
+    expect(flowRow?.closed.default).toBe(0);
+    expect(flowRow!.startOpen + flowRow!.opened.total - flowRow!.closed.total).toBe(
+      flowRow!.endOpen.critical + flowRow!.endOpen.nonCritical,
+    );
+    expect(record.issue_flow.find((one) => one.closed.ancestor === 1)?.closed.ancestor).toBe(1);
   });
 
   it("同じ形で根が「当てはまらない」なら、今までどおり D:default で閉じる（対照）", async () => {
@@ -11536,6 +11561,27 @@ describe("差分点検：既定を当てる前に系統の祖先を見る（Issu
         (row) => row.requirementId === "R:A:Q2-1" && row.facetId === "period",
       )?.defaultAncestorRequirementId,
     ).toBeUndefined();
+  });
+
+  it("中間が「決まっている」形でも、根拠を中間の要件にして D:ancestor で閉じ、問いを作らない（Issue #1032）", async () => {
+    const { result, asked } = await runGrandchild({ rootPeriod: 1, childPeriod: 1, answerPeriod: false });
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 近い中間の要件が「決まっている」ので、根拠の祖先は中間の要件 ID になる
+    expect(result.closedByAncestor).toEqual([
+      { issueId: PERIOD_ISSUE, facetId: "period", ancestorRequirementId: "R:A:Q1-1" },
+    ]);
+    expect(result.plan.decisions.find((decision) => decision.id === `D:ancestor:${PERIOD_ISSUE}`)).toEqual({
+      id: `D:ancestor:${PERIOD_ISSUE}`,
+      subject: expect.any(String),
+      value: ancestorDecisionValue("R:A:Q1-1"),
+      reason: ancestorDecisionReason("R:A:Q1-1", "period"),
+    });
+    expect(result.closedByDefault).toEqual([]);
+    expect(result.plan.decisions.some((decision) => decision.id === `D:default:${PERIOD_ISSUE}`)).toBe(false);
+    // 問いを作らない（3 往復目に period を聞かない）
+    expect(asked.flatMap((round) => round.questions.map((question) => question.openIssueId))).not.toContain(PERIOD_ISSUE);
+    expect(result.diffReviews[1]?.inherit.defaultsNotApplied).toBe(1);
   });
 
   it("中間が「判定不明」なら規則は働かず、今までどおり既定を当てて、止めた数を 1 と数える", async () => {
@@ -11606,6 +11652,166 @@ describe("差分点検：既定を当てる前に系統の祖先を見る（Issu
     ]);
     expect(measured.record).toBe("8dc96c003bc344853103267e0d230f971f9906b57a91ec5bbb8c6f71b94195d5");
     expect(measured.trace).toBe("438aac11be88aec5c261cdc0f8121681fb34be0a1f03d7804e5278ef6c063d0a");
+  });
+});
+
+// ── Issue #1032：系統の祖先の文で決まっている観点を、問わずに D:ancestor で閉じる ───────────
+describe("系統の祖先の文で閉じた観点を、孫の B-1 が (d) として引き継ぐ（Issue #1032）", () => {
+  const PERIOD_ISSUE = "OI:catalog:R:A:Q2-1:period";
+  const INHERITED_PERIOD_ISSUE = "OI:catalog:R:A:Q3-1:period";
+  // 中間 R:A:Q1-1 に開く、目録に無い曖昧さ
+  const SURFACE_CHILD = {
+    ambiguities: [{ id: "OI-child", requirementId: "R:A:Q1-1", text: "子の曖昧さ", critical: true }],
+    unwritable: [],
+  };
+  // D:ancestor で閉じた要件 R:A:Q2-1 の上に開く、別の曖昧さ（3 往復目に聞く）
+  const SURFACE_SECOND = {
+    ambiguities: [{ id: "OI-child2", requirementId: "R:A:Q2-1", text: "孫の別の曖昧さ", critical: true }],
+    unwritable: [],
+  };
+
+  it("4 代目で同じ観点が開くと、B-1 が kind (d) で同じ値を引き継ぎ、D:default も問いも作らず unresolved を増やさない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(questionsFor("OI-extra")),
+      structured(SURFACE_CHILD),
+      structured(questionsFor("OI-child")),
+      structured(SURFACE_SECOND),
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      // 中間 R:A:Q1-1 の period は「当てはまらない」（根 R-1 は「決まっている」のまま）
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      [catalogAppliesQuestionName("R:A:Q1-1", "period")]: noul(0),
+      // 孫 R:A:Q2-1 と 4 代目 R:A:Q3-1 は period を開く
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["period"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["period"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const spy = vi.spyOn(catalogModule, "inheritFacetsForAnswer");
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    const inputs = spy.mock.calls.map((call) => call[0] as InheritFacetInput);
+    spy.mockRestore();
+
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 孫で period は D:ancestor で閉じる（根拠は根 R-1）
+    expect(result.closedByAncestor).toEqual([
+      { issueId: PERIOD_ISSUE, facetId: "period", ancestorRequirementId: "R-1" },
+    ]);
+    expect(result.closedByDefault).toEqual([]);
+    // 3 往復目は別の事項を聞き、period は D:ancestor で閉じたので B-1 が (d) で引き継ぐ
+    expect(asked[2]?.questions.map((question) => question.openIssueId)).toEqual(["OI-child2"]);
+    expect(result.diffReviews[2]?.inherit.facets).toContainEqual({ kind: "d", facetId: "period", count: 1 });
+    // unresolved の multiple・missing・mismatch は増えない
+    for (const count of result.diffReviews[2]?.inherit.unresolved ?? []) expect(count.count).toBe(0);
+    // B-1 に渡す catalogFacets から、D:ancestor で閉じた事項を除いている（残すと multiple で (d) に届かない）
+    const third = inputs.find((input) => input.answerId === "A:Q3-1");
+    expect(third?.catalogFacets?.some((entry) => entry.issueId === PERIOD_ISSUE)).toBe(false);
+    // 4 代目の period は問いでも D:default でもなく、B-1 の (d) の決定で閉じる
+    expect(asked.flatMap((round) => round.questions.map((question) => question.openIssueId))).not.toContain(
+      INHERITED_PERIOD_ISSUE,
+    );
+    expect(result.plan.decisions.some((decision) => decision.id === `D:default:${INHERITED_PERIOD_ISSUE}`)).toBe(false);
+    const inherited = result.plan.decisions.find((decision) => decision.id === `D:inherit:${INHERITED_PERIOD_ISSUE}`);
+    expect(inherited?.value).toBe(ancestorDecisionValue("R-1"));
+    expect(result.plan.open_issues.find((issue) => issue.id === INHERITED_PERIOD_ISSUE)?.resolution).toEqual({
+      decision_id: `D:inherit:${INHERITED_PERIOD_ISSUE}`,
+      reason: expect.any(String),
+    });
+  });
+});
+
+// ── Issue #1032：W202D のレビューで緑のまま残った変異（M9・M8）を、値の差で赤にする ───────────
+describe("既定を当てる前の行の集合の変異（M9・M8）を殺す（Issue #1032）", () => {
+  const SURFACE_CONTRADICTS = {
+    ambiguities: [
+      {
+        id: "OI-child",
+        requirementId: "R:A:Q1-1",
+        text: "差し戻しの事項",
+        critical: true,
+        relation: "contradicts-answer",
+        answerId: "A:Q1-1",
+      },
+    ],
+    unwritable: [],
+  };
+
+  it("M9：中間に目録の行があれば、判定不明でも規則は止まり、止めた数を出さない", async () => {
+    // 中間 R:A:Q1-1 の period は「判定不明」のまま開く（applies が 0〜1 の外）。門は 1 なので既定は当たる。
+    // 根 R-1 の period は「当てはまらない」——孫の period は中間の行で止まり、判定不明には進まない。
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(questionsFor("OI-extra")),
+      structured(SURFACE_CONTRADICTS),
+      structured(questionsFor("OI-child")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      [catalogAppliesQuestionName("R-1", "period")]: noul(0),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["period"] }, ["R:A:Q1-1"]),
+      [catalogAppliesQuestionName("R:A:Q1-1", "period")]: noul(2),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["period"] }, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST_EACH_ROUND));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 中間の行（catalogIssueFacets）で規則が止まるので、判定不明で止めた数は出ない
+    expect(result.diffReviews[1]?.inherit.defaultsStoppedUnknown).toBeUndefined();
+    expect(result.diffReviews[1]?.inherit.defaultsNotApplied).toBeUndefined();
+    // 既定で閉じる（規則は働かない）
+    expect(result.closedByAncestor).toBeUndefined();
+    expect(result.plan.decisions.some((decision) => decision.id === "D:ancestor:OI:catalog:R:A:Q2-1:period")).toBe(
+      false,
+    );
+  });
+
+  it("M8：引き継いだ行があれば、判定不明でも規則は止まり、止めた数を出さない", async () => {
+    // 根 R-1 の period は既定で閉じ、答え A:Q1-1 のあと B-1 が (c) として R:A:Q1-1 へ引き継ぐ。
+    // 中間 R:A:Q1-1 の period は「判定不明」——孫 R:A:Q2-1 の period は、引き継いだ行で止まる。
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(questionsFor("OI-extra")),
+      structured(SURFACE_CONTRADICTS),
+      structured(questionsFor("OI-child")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["period"] }, ["R-1", "R-2"]),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["period"] }, ["R:A:Q1-1"]),
+      [catalogAppliesQuestionName("R:A:Q1-1", "period")]: noul(2),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["period"] }, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST_EACH_ROUND));
+    expect(result.kind).toBe("confirmed");
+    // B-1 が (c) として中間へ引き継いでいる（引き継いだ行が中間にある）
+    expect(result.diffReviews[0]?.inherit.facets).toContainEqual({ kind: "c", facetId: "period", count: 1 });
+    // 引き継いだ行で規則が止まるので、判定不明で止めた数は出ない
+    expect(result.diffReviews[1]?.inherit.defaultsStoppedUnknown).toBeUndefined();
+    expect(result.diffReviews[1]?.inherit.defaultsNotApplied).toBeUndefined();
+    expect(result.closedByAncestor).toBeUndefined();
   });
 });
 

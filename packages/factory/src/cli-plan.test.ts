@@ -59,6 +59,7 @@ import {
   parsePlanFile,
   sha256Hex,
   validatePlanFile,
+  writeConfirmationBody,
   type Terminal,
 } from "./cli-plan.js";
 import { createFakeJudge } from "./judge-fake.js";
@@ -6504,6 +6505,47 @@ describe("既定を当てなかった件数と根拠の祖先を、該当する�
     // 件数の欄は、値（事項 ID・要件 ID・文）を含まない
     expect(JSON.stringify(record.diff_reviews[1]?.inherit)).not.toContain("OI:");
     expect(JSON.stringify(record.diff_reviews[1]?.inherit)).not.toContain("R:A:");
+  });
+
+  it("確認の本文で、D:ancestor を既定とは別の見出しで出し、該当が無ければ見出しを出さない（Issue #1032）", async () => {
+    const { result } = await runDefaultAncestor();
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    const view = {
+      plan: {
+        schema_version: result.plan.schema_version,
+        plan_id: result.plan.plan_id,
+        revision: result.plan.revision,
+        vocabulary_version: result.plan.vocabulary_version,
+        inputs: result.plan.inputs,
+        requirements: result.plan.requirements,
+        open_issues: result.plan.open_issues,
+        decisions: result.plan.decisions,
+        accepted_unwritable: result.plan.accepted_unwritable,
+      },
+      diff: [],
+      unwritable: [],
+      closedByDefault: [],
+    };
+    const lines: string[] = [];
+    writeConfirmationBody((line) => lines.push(line), view);
+    expect(lines.some((line) => line === "祖先の上で決まっていたこと（観点・値・理由）:")).toBe(true);
+    expect(
+      lines.some(
+        (line) =>
+          line.includes(planRunModule.ancestorDecisionValue("R-1")) &&
+          line.includes(planRunModule.ancestorDecisionReason("R-1", "period")),
+      ),
+    ).toBe(true);
+    // 既定で閉じた事項は無いので、既定の見出しは出さない
+    expect(lines.some((line) => line.startsWith("既定で決めたこと"))).toBe(false);
+    // 該当が無ければ、祖先の見出しも出さない
+    const plain: string[] = [];
+    writeConfirmationBody((line) => plain.push(line), {
+      ...view,
+      plan: { ...view.plan, decisions: [] },
+    });
+    expect(plain.some((line) => line.startsWith("祖先の上で決まっていたこと"))).toBe(false);
   });
 });
 

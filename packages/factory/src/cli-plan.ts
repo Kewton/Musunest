@@ -28,6 +28,7 @@ import type { PlanAnswerDraft } from "./plan/answers.js";
 import type { PlanQuestion } from "./plan/questions.js";
 import type { PlanConfirmationView } from "./plan/session.js";
 import {
+  isAncestorClosureDecision,
   isSourceClosureDecision,
   type CannotConfirmReason,
   type PlanAnswerOutcome,
@@ -261,6 +262,14 @@ export function writeConfirmationBody(write: (line: string) => void, view: PlanC
       write(`  - ${decision.subject}: ${decision.value}（理由: ${decision.reason}）`);
     }
   }
+  // 祖先の上で決まっていたこと（既定とは別の見出しで出す。該当が無ければ見出しも出さない。Issue #1032）
+  const ancestorDecisions = view.plan.decisions.filter(isAncestorClosureDecision);
+  if (ancestorDecisions.length > 0) {
+    write("祖先の上で決まっていたこと（観点・値・理由）:");
+    for (const decision of ancestorDecisions) {
+      write(`  - ${decision.subject}: ${decision.value}（理由: ${decision.reason}）`);
+    }
+  }
 }
 
 /** 確認の画面を端末に出す（本文のあとに「はい・いいえ」の問いを出す。§2・Issue #419） */
@@ -373,6 +382,16 @@ export interface PlanCliDefaultClosureRecord {
   readonly issue_id: string;
   readonly facet_id: string;
   readonly value: string;
+}
+
+/**
+ * 記録に入れる、系統の祖先の文で決まっていると判定して閉じた事項（事項 ID・観点 ID・根拠の祖先の要件 ID。
+ * **値（文）は入れない**。Issue #1032）。
+ */
+export interface PlanCliAncestorClosureRecord {
+  readonly issue_id: string;
+  readonly facet_id: string;
+  readonly ancestor_requirement_id: string;
 }
 
 /** 記録に入れる答え（選択肢 ID か自由入力のちょうど一方） */
@@ -836,6 +855,8 @@ export interface PlanCliIssueFlowClosed {
   readonly also_closes: number;
   readonly source: number;
   readonly default: number;
+  /** 系統の祖先の文で決まっていると判定して閉じた件数（1 以上のときだけ欄を出す。Issue #1032） */
+  readonly ancestor?: number;
 }
 
 /** 記録に入れる、終了時に開いている事項の件数（重大・重大でない別。Issue #488） */
@@ -927,6 +948,11 @@ export interface PlanCliRecord {
   readonly closed_by_source: readonly PlanCliSourceClosureRecord[];
   /** 既定で閉じた事項（事項 ID・観点 ID・値。04 §3・Issue #408） */
   readonly closed_by_default: readonly PlanCliDefaultClosureRecord[];
+  /**
+   * 系統の祖先の文で決まっていると判定して閉じた事項（事項 ID・観点 ID・根拠の祖先の要件 ID。値は持たない）。
+   * **該当するときだけ欄を出す**（Issue #1032）。
+   */
+  readonly closed_by_ancestor?: readonly PlanCliAncestorClosureRecord[];
   /** P1/P2 の往復ごとの逆照合の落ちの内訳（種類ごと・出どころごと。値は件数だけ。Issue #430） */
   readonly requirements_diagnosis: PlanCliRequirementsDiagnosisRecord;
   /** P3 の「書けない」の申告の点検（件数と判定の記録。値は件数と記録だけ。Issue #432） */
@@ -1518,6 +1544,16 @@ export function buildPlanCliRecord(input: {
       facet_id: closure.facetId,
       value: closure.value,
     })),
+    // 系統の祖先の文で閉じた事項は、該当するときだけ出す（値は持たない。Issue #1032）
+    ...((input.result.closedByAncestor ?? []).length === 0
+      ? {}
+      : {
+          closed_by_ancestor: (input.result.closedByAncestor ?? []).map((closure) => ({
+            issue_id: closure.issueId,
+            facet_id: closure.facetId,
+            ancestor_requirement_id: closure.ancestorRequirementId,
+          })),
+        }),
     requirements_diagnosis: toRequirementsDiagnosisRecord(input.result.requirementsDiagnosis),
     surface_check: toSurfaceCheckRecord(input.result.surfaceCheck),
     diff_reviews: input.result.diffReviews.map((review) => ({
@@ -1638,6 +1674,8 @@ export function buildPlanCliRecord(input: {
         also_closes: row.closed.alsoCloses,
         source: row.closed.source,
         default: row.closed.default,
+        // 系統の祖先の文で閉じた件数は、該当するときだけ出す（Issue #1032）
+        ...(row.closed.ancestor === undefined ? {} : { ancestor: row.closed.ancestor }),
       },
       inherited_resolved: row.inheritedResolved,
       end_open: { critical: row.endOpen.critical, non_critical: row.endOpen.nonCritical },
