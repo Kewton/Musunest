@@ -6,8 +6,9 @@
 //   1. **目録の行**（`CatalogTraceRow`）… 目録を呼ぶたび（初回と、差分点検のたび）に、点検した要件 × 観点ごとに
 //      1 行。判定の生の値（不明は `null`）と状態（`CatalogTargetStatus`）に、扱い（`opened`・`inherited`・
 //      `not-open`。引き継いだ行は種類を添える）を持つ。
-//   2. **系統の行**（`AnswerLineageTraceRow`）… 答え由来の要件ごとに 1 行。親の要件 ID（その答えの問いの主の
-//      事項の対象の要件）と、答え由来でない要件に届くまで辿った根の要件 ID・深さを持つ。
+//   2. **系統の行**（`AnswerLineageTraceRow`）… 答え由来の要件ごとに 1 行。親の要件 ID（その答えの系統の要件。
+//      主の事項の対象の要件。主が要件を持たないときは `alsoCloses` の要件が 1 つに定まればそれ。Issue #1035）と、
+//      答え由来でない要件に届くまで辿った根の要件 ID・深さを持つ。
 //
 // **系統の辿り方は #938 の系統と同じ 1 本**（`surfaceAnswerLineage`）を使う。別の辿り方を作らない。
 // 循環しても止まる（同じ答えを 2 度たどらない）。
@@ -51,7 +52,7 @@ export interface AnswerLineageTraceRow {
   readonly answerId: string;
   /** その答えから生まれた要件の ID（`R:<答えの ID>`） */
   readonly requirementId: string;
-  /** 親の要件 ID（その答えの問いの主の事項の対象の要件。引けなければ `null`） */
+  /** 親の要件 ID（その答えの系統の要件。引けなければ `null`。Issue #1007・#1035） */
   readonly parentRequirementId: string | null;
   /** 答え由来でない要件に届くまで辿った根の要件 ID（辿れなければ `null`） */
   readonly rootRequirementId: string | null;
@@ -110,20 +111,49 @@ export function buildCatalogTraceRows(input: {
 }
 
 /**
- * 答え `answerId` の**親**の答えの ID を、`answerClosures` から引く（Issue #938）。親は、答え
- * `answerId` の行の閉じた事項のうち、閉じ方が主（`main`）の行の対象の要件 ID が `R:Y` のときの `Y` である。
- * **1 つに決まるときだけ**返す——主の行が無い・複数・対象の要件 ID が `null`・`R:` で始まらないなら
- * `undefined`（そこで辿るのをやめる）。**値の推測はしない**（要件 ID の字面と、コードが持つ閉じた記録だけ）。
+ * 答え `answerId` の**系統の要件**の ID を、`answerClosures` から引く（Issue #1035）。`mainRequirementIdOf` と
+ * `parentAnswerOf` の両方が使う 1 本の関数である。決め方は次の順で、**値の推測はしない**（要件 ID の字面と、
+ * コードが持つ閉じた記録だけ）。
+ *
+ *   1. 主の行がちょうど 1 つで、その要件 ID が `null` でなければ、それを返す（今と同じ。Issue #1007）
+ *   2. 主の行の要件 ID が `null` なら、同じ答えの主でない行（`alsoCloses`）の要件 ID（`null` を除く）の集合が
+ *      1 つのときだけ、それを返す（主の事項が要件を持たないとき、`alsoCloses` の要件が 1 つに定まれば系統の
+ *      親にできる。Issue #1035）
+ *   3. それ以外（主の行が 0 か 2 つ以上・`alsoCloses` の要件が 0 か 2 つ以上）は `null`（今と同じ）
+ */
+function lineageRequirementIdOf(
+  answerId: string,
+  answerClosures: readonly PlanAnswerClosure[],
+): string | null {
+  const rows = answerClosures
+    .filter((closure) => closure.answerId === answerId)
+    .flatMap((closure) => closure.closed);
+  const mainRows = rows.filter((issue) => issue.how === "main");
+  if (mainRows.length !== 1) return null;
+  const requirementId = mainRows[0]?.requirementId ?? null;
+  if (requirementId !== null) return requirementId;
+  const alsoRequirementIds = new Set(
+    rows
+      .filter((issue) => issue.how !== "main")
+      .map((issue) => issue.requirementId)
+      .filter((id): id is string => id !== null),
+  );
+  if (alsoRequirementIds.size !== 1) return null;
+  return [...alsoRequirementIds][0] as string;
+}
+
+/**
+ * 答え `answerId` の**親**の答えの ID を、`answerClosures` から引く（Issue #938）。親は、答え `answerId` の
+ * **系統の要件**（`lineageRequirementIdOf`。主の行の要件、主が要件を持たないときは `alsoCloses` の要件が 1 つ
+ * に定まればそれ。Issue #1035）の ID が `R:Y` のときの `Y` である。**1 つに決まるときだけ**返す——系統の要件が
+ * 無い・`R:` で始まらないなら `undefined`（そこで辿るのをやめる）。**値の推測はしない**（要件 ID の字面と、
+ * コードが持つ閉じた記録だけ）。
  */
 function parentAnswerOf(
   answerId: string,
   answerClosures: readonly PlanAnswerClosure[],
 ): string | undefined {
-  const mainRows = answerClosures
-    .filter((closure) => closure.answerId === answerId)
-    .flatMap((closure) => closure.closed.filter((issue) => issue.how === "main"));
-  if (mainRows.length !== 1) return undefined;
-  const requirementId = mainRows[0]?.requirementId ?? null;
+  const requirementId = lineageRequirementIdOf(answerId, answerClosures);
   if (requirementId === null || !requirementId.startsWith("R:")) return undefined;
   return requirementId.slice(2);
 }
@@ -161,12 +191,13 @@ export function answerLineageOf(
 
 /**
  * 要件 `R:X` の**親より上**の祖先の要件 ID を、**近い順**に返す（Issue #1016）。#938・#1007 の系統の
- * 関数 `surfaceAnswerLineage` が返す答えの並び（`X` 自身と祖先）から、`X` の親より上の答えの主の要件 ID を
- * 順に引いたものである——**系統の辿り方を新しく作らない**（同じ関数の並びから導く）。先頭は親のさらに上。
- * 途中で引けない・循環したら、そこで止まる（引けた分だけ返す）。
+ * 関数 `surfaceAnswerLineage` が返す答えの並び（`X` 自身と祖先）から、`X` の親より上の答えの**系統の要件 ID**
+ * （`mainRequirementIdOf`＝`lineageRequirementIdOf`。主が要件を持たないときは `alsoCloses` の要件が 1 つに
+ * 定まればそれ。Issue #1035）を順に引いたものである——**系統の辿り方を新しく作らない**（同じ関数の並びから
+ * 導く）。先頭は親のさらに上。途中で引けない・循環したら、そこで止まる（引けた分だけ返す）。
  *
  * **循環を閉じる要件を候補に戻さない**（Issue #1016。`R:A:1 → R:A:2 → R:A:1` で自身を返さない）。
- * `surfaceAnswerLineage` は答え ID の再訪で止まるが、最後の答えから主の要件を引き直すと循環の起点が
+ * `surfaceAnswerLineage` は答え ID の再訪で止まるが、最後の答えから系統の要件を引き直すと循環の起点が
  * 戻ってくる。要件 ID の再訪（既に並べた要件・辿り始めの要件）を見つけた時点で止める。これにより
  * 「系統から辿れない終端」の先（再訪した要件）から値も拾わない。
  */
@@ -175,7 +206,7 @@ export function ancestorRequirementIdsOf(
   answerClosures: readonly PlanAnswerClosure[],
 ): readonly string[] {
   const answers = surfaceAnswerLineage(requirementId, answerClosures);
-  // `answers[0]` は `X` 自身で、`answers[1]` の主の要件が `X` の親である。その**上**を近い順に並べる。
+  // `answers[0]` は `X` 自身で、`answers[1]` の系統の要件が `X` の親である。その**上**を近い順に並べる。
   const ancestors: string[] = [];
   // 辿り始めの要件と、**親の要件 ID**（`answers[0]`＝`X` の答えが閉じた要件）を初めから再訪の集合に
   // 入れる（Review 指摘 6）。`A1→A2→A3→A2` のように、既に通った親が後で祖先列に戻るのを止める
@@ -193,16 +224,12 @@ export function ancestorRequirementIdsOf(
   return ancestors;
 }
 
-/** 答え `answerId` の主の事項が指す要件 ID（一意に引けたときだけ。Issue #1007） */
+/** 答え `answerId` の系統の要件 ID（一意に引けたときだけ。Issue #1007・#1035。`lineageRequirementIdOf`） */
 function mainRequirementIdOf(
   answerId: string,
   answerClosures: readonly PlanAnswerClosure[],
 ): string | null {
-  const mainRows = answerClosures
-    .filter((closure) => closure.answerId === answerId)
-    .flatMap((closure) => closure.closed.filter((issue) => issue.how === "main"));
-  if (mainRows.length !== 1) return null;
-  return mainRows[0]?.requirementId ?? null;
+  return lineageRequirementIdOf(answerId, answerClosures);
 }
 
 /** 要件が答え由来か（同じ答えの閉じた記録があるか。Issue #1007） */
@@ -216,8 +243,9 @@ function isAnswerDerived(
 }
 
 /**
- * 答え由来の要件 1 つぶんの系統の行を組む（純粋な関数。Issue #1007）。親は、その答えの問いの主の事項の
- * 対象の要件（`answerClosures` の主の行が持つ要件 ID）である。根は、親を**答え由来でない要件**に届くまで
+ * 答え由来の要件 1 つぶんの系統の行を組む（純粋な関数。Issue #1007）。親は、その答えの**系統の要件**
+ * （`mainRequirementIdOf`＝`lineageRequirementIdOf`。主の行が持つ要件 ID。主が要件を持たないときは
+ * `alsoCloses` の要件が 1 つに定まればそれ。Issue #1035）である。根は、親を**答え由来でない要件**に届くまで
  * 辿った先で、`surfaceAnswerLineage` が返す答えの並びに沿って辿る（循環しても止まる）。深さは親を辿った回数。
  */
 export function buildAnswerLineageRow(input: {
