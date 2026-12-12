@@ -59,6 +59,7 @@ import {
   parsePlanFile,
   sha256Hex,
   validatePlanFile,
+  writeConfirmationBody,
   type Terminal,
 } from "./cli-plan.js";
 import { createFakeJudge } from "./judge-fake.js";
@@ -6403,3 +6404,148 @@ describe("差分点検が目録と洗い出しへ渡した入力を、別ファ�
     await expect(fs.readFile(`${dir}/${PLAN_ONLY_RESULT_FILE}`, "utf8")).rejects.toThrow();
   });
 });
+
+// ── Issue #1021：既定を当てる前に系統の祖先を見る欄を、該当するときだけ書く ─────────────
+
+describe("既定を当てなかった件数と根拠の祖先を、該当するときだけ記録と trace に書く（Issue #1021）", () => {
+  /** 根 R-1 → 子 R:A:Q1-1 → 孫 R:A:Q2-1 の走りを回し、実際に書いたファイルを読む */
+  async function runDefaultAncestor(): Promise<{ readonly result: PlanResult; readonly dir: string }> {
+    const source = "タスクを記録する。件数を合計する。";
+    const spanOf = (quote: string): { readonly start: number; readonly end: number } => {
+      const start = source.indexOf(quote);
+      return { start, end: start + quote.length };
+    };
+    const list = {
+      requirements: [
+        { id: "R-1", text: "タスクを記録できる", quote: "タスクを記録する", position: spanOf("タスクを記録する") },
+        { id: "R-2", text: "件数を合計できる", quote: "件数を合計する", position: spanOf("件数を合計する") },
+      ],
+      framing: [],
+      decisions: [],
+      unresolved: [],
+    };
+    const surfaceRoot = {
+      ambiguities: [{ id: "OI-extra", requirementId: "R-1", text: "ほかに何を数えるか", critical: true }],
+      unwritable: [],
+    };
+    const surfaceChild = {
+      ambiguities: [{ id: "OI-child", requirementId: "R:A:Q1-1", text: "子の曖昧さ", critical: true }],
+      unwritable: [],
+    };
+    const recording = createRecordingClient([
+      structured(list),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(surfaceRoot),
+      structured(inheritedQuestion("OI-extra")),
+      structured(surfaceChild),
+      structured(inheritedQuestion("OI-child")),
+      structured(SURFACE_CLEAR),
+      structured(inheritedQuestion("OI:catalog:R:A:Q2-1:period")),
+      structured(SURFACE_CLEAR),
+      ...recordedRunFromPlan(),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswersWithNoApply(
+        {
+          // 根 R-1 はすべて「決まっている」・中間 R:A:Q1-1 は period を「当てはまらない」
+          "R-1": {},
+          "R:A:Q1-1": { noApply: ["period"] },
+          "R:A:Q2-1": { unspec: ["period"] },
+          "R:A:Q3-1": {},
+        },
+        ["R-1", "R-2", "R:A:Q1-1", "R:A:Q2-1", "R:A:Q3-1"],
+      ),
+      ...coverAnswers(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const dir = `${directory}/default-ancestor-1021`;
+    const planSpy = vi.spyOn(planRunModule, "runPlan");
+    await runCli({
+      argv: ["--", "request.txt", "--out", dir, "--plan", "--answers", "answers.json"],
+      env: { [API_KEY_ENV]: "sk-FAKE" },
+      readFile: async (path) => (path === "answers.json" ? JSON.stringify({}) : source),
+      writeFile: async (path, text) => {
+        await fs.writeFile(path, text, "utf8");
+      },
+      makeDirectory: async (path) => {
+        await fs.mkdir(path, { recursive: true });
+      },
+      loadDocuments: async () => [],
+      makeClient: () => recording.client,
+      makeLlmJudge: () => judge,
+      now: () => 0,
+      log: () => {},
+    });
+    const result = await (planSpy.mock.results[planSpy.mock.results.length - 1]?.value as Promise<PlanResult>);
+    planSpy.mockRestore();
+    return { result, dir };
+  }
+
+  it("当てなかった件数を実際に書いた plan-record に出し、目録の行に根拠の祖先を出し、当たらなかった行には出さない", async () => {
+    const { result, dir } = await runDefaultAncestor();
+    expect(result.kind).toBe("confirmed");
+    // 記録：2 往復目の差分点検で、孫の period を既定で閉じなかった（値を注入していない）
+    expect(result.diffReviews[1]?.inherit.defaultsNotApplied).toBe(1);
+    expect(result.diffReviews[1]?.inherit.defaultsStoppedUnknown).toBeUndefined();
+    const record = (await readPlanRecord(dir)) as unknown as {
+      readonly diff_reviews: readonly { readonly inherit: Record<string, unknown> }[];
+    };
+    expect(record.diff_reviews[1]?.inherit["defaults_not_applied"]).toBe(1);
+    expect(record.diff_reviews[1]?.inherit).not.toHaveProperty("defaults_stopped_unknown");
+    // trace：既定を当てなかった行だけが根拠の祖先を持つ
+    const trace = JSON.parse(await fs.readFile(`${dir}/${PLAN_CATALOG_TRACE_FILE}`, "utf8")) as {
+      readonly catalog: readonly Record<string, unknown>[];
+    };
+    const suppressed = trace.catalog.find(
+      (row) => row["requirement_id"] === "R:A:Q2-1" && row["facet_id"] === "period",
+    );
+    expect(suppressed?.["default_ancestor_requirement_id"]).toBe("R-1");
+    // 既定を当てた（当たらなかった）行には、欄を出さない
+    const other = trace.catalog.find((row) => row["requirement_id"] === "R:A:Q1-1" && row["facet_id"] === "period");
+    expect(other).not.toHaveProperty("default_ancestor_requirement_id");
+    // 件数の欄は、値（事項 ID・要件 ID・文）を含まない
+    expect(JSON.stringify(record.diff_reviews[1]?.inherit)).not.toContain("OI:");
+    expect(JSON.stringify(record.diff_reviews[1]?.inherit)).not.toContain("R:A:");
+  });
+
+  it("確認の本文で、D:ancestor を既定とは別の見出しで出し、該当が無ければ見出しを出さない（Issue #1032）", async () => {
+    const { result } = await runDefaultAncestor();
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    const view = {
+      plan: {
+        schema_version: result.plan.schema_version,
+        plan_id: result.plan.plan_id,
+        revision: result.plan.revision,
+        vocabulary_version: result.plan.vocabulary_version,
+        inputs: result.plan.inputs,
+        requirements: result.plan.requirements,
+        open_issues: result.plan.open_issues,
+        decisions: result.plan.decisions,
+        accepted_unwritable: result.plan.accepted_unwritable,
+      },
+      diff: [],
+      unwritable: [],
+      closedByDefault: [],
+    };
+    const lines: string[] = [];
+    writeConfirmationBody((line) => lines.push(line), view);
+    expect(lines.some((line) => line === "祖先の上で決まっていたこと（観点・値・理由）:")).toBe(true);
+    expect(
+      lines.some(
+        (line) =>
+          line.includes(planRunModule.ancestorDecisionValue("R-1")) &&
+          line.includes(planRunModule.ancestorDecisionReason("R-1", "period")),
+      ),
+    ).toBe(true);
+    // 既定で閉じた事項は無いので、既定の見出しは出さない
+    expect(lines.some((line) => line.startsWith("既定で決めたこと"))).toBe(false);
+    // 該当が無ければ、祖先の見出しも出さない
+    const plain: string[] = [];
+    writeConfirmationBody((line) => plain.push(line), {
+      ...view,
+      plan: { ...view.plan, decisions: [] },
+    });
+    expect(plain.some((line) => line.startsWith("祖先の上で決まっていたこと"))).toBe(false);
+  });
+});
+

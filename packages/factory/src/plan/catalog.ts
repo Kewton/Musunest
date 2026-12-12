@@ -273,6 +273,84 @@ export interface CatalogTarget {
 }
 
 /**
+ * 事項の行があるかを引くための、要件 ID と観点 ID の組（Issue #1021）。**素のデータだけ**である。
+ */
+export interface CatalogRowRef {
+  readonly requirementId: string;
+  readonly facetId: string;
+}
+
+/**
+ * 既定を当てる前に系統の祖先を見る判定の入力（Issue #1021）。**素のデータだけ**を受ける。
+ *
+ * `lineage` は系統の要件 ID の並びで、**親を先頭に近い順**（要件自身は含めない）。`statuses` は初回と
+ * 差分の目録が点検した判定の控え、`rows` は「その要件 × 観点に事項の行があるか」の集合である。
+ */
+export interface AncestorDefaultInput {
+  readonly requirementId: string;
+  readonly facetId: string;
+  /** 系統の要件 ID（親を先頭に近い順。要件自身は含めない） */
+  readonly lineage: readonly string[];
+  /** 要件 × 観点の判定の控え（初回と差分の両方。Issue #1021） */
+  readonly statuses: readonly InheritFacetCatalogTarget[];
+  /** その要件 × 観点に事項の行があるかの集合 */
+  readonly rows: readonly CatalogRowRef[];
+}
+
+/**
+ * 系統の祖先を見た結果（Issue #1021）。`suppress` は既定を当てない（`ancestorRequirementId` が根拠の
+ * 祖先）、`stopped-unknown` は「判定不明」で止めて今までどおり既定を当てる（`stoppedUnknown` が 1）、
+ * `none` は規則を働かせない。
+ */
+export interface AncestorDefaultOutcome {
+  readonly verdict: "suppress" | "stopped-unknown" | "none";
+  /** 既定を当てない根拠の祖先の要件 ID（`suppress` のときだけ） */
+  readonly ancestorRequirementId?: string;
+  /** 判定不明で止めた数（`stopped-unknown` のとき 1、それ以外は 0） */
+  readonly stoppedUnknown: number;
+}
+
+/**
+ * 近い要件から系統をたどり、既定を当てる前に祖先の判定を見る（**純粋な関数**。Issue #1021）。同じ入力から
+ * 同じ結果になる。規則は次の順で決まる。
+ *
+ *   - その観点の事項の行がある → 止める（規則は働かない。近い方が勝つ）
+ *   - 行が無く、判定が「決まっている」 → **既定を当てない**（その祖先の要件 ID を返す）
+ *   - 行が無く、判定が「判定不明」 → 止める（規則は働かない。止めた数を 1 にする）
+ *   - 行が無く、判定が「開いている」 → 止める（規則は働かない）
+ *   - 行が無く、判定が「当てはまらない」か点検していない → 1 つ上へ進む
+ *   - 系統の終わり・循環 → 規則は働かない
+ */
+export function ancestorDefaultOutcome(input: AncestorDefaultInput): AncestorDefaultOutcome {
+  const statusByKey = new Map<string, CatalogTargetStatus>();
+  for (const row of input.statuses) {
+    statusByKey.set(ancestorDefaultKeyOf(row.requirementId, row.facetId), row.status);
+  }
+  const rowKeys = new Set(input.rows.map((row) => ancestorDefaultKeyOf(row.requirementId, row.facetId)));
+  // 辿り始めの要件と既に通った要件は 2 度見ない（循環で止まる）
+  const seen = new Set<string>([input.requirementId]);
+  for (const requirementId of input.lineage) {
+    if (seen.has(requirementId)) return { verdict: "none", stoppedUnknown: 0 };
+    seen.add(requirementId);
+    const key = ancestorDefaultKeyOf(requirementId, input.facetId);
+    if (rowKeys.has(key)) return { verdict: "none", stoppedUnknown: 0 };
+    const status = statusByKey.get(key);
+    if (status === "決まっている") {
+      return { verdict: "suppress", ancestorRequirementId: requirementId, stoppedUnknown: 0 };
+    }
+    if (status === "判定不明") return { verdict: "stopped-unknown", stoppedUnknown: 1 };
+    if (status === "開いている") return { verdict: "none", stoppedUnknown: 0 };
+    // 「当てはまらない」か点検していない → 1 つ上へ
+  }
+  return { verdict: "none", stoppedUnknown: 0 };
+}
+
+/** 要件 × 観点の鍵（`\u0000` は ID に現れない区切り。Issue #1021） */
+function ancestorDefaultKeyOf(requirementId: string, facetId: string): string {
+  return `${requirementId}\u0000${facetId}`;
+}
+
+/**
  * 目録が点検した対象 1 つの、判定の生の値（Issue #1007）。**判定が得られなかった値は `null`** で、値 0 と
  * 区別する。洗い出しへ渡す `reviewed`（`CatalogTarget`）とは**別の並び**にする——`reviewed` は要求の
  * 材料として LLM へ送るので、欄を足すと要求のバイト列が変わる。
