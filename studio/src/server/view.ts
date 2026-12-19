@@ -231,6 +231,13 @@ const buildConfirmation = (confirmation: RunnerConfirmation): ApiConfirmation =>
     alternative: assertUserWording("confirmation.limitations.alternative", entry.alternative),
   })),
   decided: confirmation.decided.map((text) => assertUserWording("confirmation.decided", text)),
+  ...(confirmation.fromEarlier === undefined
+    ? {}
+    : {
+        fromEarlier: confirmation.fromEarlier.map((text) =>
+          assertUserWording("confirmation.fromEarlier", text),
+        ),
+      }),
 });
 
 const buildResult = (result: RunnerResult): ApiResult => ({

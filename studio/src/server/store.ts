@@ -122,6 +122,7 @@ const isConfirmation = (value: unknown): value is RunnerConfirmation => {
   if (!isRecord(diff) || !isStringArray(diff.added) || !isStringArray(diff.changed) || !isStringArray(diff.removed)) {
     return false;
   }
+  if (value.fromEarlier !== undefined && !isStringArray(value.fromEarlier)) return false;
   if (!Array.isArray(value.limitations)) return false;
   return value.limitations.every(
     (entry) => isRecord(entry) && typeof entry.what === "string" && typeof entry.alternative === "string",

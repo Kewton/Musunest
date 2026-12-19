@@ -65,6 +65,38 @@ describe("ConfirmPage", () => {
     expect(within(decided).getByText("画面の名前は「一覧」にする")).toBeTruthy();
   });
 
+  it("前に決まっていたことから決めたことを出す（Issue #1036）", () => {
+    const line = "「件数を合計できる」の対象にする期間: 「タスクを記録できる」で決まっているとおり";
+    render(
+      <ConfirmPage
+        job={{
+          ...jobOf(),
+          confirmation: { ...jobOf().confirmation!, fromEarlier: [line] },
+        }}
+        onConfirm={() => {}}
+      />,
+    );
+    const fromEarlier = screen.getByRole("region", { name: "前に決まっていたことから決めたこと" });
+    expect(within(fromEarlier).getByText(line)).toBeTruthy();
+  });
+
+  it("前に決まっていたことから決めたことが無いか空なら、欄を出さない（Issue #1036）", () => {
+    const { unmount } = render(<ConfirmPage job={jobOf()} onConfirm={() => {}} />);
+    expect(screen.queryByRole("region", { name: "前に決まっていたことから決めたこと" })).toBeNull();
+    unmount();
+
+    render(
+      <ConfirmPage
+        job={{
+          ...jobOf(),
+          confirmation: { ...jobOf().confirmation!, fromEarlier: [] },
+        }}
+        onConfirm={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("region", { name: "前に決まっていたことから決めたこと" })).toBeNull();
+  });
+
   it("要求の並びを出す", () => {
     render(<ConfirmPage job={jobOf()} onConfirm={() => {}} />);
     const requirements = screen.getByRole("region", { name: "つくるもの" });
