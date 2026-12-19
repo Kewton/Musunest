@@ -127,6 +127,19 @@ export function ConfirmPage({
         )}
       </section>
 
+      {confirmation.fromEarlier === undefined || confirmation.fromEarlier.length === 0 ? null : (
+        <section className="block" aria-labelledby="confirm-from-earlier">
+          <h3 className="block__title" id="confirm-from-earlier">
+            前に決まっていたことから決めたこと
+          </h3>
+          <ul className="block__list">
+            {confirmation.fromEarlier.map((entry) => (
+              <li key={entry}>{entry}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {error === null ? null : (
         <p className="page__warning" role="alert">
           {error}

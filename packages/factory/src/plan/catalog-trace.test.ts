@@ -81,6 +81,25 @@ function closure(
   };
 }
 
+/** 主の行と `alsoCloses` の行を明示して、答え 1 つぶんの閉じた記録を組む（Issue #1035） */
+function closureWithRows(
+  answerId: string,
+  rows: readonly { readonly requirementId: string | null; readonly how?: "main" | "also" }[],
+): PlanAnswerClosure {
+  return {
+    answerId,
+    questionId: `Q:${answerId}`,
+    revision: 1,
+    answerRequirementId: `R:${answerId}`,
+    closed: rows.map((row, index) => ({
+      issueId: `OI:${answerId}:${index}`,
+      how: row.how ?? "main",
+      requirementId: row.requirementId,
+      facetId: null,
+    })),
+  };
+}
+
 describe("目録の行（Issue #1007）", () => {
   it("初回の行が「点検した要件の数 × 観点の数」だけあり、門・当てはまる・決まっているの値と状態が偽の判定の答えと等しく、欠けた答えは null で 0 と区別される", async () => {
     const judge = judgeWith({
@@ -333,5 +352,131 @@ describe("答え由来の要件の系統の行（Issue #1007）", () => {
         depth: 2,
       },
     ]);
+  });
+});
+
+// ── Issue #1035：主の事項に要件が無いとき、alsoCloses の要件が 1 つに定まれば系統の親にする ──────
+describe("主の事項に要件が無いとき、alsoCloses の要件が 1 つに定まれば系統の親にする（Issue #1035）", () => {
+  it("主の要件が null で、also の要件が 1 つなら、その要件を親にして根と深さ 1 を組む", () => {
+    const closures = [
+      closureWithRows("A:Q1-1", [{ requirementId: null }, { requirementId: "R-1", how: "also" }]),
+    ];
+    expect(
+      buildAnswerLineageRow({ answerId: "A:Q1-1", requirementId: "R:A:Q1-1", answerClosures: closures }),
+    ).toEqual({
+      answerId: "A:Q1-1",
+      requirementId: "R:A:Q1-1",
+      parentRequirementId: "R-1",
+      rootRequirementId: "R-1",
+      depth: 1,
+    });
+  });
+
+  it("also が 2 つの別の要件なら、親も根も null・深さ 0（決めない）", () => {
+    const closures = [
+      closureWithRows("A:Q1-1", [
+        { requirementId: null },
+        { requirementId: "R-1", how: "also" },
+        { requirementId: "R-2", how: "also" },
+      ]),
+    ];
+    expect(
+      buildAnswerLineageRow({ answerId: "A:Q1-1", requirementId: "R:A:Q1-1", answerClosures: closures }),
+    ).toEqual({
+      answerId: "A:Q1-1",
+      requirementId: "R:A:Q1-1",
+      parentRequirementId: null,
+      rootRequirementId: null,
+      depth: 0,
+    });
+  });
+
+  it("also の行に同じ要件が重複しても、null を除いた集合が 1 つなら、その要件を親にする", () => {
+    // 主の行は要件を持たず、also の行の要件は [null, R-1, R-1]（重複。null を除くと R-1 だけ）
+    const closures = [
+      closureWithRows("A:Q1-1", [
+        { requirementId: null },
+        { requirementId: null, how: "also" },
+        { requirementId: "R-1", how: "also" },
+        { requirementId: "R-1", how: "also" },
+      ]),
+    ];
+    expect(
+      buildAnswerLineageRow({ answerId: "A:Q1-1", requirementId: "R:A:Q1-1", answerClosures: closures }),
+    ).toMatchObject({ parentRequirementId: "R-1", rootRequirementId: "R-1", depth: 1 });
+  });
+
+  it("also の行に null が複数あっても、null を除いた集合が 1 つなら、その要件を親にする", () => {
+    // 主の行は要件を持たず、also の行の要件は [null, null, R-1]（null を除くと R-1 だけ）
+    const closures = [
+      closureWithRows("A:Q1-1", [
+        { requirementId: null },
+        { requirementId: null, how: "also" },
+        { requirementId: null, how: "also" },
+        { requirementId: "R-1", how: "also" },
+      ]),
+    ];
+    expect(
+      buildAnswerLineageRow({ answerId: "A:Q1-1", requirementId: "R:A:Q1-1", answerClosures: closures }),
+    ).toMatchObject({ parentRequirementId: "R-1", rootRequirementId: "R-1", depth: 1 });
+  });
+
+  it("also が無ければ、今までどおり親も根も null・深さ 0", () => {
+    expect(
+      buildAnswerLineageRow({
+        answerId: "A:Q1-1",
+        requirementId: "R:A:Q1-1",
+        answerClosures: [closure("A:Q1-1", null)],
+      }),
+    ).toEqual({
+      answerId: "A:Q1-1",
+      requirementId: "R:A:Q1-1",
+      parentRequirementId: null,
+      rootRequirementId: null,
+      depth: 0,
+    });
+  });
+
+  it("主の要件があり、also が別の要件なら、今までどおり主の要件を親にする", () => {
+    const closures = [
+      closureWithRows("A:Q1-1", [
+        { requirementId: "R-1" },
+        { requirementId: "R-2", how: "also" },
+      ]),
+    ];
+    expect(
+      buildAnswerLineageRow({ answerId: "A:Q1-1", requirementId: "R:A:Q1-1", answerClosures: closures }),
+    ).toMatchObject({ parentRequirementId: "R-1", rootRequirementId: "R-1", depth: 1 });
+  });
+
+  it("also の要件が答え由来なら、系統がその答えへ伸び、祖先の並びがその主の要件を指す", () => {
+    const closures = [
+      closureWithRows("A:Q1-1", [{ requirementId: null }, { requirementId: "R:Y", how: "also" }]),
+      closure("Y", "R-1"),
+    ];
+    expect(surfaceAnswerLineage("R:A:Q1-1", closures)).toEqual(["A:Q1-1", "Y"]);
+    expect(ancestorRequirementIdsOf("R:A:Q1-1", closures)).toEqual(["R-1"]);
+    // 系統の行も、also の答えの主の要件を親にして深さ 2 になる
+    expect(
+      buildAnswerLineageRow({ answerId: "A:Q1-1", requirementId: "R:A:Q1-1", answerClosures: closures }),
+    ).toMatchObject({ parentRequirementId: "R:Y", rootRequirementId: "R-1", depth: 2 });
+  });
+
+  it("子孫では、also から親を取った答えまで辿り、根はその also の要件・深さ 2 になる", () => {
+    const closures = [
+      // 子孫 D の主は R:X。X の主は要件を持たず、also が P（R-1）
+      closureWithRows("D", [{ requirementId: "R:X" }]),
+      closureWithRows("X", [{ requirementId: null }, { requirementId: "R-1", how: "also" }]),
+    ];
+    expect(
+      buildAnswerLineageRow({ answerId: "D", requirementId: "R:D", answerClosures: closures }),
+    ).toEqual({
+      answerId: "D",
+      requirementId: "R:D",
+      parentRequirementId: "R:X",
+      rootRequirementId: "R-1",
+      depth: 2,
+    });
+    expect(ancestorRequirementIdsOf("R:D", closures)).toEqual(["R-1"]);
   });
 });

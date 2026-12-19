@@ -96,6 +96,52 @@ describe("buildJobView の表示の言葉", () => {
     expect(() => buildJobView(job, 20_000)).toThrow(UserWordingError);
   });
 
+  it("前に決まっていたことから決めたことの欄が無い確認は、fromEarlier の鍵を持たない（Issue #1036）", () => {
+    const view = buildJobView(
+      makeJob({
+        state: "awaiting-confirm",
+        question: null,
+        confirmation: { ...DEFAULT_FAKE_CONFIRMATION },
+      }),
+      20_000,
+    );
+    expect(view.confirmation).not.toHaveProperty("fromEarlier");
+  });
+
+  it("前に決まっていたことから決めたことの欄がある確認は、各行をそのまま入れる（Issue #1036）", () => {
+    const view = buildJobView(
+      makeJob({
+        state: "awaiting-confirm",
+        question: null,
+        confirmation: {
+          ...DEFAULT_FAKE_CONFIRMATION,
+          fromEarlier: ["行 1", "行 2"],
+        },
+      }),
+      20_000,
+    );
+    expect(view.confirmation?.fromEarlier).toEqual(["行 1", "行 2"]);
+  });
+
+  it("前に決まっていたことから決めたことの行に宣言の用語が混ざったら例外にする（Issue #1036）", () => {
+    const job = makeJob({
+      state: "awaiting-confirm",
+      question: null,
+      confirmation: {
+        ...DEFAULT_FAKE_CONFIRMATION,
+        fromEarlier: ["entity で決まっているとおり"],
+      },
+    });
+    let caught: unknown;
+    try {
+      buildJobView(job, 20_000);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(UserWordingError);
+    expect((caught as UserWordingError).message).toContain("confirmation.fromEarlier");
+  });
+
   it("使った額と、差し戻しの理由を返す", () => {
     const view = buildJobView(
       makeJob({ state: "sent-back", spentUsd: 0.42, note: "仕様を決め直してください" }),

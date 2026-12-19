@@ -84,7 +84,7 @@ import { confirmQuestionName } from "./plan/confirm.js";
 import { freeTextQuestionName } from "./plan/answers.js";
 import type { PlanQuestion } from "./plan/questions.js";
 import type { PlanAnswerRequest, PlanResult } from "./plan/run-plan.js";
-import type { PlanRemaining } from "./plan/session.js";
+import type { PlanConfirmationView, PlanRemaining } from "./plan/session.js";
 import {
   SURFACE_RECHECK_NO_EVIDENCE,
   surfaceRecheckEvidenceQuestionName,
@@ -6409,7 +6409,13 @@ describe("差分点検が目録と洗い出しへ渡した入力を、別ファ�
 
 describe("既定を当てなかった件数と根拠の祖先を、該当するときだけ記録と trace に書く（Issue #1021）", () => {
   /** 根 R-1 → 子 R:A:Q1-1 → 孫 R:A:Q2-1 の走りを回し、実際に書いたファイルを読む */
-  async function runDefaultAncestor(): Promise<{ readonly result: PlanResult; readonly dir: string }> {
+  async function runDefaultAncestor(options: { readonly disableRule?: boolean } = {}): Promise<{
+    readonly result: PlanResult;
+    readonly dir: string;
+    readonly views: readonly PlanConfirmationView[];
+    readonly recording: ReturnType<typeof createRecordingClient>;
+    readonly logLines: readonly string[];
+  }> {
     const source = "タスクを記録する。件数を合計する。";
     const spanOf = (quote: string): { readonly start: number; readonly end: number } => {
       const start = source.indexOf(quote);
@@ -6448,7 +6454,7 @@ describe("既定を当てなかった件数と根拠の祖先を、該当する�
       ...catalogAnswersWithNoApply(
         {
           // 根 R-1 はすべて「決まっている」・中間 R:A:Q1-1 は period を「当てはまらない」
-          "R-1": {},
+          "R-1": options.disableRule === true ? { noApply: ["period"] } : {},
           "R:A:Q1-1": { noApply: ["period"] },
           "R:A:Q2-1": { unspec: ["period"] },
           "R:A:Q3-1": {},
@@ -6457,8 +6463,24 @@ describe("既定を当てなかった件数と根拠の祖先を、該当する�
       ),
       ...coverAnswers(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
     });
-    const dir = `${directory}/default-ancestor-1021`;
-    const planSpy = vi.spyOn(planRunModule, "runPlan");
+    const dir = options.disableRule === true
+      ? `${directory}/default-ancestor-1021-disabled`
+      : `${directory}/default-ancestor-1021`;
+    const views: PlanConfirmationView[] = [];
+    const logLines: string[] = [];
+    const originalRunPlan = planRunModule.runPlan;
+    const planSpy = vi.spyOn(planRunModule, "runPlan").mockImplementation((input) =>
+      originalRunPlan({
+        ...input,
+        responder: {
+          ...input.responder,
+          confirm: (view: PlanConfirmationView) => {
+            views.push(view);
+            return input.responder.confirm(view);
+          },
+        },
+      }),
+    );
     await runCli({
       argv: ["--", "request.txt", "--out", dir, "--plan", "--answers", "answers.json"],
       env: { [API_KEY_ENV]: "sk-FAKE" },
@@ -6473,11 +6495,13 @@ describe("既定を当てなかった件数と根拠の祖先を、該当する�
       makeClient: () => recording.client,
       makeLlmJudge: () => judge,
       now: () => 0,
-      log: () => {},
+      log: (line) => {
+        logLines.push(line);
+      },
     });
     const result = await (planSpy.mock.results[planSpy.mock.results.length - 1]?.value as Promise<PlanResult>);
     planSpy.mockRestore();
-    return { result, dir };
+    return { result, dir, views, recording, logLines };
   }
 
   it("当てなかった件数を実際に書いた plan-record に出し、目録の行に根拠の祖先を出し、当たらなかった行には出さない", async () => {
@@ -6546,6 +6570,53 @@ describe("既定を当てなかった件数と根拠の祖先を、該当する�
       plan: { ...view.plan, decisions: [] },
     });
     expect(plain.some((line) => line.startsWith("祖先の上で決まっていたこと"))).toBe(false);
+  });
+
+  it("確認の画面の view に、D:ancestor で閉じた事項を別の欄で渡す（Issue #1036）", async () => {
+    const { result, views } = await runDefaultAncestor();
+    expect(result.kind).toBe("confirmed");
+    const view = views[views.length - 1];
+    expect(view).toBeDefined();
+    const closures = view?.ancestorClosures;
+    expect(closures).toHaveLength(1);
+    expect(closures?.[0]).toEqual({
+      decisionId: "D:ancestor:OI:catalog:R:A:Q2-1:period",
+      requirementId: "R:A:Q2-1",
+      facetId: "period",
+      ancestorRequirementId: "R-1",
+    });
+    const ancestorDecisionCount =
+      view?.plan.decisions.filter((decision) => decision.id.startsWith("D:ancestor:")).length ?? 0;
+    expect(closures?.length).toBe(ancestorDecisionCount);
+    expect(ancestorDecisionCount).toBe(1);
+  });
+
+  it("規則が働かない走りの view は、ancestorClosures の欄を持たない（Issue #1036）", async () => {
+    const { result, views } = await runDefaultAncestor({ disableRule: true });
+    expect(result.kind).toBe("confirmed");
+    const view = views[views.length - 1];
+    expect(view).toBeDefined();
+    expect(view).not.toHaveProperty("ancestorClosures");
+    const ancestorDecisionCount =
+      view?.plan.decisions.filter((decision) => decision.id.startsWith("D:ancestor:")).length ?? 0;
+    expect(ancestorDecisionCount).toBe(0);
+  });
+
+  it("規則が働いた走りの要求・記録・trace・確認の本文のバイト列を固定する（Issue #1036）", async () => {
+    const { recording, dir, logLines } = await runDefaultAncestor();
+    const requests = await sha256Hex(JSON.stringify({ structured: recording.structured, tools: recording.tools }));
+    const planRecord = await sha256Hex(await fs.readFile(`${dir}/${PLAN_CLI_RECORD_FILE}`, "utf8"));
+    const trace = await sha256Hex(await fs.readFile(`${dir}/${PLAN_CATALOG_TRACE_FILE}`, "utf8"));
+    const start = logLines.indexOf("この仕様で作ります。");
+    const end = logLines.indexOf(AUTO_BUILD_LINE, start);
+    const bodyLines = start < 0 ? [] : logLines.slice(start, end < 0 ? undefined : end);
+    const confirmationBody = await sha256Hex(bodyLines.join("\n"));
+    expect({ requests, planRecord, trace, confirmationBody }).toEqual({
+      requests: "74b94d6ee95e8591f4561be36773baebb7fd817766d64c4dd1bf1445a2448b83",
+      planRecord: "8626a4aee7947c5953e3b364684256eb3e1ef47957a7a1678991402628e469cf",
+      trace: "50e50b0570f89c4ab624181614e2ff89920a3b1dd8e0bd7ae7a79cb2028891dd",
+      confirmationBody: "14fa15dc7604d0b7ab633508ccc968c38ee835fbce7c2b0df1bb655d2471fc3e",
+    });
   });
 });
 
