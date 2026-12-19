@@ -101,6 +101,7 @@ import { alsoClosesOf, assignQuestionIds, runQuestions, type PlanQuestion, type 
 import {
   nextPlanStep,
   remainingPlanBudget,
+  type PlanConfirmationAncestorClosure,
   type PlanConfirmationView,
   type PlanRemaining,
   type PlanTurn,
@@ -3365,6 +3366,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     let followUpQuestions: readonly PlanQuestion[] = [];
     /** 既定で決めたこと（確認の画面が「既定で決めたこと」を出すための並び。Issue #408） */
     const defaultDecisions: PlanDecision[] = [];
+    /** 系統の祖先の文で閉じた事項（確認の画面に渡す並び。Issue #1036） */
+    const ancestorClosures: PlanConfirmationAncestorClosure[] = [];
 
     const planDraft = () => ({
       schema_version: PLAN_SPEC_SCHEMA_VERSION,
@@ -3385,6 +3388,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       unwritable: acceptedUnwritable,
       // 既定で決めたこと（ID の接頭辞では見分けない。下書きの並びから出す。Issue #408）
       closedByDefault: defaultDecisions.slice(),
+      // 系統の祖先の文で閉じた事項は、該当するときだけ欄を出す（Issue #1036）
+      ...(ancestorClosures.length === 0 ? {} : { ancestorClosures: ancestorClosures.slice() }),
     });
 
     /**
@@ -3534,6 +3539,12 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           decisions.push({ id: decisionId, subject: issue.text, value, reason });
           openIssues[index] = { ...issue, status: "resolved", resolution: { decision_id: decisionId, reason } };
           closedByAncestors.push({ issueId, facetId: facet.facetId, ancestorRequirementId: suppressedAncestor });
+          ancestorClosures.push({
+            decisionId,
+            requirementId: facet.requirementId,
+            facetId: facet.facetId,
+            ancestorRequirementId: suppressedAncestor,
+          });
           // 孫で B-1 が (d) として引き継げるよう、引き継ぎの表に足す（Issue #1032）
           inheritedFacetTable.set(issueId, {
             requirementId: facet.requirementId,

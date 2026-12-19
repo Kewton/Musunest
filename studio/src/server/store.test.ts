@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { DEFAULT_FAKE_QUESTION } from "./runner-fake.js";
+import { DEFAULT_FAKE_CONFIRMATION, DEFAULT_FAKE_QUESTION } from "./runner-fake.js";
 import { JobStore, type StoredJob } from "./store.js";
 
 let home: string;
@@ -127,6 +127,55 @@ describe("JobStore", () => {
     store.save(makeJob({ id: "broken" }));
     writeFileSync(join(store.directory, "broken", "job.json"), "{ not json", "utf8");
     expect(store.load("broken")).toBeNull();
+  });
+
+  it("前に決まっていたことから決めたことの欄を保存して読み戻す（Issue #1036）", () => {
+    store.save(
+      makeJob({
+        state: "awaiting-confirm",
+        question: null,
+        confirmation: {
+          ...DEFAULT_FAKE_CONFIRMATION,
+          fromEarlier: ["「件数を合計できる」の対象にする期間: 「タスクを記録できる」で決まっているとおり"],
+        },
+      }),
+    );
+
+    const loaded = store.load("job-1");
+    expect(loaded?.confirmation?.fromEarlier).toEqual([
+      "「件数を合計できる」の対象にする期間: 「タスクを記録できる」で決まっているとおり",
+    ]);
+  });
+
+  it("前に決まっていたことから決めたことの欄が文字列の並びでない保存は読まない（Issue #1036）", () => {
+    store.save(
+      makeJob({
+        state: "awaiting-confirm",
+        question: null,
+        confirmation: { ...DEFAULT_FAKE_CONFIRMATION, fromEarlier: ["行 1"] },
+      }),
+    );
+    const jobPath = join(store.directory, "job-1", "job.json");
+    const parsed = JSON.parse(readFileSync(jobPath, "utf8")) as Record<string, unknown>;
+    const confirmation = parsed["confirmation"] as Record<string, unknown>;
+    parsed["confirmation"] = { ...confirmation, fromEarlier: [1, 2] };
+    writeFileSync(jobPath, JSON.stringify(parsed), "utf8");
+
+    expect(store.load("job-1")).toBeNull();
+  });
+
+  it("欄の無い保存済みの確認は今までどおり読む（Issue #1036）", () => {
+    store.save(
+      makeJob({
+        state: "awaiting-confirm",
+        question: null,
+        confirmation: { ...DEFAULT_FAKE_CONFIRMATION },
+      }),
+    );
+
+    const loaded = store.load("job-1");
+    expect(loaded?.confirmation).toEqual(DEFAULT_FAKE_CONFIRMATION);
+    expect(loaded?.confirmation).not.toHaveProperty("fromEarlier");
   });
 
   it("記録はリポジトリの外（試験の一時ディレクトリ）に置かれる", () => {

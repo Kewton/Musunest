@@ -1,8 +1,9 @@
 // 確認の画面の変換（studio-s1.md §4.1・Issue #867 の目的・8）。
 //
-// 工場の `PlanConfirmationView`（下書きの仕様・差分・了承して除く部分・既定で決めたこと）を、画面の型
-// `RunnerConfirmation` へ写す。**表示用の欄には要件 ID・事項 ID・宣言の用語を出さない**——ID は引くための
-// 鍵にだけ使い、欄には文（利用者の言葉）を入れる。画面の型（runner.ts）は変えない。
+// 工場の `PlanConfirmationView`（下書きの仕様・差分・了承して除く部分・既定で決めたこと・前に決まっていた
+// ことから決めたこと）を、画面の型 `RunnerConfirmation` へ写す。**表示用の欄には要件 ID・事項 ID・宣言の
+// 用語を出さない**——ID は引くための鍵にだけ使い、欄には文（利用者の言葉）を入れる。画面の型（runner.ts）
+// は、前に決まっていたことから決めたことの欄（省略できる `fromEarlier`）を足した。
 import type {
   PlanAcceptedUnwritable,
   PlanChange,
@@ -10,7 +11,7 @@ import type {
   PlanPart,
   PlanRequirement,
 } from "@musunest/appspec-schema";
-import type { PlanConfirmationView } from "@musunest/factory";
+import { CATALOG_FACETS, type PlanConfirmationView } from "@musunest/factory";
 import type { RunnerConfirmation } from "./runner.js";
 
 /** 要件の ID から文を引く（無ければ undefined。ID を表示に使わない） */
@@ -77,8 +78,30 @@ function decidedText(decision: PlanDecision): string {
 }
 
 /**
+ * 系統の祖先の文で決まっていると判定して閉じた事項を、利用者の言葉の 1 行ずつにする（Issue #1036）。
+ * 観点の文は `CATALOG_FACETS` の `question`、要件の文は `view.plan.requirements` から ID で引く。
+ * 観点の文が引けない行は出さない。子の要件が引けないときは先頭の「子の要件」を省き、祖先の要件が
+ * 引けないときは ID を出さずに「前に決まっていたとおり」と書く。
+ */
+function ancestorClosureTexts(view: PlanConfirmationView): string[] {
+  const requirements = view.plan.requirements;
+  const texts: string[] = [];
+  for (const closure of view.ancestorClosures ?? []) {
+    const facet = CATALOG_FACETS.find((candidate) => candidate.id === closure.facetId);
+    if (facet === undefined) continue;
+    const child = requirementText(requirements, closure.requirementId);
+    const ancestor = requirementText(requirements, closure.ancestorRequirementId);
+    const prefix = child === undefined ? "" : `「${child}」の`;
+    const suffix = ancestor === undefined ? "前に決まっていたとおり" : `「${ancestor}」で決まっているとおり`;
+    texts.push(`${prefix}${facet.question}: ${suffix}`);
+  }
+  return texts;
+}
+
+/**
  * 確認の画面に出すものへ写す。**要件 ID・事項 ID・宣言の用語は表示用の欄に入れない**——要件は文だけ、
- * 差分は文だけ、書けないことは部分の文と代わりの案の文、既定で決めたことは事項と値だけである。
+ * 差分は文だけ、書けないことは部分の文と代わりの案の文、既定で決めたことは事項と値だけ、前に決まって
+ * いたことから決めたことも文だけである。
  */
 export function toRunnerConfirmation(view: PlanConfirmationView): RunnerConfirmation {
   const requirements = view.plan.requirements;
@@ -87,6 +110,7 @@ export function toRunnerConfirmation(view: PlanConfirmationView): RunnerConfirma
     const limitation = limitationOf(requirements, unwritable);
     if (limitation !== undefined) limitations.push(limitation);
   }
+  const fromEarlier = ancestorClosureTexts(view);
   return {
     requirements: requirements.map((requirement) => requirement.text),
     diff: {
@@ -96,5 +120,6 @@ export function toRunnerConfirmation(view: PlanConfirmationView): RunnerConfirma
     },
     limitations,
     decided: view.closedByDefault.map(decidedText),
+    ...(fromEarlier.length === 0 ? {} : { fromEarlier }),
   };
 }

@@ -16,6 +16,21 @@ import type { PlanQuestion } from "./questions.js";
 /** 確認の画面に出す仕様の下書き（確認前なので `confirmation` はまだ無い） */
 export type PlanDraft = Omit<ConfirmedPlan, "confirmation">;
 
+/**
+ * 確認の画面に出す、系統の祖先の文で決まっていると判定して閉じた事項 1 つ（Issue #1036）。
+ * 決定 ID・子の要件 ID・観点 ID・祖先の要件 ID を持ち、表示の文は工房が作る。
+ */
+export interface PlanConfirmationAncestorClosure {
+  /** 系統の祖先の文で閉じた決定の ID（`D:ancestor:<事項 ID>`） */
+  readonly decisionId: string;
+  /** 子の要件 ID */
+  readonly requirementId: string;
+  /** 当てないと決めた観点の ID */
+  readonly facetId: string;
+  /** 根拠の祖先の要件 ID */
+  readonly ancestorRequirementId: string;
+}
+
 /** 確認の画面に出すもの（04 §2。確定した仕様の案・元の依頼との差分・書けないことと代わりの案） */
 export interface PlanConfirmationView {
   readonly plan: PlanDraft;
@@ -28,6 +43,11 @@ export interface PlanConfirmationView {
    * **ID の接頭辞では見分けず、この並びから**「既定で決めたこと」を出す。
    */
   readonly closedByDefault: readonly PlanDecision[];
+  /**
+   * 系統の祖先の文で決まっていると判定して閉じた事項（該当があるときだけ欄を出す。Issue #1036）。
+   * `PlanResult.closedByAncestor` とは別の、確認の画面に渡す並びである。
+   */
+  readonly ancestorClosures?: readonly PlanConfirmationAncestorClosure[];
 }
 
 /** 1 往復（質問の束と、それへの答え） */

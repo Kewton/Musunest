@@ -1,7 +1,8 @@
-import type { ConfirmedPlan } from "@musunest/appspec-schema";
+import type { ConfirmedPlan, PlanRequirement } from "@musunest/appspec-schema";
 import type { PlanConfirmationView } from "@musunest/factory";
 import { describe, expect, it } from "vitest";
 import { toRunnerConfirmation } from "./confirm-view.js";
+import { declarationTermsIn } from "./view.js";
 
 const plan: Omit<ConfirmedPlan, "confirmation"> = {
   schema_version: "musunest.plan-spec/v1",
@@ -71,6 +72,55 @@ const view: PlanConfirmationView = {
   closedByDefault: plan.decisions,
 };
 
+const ancestorRequirements: readonly PlanRequirement[] = [
+  {
+    id: "R-1",
+    text: "タスクを記録できる",
+    kind: "existence",
+    origin: { input_id: "entity-source-1", quote: "タスクを記録する。" },
+    parts: [],
+  },
+  {
+    id: "R:A:Q1-1",
+    text: "件数を合計できる",
+    kind: "constraining",
+    origin: { input_id: "A-1", quote: "件数を合計する。" },
+    parts: [],
+  },
+  {
+    id: "R:A:Q1-2",
+    text: "記録の数を数える",
+    kind: "constraining",
+    origin: { input_id: "A-1", quote: "記録の数を数える。" },
+    parts: [],
+  },
+];
+
+const ancestorView: PlanConfirmationView = {
+  ...view,
+  plan: { ...plan, requirements: [...plan.requirements, ...ancestorRequirements] },
+};
+
+const PERIOD_LINE =
+  "「件数を合計できる」の対象にする期間（いつからいつまでか）: 「タスクを記録できる」で決まっているとおり";
+const AGGREGATION_LINE =
+  "「記録の数を数える」の何を数え、どう出すか（数える・合計する・平均するなど）: 「タスクを記録できる」で決まっているとおり";
+const ANCESTOR_MISSING_LINE =
+  "「件数を合計できる」の対象にする期間（いつからいつまでか）: 前に決まっていたとおり";
+const CHILD_MISSING_LINE =
+  "対象にする期間（いつからいつまでか）: 「タスクを記録できる」で決まっているとおり";
+const BOTH_MISSING_LINE = "対象にする期間（いつからいつまでか）: 前に決まっていたとおり";
+
+const MARKERS = [
+  "R-1",
+  "R:A:Q1-1",
+  "R:A:Q1-2",
+  "R-8",
+  "R-9",
+  "OI:catalog:R:A:Q1-1:period",
+  "D:ancestor:OI:catalog:R:A:Q1-1:period",
+];
+
 describe("確認の表示の変換", () => {
   it("要件・差分・書けないこと・既定で決めたことを文にする", () => {
     const confirmation = toRunnerConfirmation(view);
@@ -108,5 +158,118 @@ describe("確認の表示の変換", () => {
     ]) {
       expect(text).not.toContain(marker);
     }
+  });
+
+  it("前に決まっていたことから決めたことを、既定とは別の欄に文で出す（Issue #1036）", () => {
+    const confirmation = toRunnerConfirmation({
+      ...ancestorView,
+      ancestorClosures: [
+        {
+          decisionId: "D:ancestor:OI:catalog:R:A:Q1-1:period",
+          requirementId: "R:A:Q1-1",
+          facetId: "period",
+          ancestorRequirementId: "R-1",
+        },
+        {
+          decisionId: "D:ancestor:OI:catalog:R:A:Q1-2:aggregation",
+          requirementId: "R:A:Q1-2",
+          facetId: "aggregation",
+          ancestorRequirementId: "R-1",
+        },
+      ],
+    });
+    expect(confirmation.fromEarlier).toEqual([PERIOD_LINE, AGGREGATION_LINE]);
+    // decided の中身と並びは変わらない
+    expect(confirmation.decided).toEqual(["見出し: 記録"]);
+    const text = JSON.stringify(confirmation.fromEarlier);
+    for (const marker of MARKERS) expect(text).not.toContain(marker);
+    for (const line of confirmation.fromEarlier ?? []) {
+      expect(declarationTermsIn(line)).toEqual([]);
+    }
+  });
+
+  it("祖先の要件が引けないときは、ID を出さずに「前に決まっていたとおり」と書く（Issue #1036）", () => {
+    const confirmation = toRunnerConfirmation({
+      ...ancestorView,
+      ancestorClosures: [
+        {
+          decisionId: "D:ancestor:OI:catalog:R:A:Q1-1:period",
+          requirementId: "R:A:Q1-1",
+          facetId: "period",
+          ancestorRequirementId: "R-9",
+        },
+      ],
+    });
+    const text = JSON.stringify(confirmation.fromEarlier);
+    for (const marker of MARKERS) expect(text).not.toContain(marker);
+    expect(confirmation.fromEarlier).toEqual([ANCESTOR_MISSING_LINE]);
+    for (const line of confirmation.fromEarlier ?? []) {
+      expect(declarationTermsIn(line)).toEqual([]);
+    }
+  });
+
+  it("子の要件が引けないときは、先頭の「子の要件の文」を省く（Issue #1036）", () => {
+    const confirmation = toRunnerConfirmation({
+      ...ancestorView,
+      ancestorClosures: [
+        {
+          decisionId: "D:ancestor:OI:catalog:R:A:Q1-1:period",
+          requirementId: "R-8",
+          facetId: "period",
+          ancestorRequirementId: "R-1",
+        },
+      ],
+    });
+    const text = JSON.stringify(confirmation.fromEarlier);
+    for (const marker of MARKERS) expect(text).not.toContain(marker);
+    expect(confirmation.fromEarlier).toEqual([CHILD_MISSING_LINE]);
+    for (const line of confirmation.fromEarlier ?? []) {
+      expect(declarationTermsIn(line)).toEqual([]);
+    }
+  });
+
+  it("子と祖先の両方が引けないときは、観点の文と「前に決まっていたとおり」だけを書く（Issue #1036）", () => {
+    const confirmation = toRunnerConfirmation({
+      ...ancestorView,
+      ancestorClosures: [
+        {
+          decisionId: "D:ancestor:OI:catalog:R:A:Q1-1:period",
+          requirementId: "R-8",
+          facetId: "period",
+          ancestorRequirementId: "R-9",
+        },
+      ],
+    });
+    const text = JSON.stringify(confirmation.fromEarlier);
+    for (const marker of MARKERS) expect(text).not.toContain(marker);
+    expect(confirmation.fromEarlier).toEqual([BOTH_MISSING_LINE]);
+    for (const line of confirmation.fromEarlier ?? []) {
+      expect(declarationTermsIn(line)).toEqual([]);
+    }
+  });
+
+  it("観点の文が引けない行は出さない（Issue #1036）", () => {
+    const confirmation = toRunnerConfirmation({
+      ...ancestorView,
+      ancestorClosures: [
+        {
+          decisionId: "D:ancestor:OI:catalog:R:A:Q1-1:period",
+          requirementId: "R:A:Q1-1",
+          facetId: "period",
+          ancestorRequirementId: "R-1",
+        },
+        {
+          decisionId: "D:ancestor:OI:catalog:R:A:Q1-1:nonexistent",
+          requirementId: "R:A:Q1-1",
+          facetId: "nonexistent",
+          ancestorRequirementId: "R-1",
+        },
+      ],
+    });
+    expect(confirmation.fromEarlier).toEqual([PERIOD_LINE]);
+  });
+
+  it("ancestorClosures が無ければ fromEarlier の欄を持たない（Issue #1036）", () => {
+    expect(toRunnerConfirmation(view)).not.toHaveProperty("fromEarlier");
   });
 });

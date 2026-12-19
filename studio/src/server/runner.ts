@@ -155,6 +155,8 @@ export interface ApiConfirmation {
     readonly alternative: string;
   }[];
   readonly decided: readonly string[];
+  /** 前に決まっていたことから決めたこと（該当があるときだけ欄を出す。Issue #1036） */
+  readonly fromEarlier?: readonly string[];
 }
 
 /** 進み（段の表示名・経過秒・概算の額） */
@@ -284,6 +286,8 @@ export interface RunnerConfirmation {
     readonly alternative: string;
   }[];
   readonly decided: readonly string[];
+  /** 前に決まっていたことから決めたこと（該当があるときだけ欄を出す。Issue #1036） */
+  readonly fromEarlier?: readonly string[];
 }
 
 /** 進み（段の表示名・概算の額） */
