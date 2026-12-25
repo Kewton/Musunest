@@ -93,7 +93,10 @@ function ancestorClosureTexts(view: PlanConfirmationView): string[] {
     const ancestor = requirementText(requirements, closure.ancestorRequirementId);
     const prefix = child === undefined ? "" : `「${child}」の`;
     const suffix = ancestor === undefined ? "前に決まっていたとおり" : `「${ancestor}」で決まっているとおり`;
-    texts.push(`${prefix}${facet.question}: ${suffix}`);
+    // 前の答えの要件が X と違うときだけ、その文を添える（欄が無い行の文は変えない。Issue #1043）
+    const previousAnswer = requirementText(requirements, closure.answerRequirementId);
+    const answerSuffix = previousAnswer === undefined ? "" : `（前の答え: 「${previousAnswer}」）`;
+    texts.push(`${prefix}${facet.question}: ${suffix}${answerSuffix}`);
   }
   return texts;
 }

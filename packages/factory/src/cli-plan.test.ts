@@ -5476,7 +5476,8 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
   /**
    * 間の要件の判定で止まる**実経路**の走り（Review 指摘 7）。2 往復で、孫 R:A:Q2-1 が aggregation を開き、
    * 中間 R:A:Q1-1 が 1 往復目の差分の目録で aggregation を「決まっている」と判定されているので、
-   * 孫は引き継がず止まる。判定値は注入せず、偽の判定の実応答で走らせ、実際に書いたファイルを読む。
+   * 孫は引き継がず止まる。新しい規則（Issue #1043）が働き、孫の aggregation は D:ancestor で閉じる
+   * （3 往復目に問わない）。判定値は注入せず、偽の判定の実応答で走らせ、実際に書いたファイルを読む。
    */
   async function runStoppedInherit(): Promise<{ readonly result: PlanResult; readonly dir: string }> {
     const source = "タスクを記録する。件数を合計する。";
@@ -5503,9 +5504,6 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
       // 2 往復目：R:A:Q1-1 の counted-state に答える
       structured(inheritedQuestion("OI:catalog:R:A:Q1-1:counted-state")),
       structured(SURFACE_CLEAR),
-      // 3 往復目：孫の aggregation は止まって開いたままなので、問いを出して答える
-      structured(inheritedQuestion("OI:catalog:R:A:Q2-1:aggregation")),
-      structured(SURFACE_CLEAR),
       ...recordedRunFromPlan(),
     ]);
     const judge = createFakeJudge({
@@ -5514,8 +5512,7 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
       ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state"] }, ["R:A:Q1-1"]),
       // 孫 R:A:Q2-1 は aggregation を開く（中間で「決まっている」なので止まり、引き継がない）
       ...catalogUnspecifiedFor({ "R:A:Q2-1": ["aggregation"] }, ["R:A:Q2-1"]),
-      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
-      ...coverAnswers(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+      ...coverAnswers(["A:Q1-1", "A:Q2-1"]),
     });
     const dir = `${directory}/stopped-inherit-1016`;
     const planSpy = vi.spyOn(planRunModule, "runPlan");
@@ -5550,8 +5547,28 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
       readonly diff_reviews: readonly { readonly inherit: Record<string, unknown> }[];
     };
     expect(record.diff_reviews[1]?.inherit["stopped_at_intermediate"]).toBe(1);
-    // 孫 R:A:Q2-1 の aggregation は引き継がず（開いたまま or 問いで閉じる）——祖先引き継ぎの件数は 0
+    // 孫 R:A:Q2-1 の aggregation は引き継がず（新しい規則で D:ancestor で閉じる）——祖先引き継ぎの件数は 0
     expect(result.diffReviews[1]?.inherit.ancestorInherited).toBeUndefined();
+    // 新しい規則（Issue #1043）：孫の aggregation は D:ancestor で閉じ、記録に answer_id が出る
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: "OI:catalog:R:A:Q2-1:aggregation",
+        facetId: "aggregation",
+        ancestorRequirementId: "R:A:Q1-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+    const recordWithAncestor = record as unknown as {
+      readonly closed_by_ancestor?: readonly Record<string, unknown>[];
+    };
+    expect(recordWithAncestor.closed_by_ancestor).toEqual([
+      {
+        issue_id: "OI:catalog:R:A:Q2-1:aggregation",
+        facet_id: "aggregation",
+        ancestor_requirement_id: "R:A:Q1-1",
+        answer_id: "A:Q1-1",
+      },
+    ]);
   });
 
   /**
