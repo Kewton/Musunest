@@ -3,11 +3,24 @@
 // **偽物の LLM で回す。実 API は呼ばない。** ここで固定したいのは、コードが形・数・事項との対応・重複を
 // 確かめること。断るもの：選択肢が 1 つ・5 つ、推奨が無い、自由入力が無い、同じ事項への 2 問。
 import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { PLAN_CHOICES_MIN, AGENT_LIMITS, maxOutputTokensForEffort } from "../limits.js";
 import type { PlanOpenIssue } from "@musunest/appspec-schema";
+import { CallGateway } from "../call.js";
+import { JobBudget } from "../budget.js";
+import type {
+  LlmClient,
+  LlmStructuredRequest,
+  LlmStructuredResponse,
+  LlmToolResponse,
+  LlmUsage,
+} from "../llm.js";
+import { STAGE_ENVELOPE_ENTRIES } from "../schema-envelope.js";
 import { SAMPLE_DOCUMENTS, createRecordingClient, makeGateway } from "../stages/__tests__/prompt.js";
+import type { ShapeRejection, StageOutcome } from "../stages/prompt.js";
 import {
   QUESTIONS_RULES,
+  QUESTIONS_SCHEMA,
   QUESTIONS_SCHEMA_NAME,
   alsoClosesOf,
   checkQuestionCoverage,
@@ -19,6 +32,7 @@ import {
   trimQuestionsToRemaining,
   type PlanChoice,
   type PlanQuestion,
+  type PlanQuestionsOutput,
   type PlanRecommended,
   type PlanSourceClosure,
   type QuestionCoverageRejection,
@@ -59,6 +73,135 @@ function question(overrides: QuestionOverrides = {}, issueId = "OI-1"): PlanQues
     ...(allowFreeText === undefined ? {} : { allowFreeText }),
     ...(overrides.alsoCloses === undefined ? {} : { alsoCloses: overrides.alsoCloses }),
   };
+}
+
+// ── Issue #1044 の試験で使う道具（元の題材と抽象的な値を保つ）────────────────────
+
+const SUPPLEMENT_SOURCE = "タスクを記録する。件数を合計する。";
+const SUPPLEMENT_ISSUES: readonly PlanOpenIssue[] = [
+  { id: "OI-1", text: "重大な事項", critical: true, status: "open" },
+  { id: "OI-2", text: "重大でない事項 1", critical: false, status: "open" },
+  { id: "OI-3", text: "重大でない事項 2", critical: false, status: "open" },
+];
+
+interface QuestionsRunOptions {
+  readonly openIssues?: readonly PlanOpenIssue[];
+  readonly remaining?: number;
+  readonly onShapeRejected?: (rejection: ShapeRejection) => void;
+  readonly onCoverageRejected?: (rejection: QuestionCoverageRejection) => void;
+}
+
+interface QuestionsRun {
+  readonly outcome: StageOutcome<PlanQuestionsOutput>;
+  readonly recording: ReturnType<typeof createRecordingClient>;
+}
+
+/** 記録した応答の並びで P4 を 1 回呼ぶ */
+async function runQuestionsFor(
+  outputs: readonly unknown[],
+  options: QuestionsRunOptions = {},
+): Promise<QuestionsRun> {
+  const recording = createRecordingClient(
+    outputs.map((output) => ({ kind: "structured" as const, output, usage: undefined })),
+  );
+  const outcome = await runQuestions({
+    source: SUPPLEMENT_SOURCE,
+    openIssues: options.openIssues ?? SUPPLEMENT_ISSUES,
+    remaining: options.remaining ?? 4,
+    revision: 1,
+    documents: SAMPLE_DOCUMENTS,
+    gateway: makeGateway(recording.client, { maxAttempts: 1 }),
+    ...(options.onShapeRejected === undefined ? {} : { onShapeRejected: options.onShapeRejected }),
+    ...(options.onCoverageRejected === undefined ? {} : { onCoverageRejected: options.onCoverageRejected }),
+  });
+  return { outcome, recording };
+}
+
+interface ScriptedCall {
+  readonly output?: unknown;
+  readonly usage?: LlmUsage | undefined;
+  readonly failWith?: Error;
+  readonly after?: () => void;
+}
+
+/** 誤り・時計の進みを含めて応答を台本で返す偽物（要求は記録する） */
+function createScriptedClient(calls: readonly ScriptedCall[]): {
+  readonly client: LlmClient;
+  readonly structured: LlmStructuredRequest[];
+} {
+  const structured: LlmStructuredRequest[] = [];
+  let index = 0;
+  const client: LlmClient = {
+    async callStructured<T>(request: LlmStructuredRequest): Promise<LlmStructuredResponse<T>> {
+      structured.push(request);
+      const call = calls[index];
+      index += 1;
+      if (call === undefined) throw new Error("記録した応答が尽きました");
+      if (call.failWith !== undefined) throw call.failWith;
+      call.after?.();
+      return { output: call.output as T, usage: call.usage };
+    },
+    async callWithTools(): Promise<LlmToolResponse> {
+      throw new Error("道具付きの呼び出しは使わない");
+    },
+  };
+  return { client, structured };
+}
+
+/** 時計を差し込める共通の口（締切の試験用。単価は共通の試験の口と同じ） */
+function makeTimedGateway(client: LlmClient, deadline: number, now: () => number): CallGateway {
+  return new CallGateway({
+    client,
+    budget: new JobBudget(10),
+    rates: { inputPerToken: 0.000001, cachedInputPerToken: 0.0000005, outputPerToken: 0.000002 },
+    now,
+    deadline,
+    maxAttempts: 1,
+  });
+}
+
+const sha256 = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+/** 補わない走りの要求・結果・記録の指紋を測る（Issue #1044 の二点測定用） */
+async function measureQuestionsRun(
+  outputs: readonly unknown[],
+  options: QuestionsRunOptions = {},
+): Promise<{
+  readonly requests: string;
+  readonly outcome: string;
+  readonly shapeRejections: string;
+  readonly coverageRejections: string;
+}> {
+  const shapeRejections: ShapeRejection[] = [];
+  const coverageRejections: QuestionCoverageRejection[] = [];
+  const { outcome, recording } = await runQuestionsFor(outputs, {
+    ...options,
+    onShapeRejected: (rejection) => shapeRejections.push(rejection),
+    onCoverageRejected: (rejection) => coverageRejections.push(rejection),
+  });
+  return {
+    requests: sha256(recording.structured),
+    outcome: sha256(outcome),
+    shapeRejections: sha256(shapeRejections),
+    coverageRejections: sha256(coverageRejections),
+  };
+}
+
+/** 引用の誤りを含む、補う前の 2 回の応答（A1 の形） */
+function quoteQuoteMainOutputs(): readonly unknown[] {
+  return [
+    {
+      questions: [question({ id: "Q-1" }, "OI-1")],
+      closedBySource: [{ issueId: "OI-2", quote: "依頼文に無い", value: "記録する" }],
+    },
+    {
+      questions: [question({ id: "Q-1" }, "OI-1")],
+      closedBySource: [
+        { issueId: "OI-2", quote: "タスクを記録する", value: "記録する" },
+        { issueId: "OI-3", quote: "依頼文に無い", value: "合計する" },
+      ],
+    },
+  ];
 }
 
 describe("質問のコードの検査（04 §3 P4・§6 の 3）", () => {
@@ -902,5 +1045,520 @@ describe("Plan の停止の記録（網羅の中身。Issue #957）", () => {
     expect(attempts).toEqual([1, 2]);
     if (outcome.ok) return;
     expect(outcome.failure.kind).toBe("malformed");
+  });
+});
+
+// ── Issue #1044：引用の誤りで 2 回落ちたとき、取れなかった事項だけを質問に回す ──────────
+
+describe("引用の誤りで 2 回落ちたとき、取れなかった事項だけを質問に回す（Issue #1044）", () => {
+  it("引用 → 引用：引用の誤りを外して残し、覆われていない事項だけを質問に回して通る", async () => {
+    const { outcome, recording } = await runQuestionsFor([
+      ...quoteQuoteMainOutputs(),
+      { questions: [question({ id: "Q-1", text: "補った問い" }, "OI-3")] },
+    ]);
+    expect(outcome.ok).toBe(true);
+    expect(recording.structured).toHaveLength(3);
+    if (!outcome.ok) return;
+    expect(outcome.value.closedBySource).toEqual([
+      { issueId: "OI-2", quote: "タスクを記録する", value: "記録する" },
+    ]);
+    expect(outcome.value.questions).toEqual([
+      { ...question({ id: "Q-1" }, "OI-1"), alsoCloses: [] },
+      { ...question({ id: "Q1-1", text: "補った問い" }, "OI-3"), alsoCloses: [] },
+    ]);
+  });
+
+  it("引用 → 網羅：1 回目が引用・2 回目が網羅の誤りでも、引用の誤りを手掛かりに補って通る", async () => {
+    const { outcome, recording } = await runQuestionsFor([
+      {
+        questions: [question({ id: "Q-1" }, "OI-1")],
+        closedBySource: [{ issueId: "OI-3", quote: "依頼文に無い", value: "合計する" }],
+      },
+      { questions: [question({ id: "Q-1" }, "OI-1")] },
+      { questions: [question({ id: "Q-2", alsoCloses: ["OI-3"] }, "OI-2")] },
+    ]);
+    expect(outcome.ok).toBe(true);
+    expect(recording.structured).toHaveLength(3);
+    if (!outcome.ok) return;
+    expect(outcome.value.closedBySource).toEqual([]);
+    expect(outcome.value.questions).toEqual([
+      { ...question({ id: "Q-1" }, "OI-1"), alsoCloses: [] },
+      { ...question({ id: "Q1-1", alsoCloses: ["OI-3"] }, "OI-2") },
+    ]);
+  });
+
+  it("網羅 → 引用：1 回目が網羅・2 回目が引用の誤りでも、逐語の閉鎖を残して補って通る", async () => {
+    const { outcome, recording } = await runQuestionsFor([
+      { questions: [question({ id: "Q-1" }, "OI-1")] },
+      {
+        questions: [question({ id: "Q-1" }, "OI-1")],
+        closedBySource: [
+          { issueId: "OI-2", quote: "タスクを記録する", value: "記録する" },
+          { issueId: "OI-3", quote: "依頼文に無い", value: "合計する" },
+        ],
+      },
+      { questions: [question({ id: "Q-3" }, "OI-3")] },
+    ]);
+    expect(outcome.ok).toBe(true);
+    expect(recording.structured).toHaveLength(3);
+    if (!outcome.ok) return;
+    expect(outcome.value.closedBySource).toEqual([
+      { issueId: "OI-2", quote: "タスクを記録する", value: "記録する" },
+    ]);
+    expect(outcome.value.questions).toEqual([
+      { ...question({ id: "Q-1" }, "OI-1"), alsoCloses: [] },
+      { ...question({ id: "Q1-1" }, "OI-3"), alsoCloses: [] },
+    ]);
+  });
+
+  it("補う呼び出しの要求：未解決の事項は覆われていないものだけ、残りの問数は引いた数、schema は別名で依頼文で閉じる欄を持たず、rules は 2 要素を除いた並び", async () => {
+    const { outcome, recording } = await runQuestionsFor([
+      ...quoteQuoteMainOutputs(),
+      { questions: [question({ id: "Q-1", text: "補った問い" }, "OI-3")] },
+    ]);
+    expect(outcome.ok).toBe(true);
+    const first = recording.structured[0];
+    const supplement = recording.structured[2];
+    expect(first?.schemaName).toBe(QUESTIONS_SCHEMA_NAME);
+    expect(supplement?.schemaName).not.toBe(QUESTIONS_SCHEMA_NAME);
+    expect(supplement?.schemaName).toBe("plan-questions-supplement");
+    expect(STAGE_ENVELOPE_ENTRIES.every((entry) => entry.stage !== supplement?.schemaName)).toBe(true);
+    const schema = supplement?.schema as {
+      readonly required: readonly string[];
+      readonly properties: Record<string, unknown>;
+    };
+    expect(schema.required).toEqual(["questions"]);
+    expect(Object.keys(schema.properties)).toEqual(["questions"]);
+    expect(schema.properties).not.toHaveProperty("closedBySource");
+    expect(schema.properties["questions"]).toEqual(QUESTIONS_SCHEMA.properties.questions);
+    expect(supplement?.rules).toEqual(QUESTIONS_RULES.filter((rule) => !rule.includes("closedBySource")));
+    expect(supplement?.rules).toHaveLength(QUESTIONS_RULES.length - 2);
+    expect(supplement?.rules?.at(-1)).toContain("許可の表");
+    expect(supplement?.maxOutputTokens).toBe(maxOutputTokensForEffort("high", "questions"));
+    const input = supplement?.input ?? "";
+    expect(input.match(/<data name="[^"]+">/g)).toEqual([
+      '<data name="依頼文">',
+      '<data name="残りの問数">',
+      '<data name="未解決の事項">',
+    ]);
+    expect(input).toContain('<data name="残りの問数">\n3\n</data>');
+    expect(input).toContain('"id": "OI-3"');
+    expect(input).not.toContain("OI-1");
+    expect(input).not.toContain("OI-2");
+  });
+
+  it("補った問いの ID が残した問いと重なる応答でも、合わせた結果の ID は一意になる", async () => {
+    const { outcome } = await runQuestionsFor([
+      ...quoteQuoteMainOutputs(),
+      { questions: [question({ id: "Q-1", text: "補った問い" }, "OI-3")] },
+    ]);
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    const ids = outcome.value.questions.map((one) => one.id);
+    expect(ids).toEqual(["Q-1", "Q1-1"]);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("網羅 → 網羅：引用の誤りが無いので補う呼び出しを行わず、今の失敗のまま止まる", async () => {
+    const { outcome, recording } = await runQuestionsFor([
+      { questions: [question({ id: "Q-1" }, "OI-1")] },
+      { questions: [question({ id: "Q-1" }, "OI-1")] },
+    ]);
+    expect(recording.structured).toHaveLength(2);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    if (outcome.failure.kind !== "malformed") return;
+    expect(outcome.failure.attempts).toBe(2);
+    expect(outcome.failure.problems.map((problem) => problem.code)).toContain("question-coverage");
+  });
+
+  it("引用の誤りに存在しない事項が混ざる応答は、補わず今の失敗のまま止まる", async () => {
+    const { outcome, recording } = await runQuestionsFor([
+      { questions: [], closedBySource: [{ issueId: "OI-2", quote: "依頼文に無い", value: "記録する" }] },
+      {
+        questions: [question({ id: "Q-1" }, "OI-1"), question({ id: "Q-9" }, "OI-9")],
+        closedBySource: [{ issueId: "OI-2", quote: "依頼文に無い", value: "記録する" }],
+      },
+    ]);
+    expect(recording.structured).toHaveLength(2);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+  });
+
+  it("引用の誤りに選択肢の数の誤りが混ざる応答は、補わず今の失敗のまま止まる", async () => {
+    const { outcome, recording } = await runQuestionsFor([
+      { questions: [], closedBySource: [{ issueId: "OI-2", quote: "依頼文に無い", value: "記録する" }] },
+      {
+        questions: [question({ id: "Q-1", choices: choices("c1") }, "OI-1")],
+        closedBySource: [{ issueId: "OI-2", quote: "依頼文に無い", value: "記録する" }],
+      },
+    ]);
+    expect(recording.structured).toHaveLength(2);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+  });
+
+  it("残した問いで残りの問数を使い切っている応答は、補わず今の失敗のまま止まる", async () => {
+    const issues: readonly PlanOpenIssue[] = [
+      { id: "OI-1", text: "重大 1", critical: true, status: "open" },
+      { id: "OI-2", text: "重大 2", critical: true, status: "open" },
+      { id: "OI-3", text: "重大でない", critical: false, status: "open" },
+    ];
+    const { outcome, recording } = await runQuestionsFor(
+      [
+        { questions: [], closedBySource: [{ issueId: "OI-2", quote: "依頼文に無い", value: "記録する" }] },
+        {
+          questions: [question({ id: "Q-1" }, "OI-1"), question({ id: "Q-2" }, "OI-3")],
+          closedBySource: [{ issueId: "OI-2", quote: "依頼文に無い", value: "記録する" }],
+        },
+      ],
+      { openIssues: issues, remaining: 2 },
+    );
+    expect(recording.structured).toHaveLength(2);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+  });
+
+  it("引用の誤りを外すと覆われていない事項が 0 件になる応答は、補わず今の失敗のまま止まる", async () => {
+    const issues: readonly PlanOpenIssue[] = [
+      { id: "OI-1", text: "重大な事項", critical: true, status: "open" },
+    ];
+    const { outcome, recording } = await runQuestionsFor(
+      [
+        { questions: [], closedBySource: [{ issueId: "OI-1", quote: "依頼文に無い", value: "記録する" }] },
+        {
+          questions: [question({ id: "Q-1" }, "OI-1")],
+          closedBySource: [{ issueId: "OI-1", quote: "依頼文に無い", value: "記録する" }],
+        },
+      ],
+      { openIssues: issues, remaining: 4 },
+    );
+    expect(recording.structured).toHaveLength(2);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+  });
+
+  it("1 回目が引用の誤り、2 回目が adapter の形の誤りなら、補わず今の失敗のまま止まる", async () => {
+    const malformed = Object.assign(new Error("adapter の形の誤り"), { kind: "malformed" });
+    const scripted = createScriptedClient([
+      {
+        output: { questions: [], closedBySource: [{ issueId: "OI-2", quote: "依頼文に無い", value: "記録する" }] },
+        usage: undefined,
+      },
+      { failWith: malformed },
+    ]);
+    const outcome = await runQuestions({
+      source: SUPPLEMENT_SOURCE,
+      openIssues: [...SUPPLEMENT_ISSUES],
+      remaining: 4,
+      revision: 1,
+      documents: SAMPLE_DOCUMENTS,
+      gateway: makeGateway(scripted.client, { maxAttempts: 1 }),
+    });
+    expect(scripted.structured).toHaveLength(2);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    if (outcome.failure.kind !== "malformed") return;
+    expect(outcome.failure.attempts).toBe(1);
+    expect(outcome.failure.problems).toEqual([]);
+  });
+
+  it("補う呼び出しが検査に 2 回落ちたら補う前の失敗で止まり、落ちは番号 3・4 で 2 つの口へ届く", async () => {
+    const shapeRejections: ShapeRejection[] = [];
+    const coverageRejections: QuestionCoverageRejection[] = [];
+    const { outcome, recording } = await runQuestionsFor(
+      [...quoteQuoteMainOutputs(), { questions: [] }, { questions: [] }],
+      {
+        onShapeRejected: (rejection) => shapeRejections.push(rejection),
+        onCoverageRejected: (rejection) => coverageRejections.push(rejection),
+      },
+    );
+    expect(recording.structured).toHaveLength(4);
+    expect(outcome).toEqual({
+      ok: false,
+      failure: {
+        kind: "malformed",
+        attempts: 2,
+        problems: [
+          {
+            field: "closedBySource[1].quote",
+            code: "source-closure-quote",
+            message: "引用が依頼文にそのまま（逐語で）含まれていない",
+          },
+        ],
+      },
+    });
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([1, 2, 3, 4]);
+    expect(coverageRejections.map((rejection) => rejection.attempt)).toEqual([3, 4]);
+    expect(coverageRejections.map((rejection) => rejection.uncoveredIds)).toEqual([["OI-3"], ["OI-3"]]);
+  });
+
+  it("合わせた結果が検査に落ちたら補う前の失敗で止まり、合わせた結果の落ちを口へ渡さない", async () => {
+    const issues: readonly PlanOpenIssue[] = [
+      { id: "OI-C1", text: "重大 1", critical: true, status: "open" },
+      { id: "OI-C2", text: "重大 2", critical: true, status: "open" },
+      { id: "OI-C3", text: "重大 3", critical: true, status: "open" },
+      { id: "OI-C4", text: "重大 4", critical: true, status: "open" },
+      { id: "OI-N1", text: "重大でない 1", critical: false, status: "open" },
+      { id: "OI-N2", text: "重大でない 2", critical: false, status: "open" },
+      { id: "OI-N3", text: "重大でない 3", critical: false, status: "open" },
+    ];
+    const main = {
+      questions: [question({ id: "Q-1" }, "OI-C1"), question({ id: "Q-2" }, "OI-N1")],
+      closedBySource: [{ issueId: "OI-N2", quote: "依頼文に無い", value: "記録する" }],
+    };
+    const shapeRejections: ShapeRejection[] = [];
+    const coverageRejections: QuestionCoverageRejection[] = [];
+    const { outcome, recording } = await runQuestionsFor(
+      [main, main, { questions: [question({ id: "Q-3" }, "OI-C2")] }],
+      {
+        openIssues: issues,
+        remaining: 4,
+        onShapeRejected: (rejection) => shapeRejections.push(rejection),
+        onCoverageRejected: (rejection) => coverageRejections.push(rejection),
+      },
+    );
+    expect(recording.structured).toHaveLength(3);
+    expect(outcome).toEqual({
+      ok: false,
+      failure: {
+        kind: "malformed",
+        attempts: 2,
+        problems: [
+          {
+            field: "closedBySource[0].quote",
+            code: "source-closure-quote",
+            message: "引用が依頼文にそのまま（逐語で）含まれていない",
+          },
+        ],
+      },
+    });
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([1, 2]);
+    expect(coverageRejections).toEqual([]);
+  });
+
+  it("補う呼び出しが予算に触れたら、予算の停止で止まる", async () => {
+    const [first, second] = quoteQuoteMainOutputs();
+    const recording = createRecordingClient([
+      { kind: "structured", output: first, usage: undefined },
+      {
+        kind: "structured",
+        output: second,
+        usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 500_000_000, reasoningTokens: 0 },
+      },
+    ]);
+    const outcome = await runQuestions({
+      source: SUPPLEMENT_SOURCE,
+      openIssues: [...SUPPLEMENT_ISSUES],
+      remaining: 4,
+      revision: 1,
+      documents: SAMPLE_DOCUMENTS,
+      gateway: makeGateway(recording.client, { maxAttempts: 1, budgetUsd: 1 }),
+    });
+    expect(recording.structured).toHaveLength(2);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("budget");
+  });
+
+  it("補う呼び出しが締切に触れたら、締切の停止で止まる", async () => {
+    let nowMs = 0;
+    const [first, second] = quoteQuoteMainOutputs();
+    const scripted = createScriptedClient([
+      { output: first, usage: undefined },
+      {
+        output: second,
+        usage: undefined,
+        after: () => {
+          nowMs = 1000;
+        },
+      },
+    ]);
+    const outcome = await runQuestions({
+      source: SUPPLEMENT_SOURCE,
+      openIssues: [...SUPPLEMENT_ISSUES],
+      remaining: 4,
+      revision: 1,
+      documents: SAMPLE_DOCUMENTS,
+      gateway: makeTimedGateway(scripted.client, 1000, () => nowMs),
+    });
+    expect(scripted.structured).toHaveLength(2);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("deadline");
+  });
+
+  it("補う呼び出しの応答に依頼文で閉じる欄があれば、引用が逐語でも受理しない", async () => {
+    const shapeRejections: ShapeRejection[] = [];
+    const supplementWithClosed = {
+      questions: [question({ id: "Q-2" }, "OI-3")],
+      closedBySource: [{ issueId: "OI-3", quote: "件数を合計する", value: "合計する" }],
+    };
+    const { outcome, recording } = await runQuestionsFor(
+      [...quoteQuoteMainOutputs(), supplementWithClosed, supplementWithClosed],
+      { onShapeRejected: (rejection) => shapeRejections.push(rejection) },
+    );
+    expect(recording.structured).toHaveLength(4);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    if (outcome.failure.kind !== "malformed") return;
+    expect(outcome.failure.attempts).toBe(2);
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([1, 2, 3, 4]);
+    expect(shapeRejections[2]?.problems).toEqual([
+      {
+        field: "closedBySource",
+        code: "shape",
+        message: "補う呼び出しの応答は「依頼文で閉じる事項」の欄を持たない",
+      },
+    ]);
+  });
+
+  it("補う呼び出しの応答が渡した残りの問数を超えたら受理せず、切り捨てない", async () => {
+    const shapeRejections: ShapeRejection[] = [];
+    const tooMany = {
+      questions: [
+        question({ id: "Q-a" }, "OI-2"),
+        question({ id: "Q-b" }, "OI-2"),
+        question({ id: "Q-c" }, "OI-2"),
+      ],
+    };
+    const { outcome, recording } = await runQuestionsFor(
+      [
+        { questions: [], closedBySource: [{ issueId: "OI-2", quote: "依頼文に無い", value: "記録する" }] },
+        {
+          questions: [question({ id: "Q-1" }, "OI-1")],
+          closedBySource: [{ issueId: "OI-2", quote: "依頼文に無い", value: "記録する" }],
+        },
+        tooMany,
+        tooMany,
+      ],
+      { remaining: 3, onShapeRejected: (rejection) => shapeRejections.push(rejection) },
+    );
+    expect(recording.structured).toHaveLength(4);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    if (outcome.failure.kind !== "malformed") return;
+    expect(outcome.failure.attempts).toBe(2);
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([1, 2, 3, 4]);
+    expect(shapeRejections[2]?.problems.map((problem) => problem.code)).toContain("question-count");
+  });
+
+  it("補う呼び出しの応答が渡した事項の外を指すと、つながりの検査に落ちて補う前の失敗で止まる", async () => {
+    const shapeRejections: ShapeRejection[] = [];
+    const wrongIssue = { questions: [question({ id: "Q-2" }, "OI-1")] };
+    const { outcome, recording } = await runQuestionsFor(
+      [...quoteQuoteMainOutputs(), wrongIssue, wrongIssue],
+      { onShapeRejected: (rejection) => shapeRejections.push(rejection) },
+    );
+    expect(recording.structured).toHaveLength(4);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    if (outcome.failure.kind !== "malformed") return;
+    expect(outcome.failure.attempts).toBe(2);
+    expect(outcome.failure.problems.map((problem) => problem.code)).toEqual(["source-closure-quote"]);
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([1, 2, 3, 4]);
+    expect(shapeRejections[2]?.problems.map((problem) => problem.code)).toContain("issue-mapping");
+  });
+
+  it("補う呼び出しで adapter が形の誤りを返したら、補う前の失敗で止まる", async () => {
+    const [first, second] = quoteQuoteMainOutputs();
+    const scripted = createScriptedClient([
+      { output: first, usage: undefined },
+      { output: second, usage: undefined },
+      { failWith: Object.assign(new Error("adapter の形の誤り"), { kind: "malformed" }) },
+    ]);
+    const outcome = await runQuestions({
+      source: SUPPLEMENT_SOURCE,
+      openIssues: [...SUPPLEMENT_ISSUES],
+      remaining: 4,
+      revision: 1,
+      documents: SAMPLE_DOCUMENTS,
+      gateway: makeGateway(scripted.client, { maxAttempts: 1 }),
+    });
+    expect(scripted.structured).toHaveLength(3);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    if (outcome.failure.kind !== "malformed") return;
+    expect(outcome.failure.attempts).toBe(2);
+    expect(outcome.failure.problems.map((problem) => problem.code)).toEqual(["source-closure-quote"]);
+  });
+});
+
+// ── Issue #1044：補う条件に当たらない走りは、要求・結果・記録が変更前とバイト列で同じ ──
+
+describe("補う条件に当たらない走りは、要求の列・結果・記録が af21547 とバイト列で同じ（Issue #1044）", () => {
+  it("成功・引用→逐語・網羅→網羅・引用→引用（補わない）の 4 本の指紋が固定の値と等しい", async () => {
+    const single: readonly PlanOpenIssue[] = [
+      { id: "OI-1", text: "重大な事項", critical: true, status: "open" },
+    ];
+    const measured = {
+      success: await measureQuestionsRun(
+        [{ questions: [question({ id: "Q-1" }, "OI-1")] }],
+        { openIssues: single, remaining: 4 },
+      ),
+      quoteThenGood: await measureQuestionsRun(
+        [
+          {
+            questions: [],
+            closedBySource: [{ issueId: "OI-1", quote: "依頼文に無い", value: "記録する" }],
+          },
+          {
+            questions: [],
+            closedBySource: [{ issueId: "OI-1", quote: "タスクを記録する", value: "記録する" }],
+          },
+        ],
+        { openIssues: single, remaining: 4 },
+      ),
+      coverageTwice: await measureQuestionsRun([
+        { questions: [question({ id: "Q-1" }, "OI-1")] },
+        { questions: [question({ id: "Q-1" }, "OI-1")] },
+      ]),
+      quoteNoUncovered: await measureQuestionsRun(
+        [
+          { questions: [], closedBySource: [{ issueId: "OI-1", quote: "依頼文に無い", value: "記録する" }] },
+          {
+            questions: [question({ id: "Q-1" }, "OI-1")],
+            closedBySource: [{ issueId: "OI-1", quote: "依頼文に無い", value: "記録する" }],
+          },
+        ],
+        { openIssues: single, remaining: 4 },
+      ),
+    };
+    expect(measured).toEqual({
+      success: {
+        requests: "2947f3ca2cd428665d3e92ba12bb59a33486973ee280680ced8df5a2a3c2be16",
+        outcome: "2a3c78e4c11123201bb354e3784fdd23cd1e1ffc15787fe822562660b706da37",
+        shapeRejections: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        coverageRejections: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      },
+      quoteThenGood: {
+        requests: "51963c46e347139ce632b207bc99a858322292791b170a184fe21faecdfb6750",
+        outcome: "c22bac3308a4d41f4c93c4e670363ba463313283b9a645eaf2b808269aa9a634",
+        shapeRejections: "51bc644cf40956c4cd0d4b5b28e1b11b5f2cbb1d10d3ffc900b7bd217c5367c2",
+        coverageRejections: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      },
+      coverageTwice: {
+        requests: "caf7d718ff0acfccb83f0f2a06d071965a20de7f5316dea57da2683ba3d1e0ea",
+        outcome: "749b06e250aeec713e36c91f53d9a3a5c8293dcc790bfff754a4579829577412",
+        shapeRejections: "9184e3e1ea924045b2dc4027b736df3a37e3eb41b2e201e0b5f0d2a06d9f130f",
+        coverageRejections: "f951725f2a5b56f493422eeece1f13fb54e8402a9c0e7ec0efb7410f825c4793",
+      },
+      quoteNoUncovered: {
+        requests: "51963c46e347139ce632b207bc99a858322292791b170a184fe21faecdfb6750",
+        outcome: "a1bc82e68683a2db4276abcd6287c043d7cf67ed41d01742c4cdcd775fde3583",
+        shapeRejections: "fac8c24bda6132f80d049474da1a93fc38f2c9d18c5a0784cb81aff71f6c5c86",
+        coverageRejections: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      },
+    });
   });
 });

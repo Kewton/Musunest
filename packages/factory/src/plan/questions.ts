@@ -15,6 +15,7 @@ import type { CallGateway } from "../call.js";
 import type { PlanOpenIssue } from "@musunest/appspec-schema";
 import { AGENT_LIMITS, PLAN_CHOICES_MIN } from "../limits.js";
 import {
+  STEP_ATTEMPTS,
   buildStructuredRequest,
   callStructuredChecked,
   isRecord,
@@ -107,6 +108,31 @@ export const QUESTIONS_SCHEMA = {
       },
     },
   },
+} as const;
+
+/**
+ * 補う呼び出しの JSON Schema の名前（**封筒に載せない**。Issue #1044）。封筒に載る名前は adapter が
+ * 封筒の枝を送るので、補う呼び出しの派生の schema は別の名前で送る（Issue #483 と同じ作法）。
+ */
+export const QUESTIONS_SUPPLEMENT_SCHEMA_NAME = "plan-questions-supplement";
+
+/**
+ * 補う呼び出しに足す規則（Issue #1044）。`QUESTIONS_RULES` から `closedBySource` の語を含む
+ * 2 要素（10・11 番目）だけを除き、順はそのままにする。許可の表（12 番目）は残す。新しい文は足さない。
+ */
+export const QUESTIONS_SUPPLEMENT_RULES: readonly string[] = QUESTIONS_RULES.filter(
+  (rule) => !rule.includes("closedBySource"),
+);
+
+/**
+ * 補う呼び出しの JSON Schema（Issue #1044）。依頼文で閉じる欄（`closedBySource`）を持たない派生である。
+ * 質問の並びの形は `QUESTIONS_SCHEMA` と同じものを使う。
+ */
+export const QUESTIONS_SUPPLEMENT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["questions"],
+  properties: { questions: QUESTIONS_SCHEMA.properties.questions },
 } as const;
 
 /** 質問の選択肢 1 つ */
@@ -360,24 +386,14 @@ function checkClosedBySource(
 }
 
 /**
- * P4 の応答の形を確かめる。`revision` は、この問いを組み立てた仕様の版である（LLM には書かせず、コードが
- * 付ける）。`recommended` と `allowFreeText` は、無ければ形では断らない（意味の検査 `checkQuestionSet` が
- * 断る）。`alsoCloses` は無ければ空の配列にする。依頼文で閉じる事項（`closedBySource`）の引用は、依頼文に
- * そのまま含まれることを確かめる。
+ * 質問の並び（`questions` の配列）の形を確かめ、読める質問だけを返す。合わない箇所は `problems` へ足す。
+ * P4 の応答と、補う呼び出しの応答（質問だけを返す）で同じ検査を使う。
  */
-export function checkQuestionsOutput(
-  output: unknown,
+function checkQuestionItems(
+  raw: readonly unknown[],
   revision: number,
-  source: string,
-): ShapeCheck<PlanQuestionsOutput> {
-  if (!isRecord(output)) {
-    return { ok: false, problems: [{ field: "", code: "shape", message: "応答は写像（object）であること" }] };
-  }
-  const raw = output["questions"];
-  if (!Array.isArray(raw)) {
-    return { ok: false, problems: [{ field: "questions", code: "shape", message: "質問の並び（array）であること" }] };
-  }
-  const problems: Problem[] = [];
+  problems: Problem[],
+): readonly PlanQuestion[] {
   const questions: PlanQuestion[] = [];
   const seenIds = new Set<string>();
   raw.forEach((item, index) => {
@@ -450,11 +466,83 @@ export function checkQuestionsOutput(
       });
     }
   });
+  return questions;
+}
+
+/**
+ * P4 の応答の形を確かめる。`revision` は、この問いを組み立てた仕様の版である（LLM には書かせず、コードが
+ * 付ける）。`recommended` と `allowFreeText` は、無ければ形では断らない（意味の検査 `checkQuestionSet` が
+ * 断る）。`alsoCloses` は無ければ空の配列にする。依頼文で閉じる事項（`closedBySource`）の引用は、依頼文に
+ * そのまま含まれることを確かめる。
+ */
+export function checkQuestionsOutput(
+  output: unknown,
+  revision: number,
+  source: string,
+): ShapeCheck<PlanQuestionsOutput> {
+  if (!isRecord(output)) {
+    return { ok: false, problems: [{ field: "", code: "shape", message: "応答は写像（object）であること" }] };
+  }
+  const raw = output["questions"];
+  if (!Array.isArray(raw)) {
+    return { ok: false, problems: [{ field: "questions", code: "shape", message: "質問の並び（array）であること" }] };
+  }
+  const problems: Problem[] = [];
+  const questions = checkQuestionItems(raw, revision, problems);
   const closedBySource = checkClosedBySource(output["closedBySource"], source, problems);
   if (problems.length > 0) {
     return { ok: false, problems: problems.map((problem) => ({ ...problem, code: problem.code ?? "shape" })) };
   }
   return { ok: true, value: { questions, closedBySource: closedBySource ?? [] } };
+}
+
+/** 補う呼び出しの応答（質問だけを返す。依頼文で閉じる事項は持たない） */
+export interface PlanQuestionsSupplementOutput {
+  readonly questions: readonly PlanQuestion[];
+}
+
+/**
+ * 補う呼び出しの応答の形を確かめる（Issue #1044）。派生の schema の形——質問の並びだけを持ち、
+ * **依頼文で閉じる欄（`closedBySource`）があれば、中身によらず形の誤り**にする。渡した残りの問数を
+ * 超えたら形の誤りにし、切り捨てない（上限と実際の数を問題の文に載せる。事項 ID は埋めない）。
+ */
+export function checkQuestionsSupplementOutput(
+  output: unknown,
+  revision: number,
+  maxQuestions: number,
+): ShapeCheck<PlanQuestionsSupplementOutput> {
+  if (!isRecord(output)) {
+    return { ok: false, problems: [{ field: "", code: "shape", message: "応答は写像（object）であること" }] };
+  }
+  if (Object.prototype.hasOwnProperty.call(output, "closedBySource")) {
+    return {
+      ok: false,
+      problems: [
+        {
+          field: "closedBySource",
+          code: "shape",
+          message: "補う呼び出しの応答は「依頼文で閉じる事項」の欄を持たない",
+        },
+      ],
+    };
+  }
+  const raw = output["questions"];
+  if (!Array.isArray(raw)) {
+    return { ok: false, problems: [{ field: "questions", code: "shape", message: "質問の並び（array）であること" }] };
+  }
+  const problems: Problem[] = [];
+  const questions = checkQuestionItems(raw, revision, problems);
+  if (raw.length > maxQuestions) {
+    problems.push({
+      field: "questions",
+      code: "question-count",
+      message: `問数が上限を超えている（上限 ${maxQuestions}、実際 ${raw.length}）`,
+    });
+  }
+  if (problems.length > 0) {
+    return { ok: false, problems: problems.map((problem) => ({ ...problem, code: problem.code ?? "shape" })) };
+  }
+  return { ok: true, value: { questions } };
 }
 
 /**
@@ -649,7 +737,7 @@ export interface QuestionCoverageDetail {
 
 /** 網羅の検査が落ちた試行（試行の番号つき。Issue #957） */
 export interface QuestionCoverageRejection extends QuestionCoverageDetail {
-  /** この呼び出しでの試行（1 始まり。2 回まで） */
+  /** この呼び出しでの試行（1 始まり。最初の呼び出しは 1・2、補う呼び出しは 3・4。Issue #1044） */
   readonly attempt: number;
 }
 
@@ -845,6 +933,10 @@ export interface QuestionsInput {
  * 覆いの検査**（`checkQuestionCoverage`）を混ぜる——重なりや、足りるのに欠けた重大な事項があれば、
  * 1 回だけやり直す。問いが残りの問数を超えていれば、重大なものを残して切る
  * （`trimQuestionsToRemaining`）。そのうえで意味の検査（`checkQuestionSet`）に合わなければ `unmet` で断る。
+ *
+ * 2 回とも検査に落ち、その少なくとも 1 回に引用の誤りがあるときだけ、引用の誤った「依頼文で閉じる事項」を
+ * 外して残りを保ち、覆われていない事項だけを質問に回す呼び出しを 1 回足す（`trySupplementQuestions`。
+ * Issue #1044）。補う条件に当たらない走りは、要求・結果・記録が今までと同じである。
  */
 export async function runQuestions(input: QuestionsInput): Promise<StageOutcome<PlanQuestionsOutput>> {
   const openIssues = openIssuesForQuestions(input.openIssues);
@@ -864,22 +956,26 @@ export async function runQuestions(input: QuestionsInput): Promise<StageOutcome<
   // この呼び出しでの試行（1 始まり）。共通の口が `check` を呼ぶたびに 1 つ進む——網羅の中身を、落ちた
   // 試行の番号つきで残すために使う（Issue #957）。
   let attempt = 0;
+  // 検査に落ちた試行の生の応答と問題を、試行ごとに控える（補う条件の判定に使う。Issue #1044）。
+  const checkFailures: QuestionCheckFailure[] = [];
   const answer = await callStructuredChecked(input.gateway, {
     request,
     check: (output) => {
       attempt += 1;
       const shape = checkQuestionsOutput(output, input.revision, input.source);
-      if (!shape.ok) return shape;
+      if (!shape.ok) {
+        checkFailures.push({ output, problems: shape.problems });
+        return shape;
+      }
       const links = checkQuestionLinks(openIssueIds, shape.value.questions, shape.value.closedBySource);
       if (links.length > 0) {
-        return {
-          ok: false,
-          problems: links.map((problem) => ({
-            field: problem.path,
-            code: problem.code,
-            message: `${problem.code}: ${problem.message}`,
-          })),
-        };
+        const problems = links.map((problem) => ({
+          field: problem.path,
+          code: problem.code,
+          message: `${problem.code}: ${problem.message}`,
+        }));
+        checkFailures.push({ output, problems });
+        return { ok: false, problems };
       }
       const coverage = checkQuestionCoverage(
         openIssues,
@@ -894,6 +990,7 @@ export async function runQuestions(input: QuestionsInput): Promise<StageOutcome<
           attempt,
           ...questionCoverageDetail(openIssues, input.remaining, shape.value.questions, shape.value.closedBySource),
         });
+        checkFailures.push({ output, problems: coverage });
         return { ok: false, problems: coverage };
       }
       return {
@@ -907,7 +1004,10 @@ export async function runQuestions(input: QuestionsInput): Promise<StageOutcome<
     // 形に落ちた応答を、既存の口へそのまま渡す（Issue #957。口の有無で要求・回数・結果は変わらない）
     ...(input.onShapeRejected === undefined ? {} : { onShapeRejected: input.onShapeRejected }),
   });
-  if (!answer.ok) return answer;
+  if (!answer.ok) {
+    const supplemented = await trySupplementQuestions(input, openIssues, openIssueIds, answer, checkFailures);
+    return supplemented ?? answer;
+  }
   const problems = checkQuestionSet(
     openIssueIds,
     answer.value.questions,
@@ -927,4 +1027,175 @@ export async function runQuestions(input: QuestionsInput): Promise<StageOutcome<
     };
   }
   return answer;
+}
+
+/** 共通の口が `check` を呼んで落とした試行 1 つで控えるもの（Issue #1044） */
+interface QuestionCheckFailure {
+  readonly output: unknown;
+  readonly problems: readonly Problem[];
+}
+
+function isQuoteErrorCode(code: string | undefined): boolean {
+  return code === "source-closure-quote" || code === "source-closure-quote-whitespace";
+}
+
+/** 引用の誤りの「依頼文で閉じる事項」の添字（最後の応答から外すもの。問題の `field` に位置が入る） */
+function quoteErrorClosureIndices(problems: readonly Problem[]): ReadonlySet<number> {
+  const indices = new Set<number>();
+  for (const problem of problems) {
+    if (!isQuoteErrorCode(problem.code)) continue;
+    const match = /^closedBySource\[(\d+)\]/.exec(problem.field);
+    const index = match?.[1];
+    if (index !== undefined) indices.add(Number(index));
+  }
+  return indices;
+}
+
+/** 最後の応答から、引用の誤った「依頼文で閉じる事項」だけを外した写しを作る（元は変えない） */
+function stripQuoteErroredClosures(rawOutput: unknown, indices: ReadonlySet<number>): unknown {
+  if (indices.size === 0) return rawOutput;
+  if (!isRecord(rawOutput)) return rawOutput;
+  const closures = rawOutput["closedBySource"];
+  if (!Array.isArray(closures)) return rawOutput;
+  return {
+    ...rawOutput,
+    closedBySource: closures.filter((_closure, index) => !indices.has(index)),
+  };
+}
+
+/** 補った問いの ID を、残した問いと重ならない形に付け直す（`Q<版>-<n>` の空き番） */
+function reassignSupplementQuestionIds(
+  retained: readonly PlanQuestion[],
+  supplemented: readonly PlanQuestion[],
+  revision: number,
+): readonly PlanQuestion[] {
+  const used = new Set(retained.map((question) => question.id));
+  let next = 1;
+  return supplemented.map((question) => {
+    let id = questionIdForRevision(revision, next - 1);
+    while (used.has(id)) {
+      next += 1;
+      id = questionIdForRevision(revision, next - 1);
+    }
+    used.add(id);
+    next += 1;
+    return { ...question, id };
+  });
+}
+
+/**
+ * 補う条件がそろっていれば、覆われていない事項だけを質問に回す呼び出しを 1 回行い、合わせた結果を返す
+ * （Issue #1044）。条件に当たらないときは `undefined` を返し、呼ぶ側は補う前の結果をそのまま使う。
+ *
+ * 補う条件（全部そろったときだけ）：共通の口が段の検査を 2 回とも呼び 2 回とも落とした／その少なくとも
+ * 1 回に引用の誤りがある／最後の応答から引用の誤った「依頼文で閉じる事項」を外して検査し直すと形・
+ * つながり・集合に通る／残った問いの数が残りの問数より少ない／外した応答で覆われていない事項が 1 件以上
+ * ある。補う呼び出しの検査は形・つながり・問数・網羅で、落ちたら共通の口が 1 回だけやり直す。
+ */
+async function trySupplementQuestions(
+  input: QuestionsInput,
+  openIssues: readonly PlanOpenIssue[],
+  openIssueIds: readonly string[],
+  preFailure: StageOutcome<PlanQuestionsOutput>,
+  checkFailures: readonly QuestionCheckFailure[],
+): Promise<StageOutcome<PlanQuestionsOutput> | undefined> {
+  // 補う条件に当たらない走りは、要求・結果・記録を今までと同じにする（Issue #1044）
+  if (checkFailures.length !== 2) return undefined;
+  if (preFailure.ok || preFailure.failure.kind !== "malformed") return undefined;
+  if (!checkFailures.some((failure) => failure.problems.some((problem) => isQuoteErrorCode(problem.code)))) {
+    return undefined;
+  }
+  const lastFailure = checkFailures[1];
+  if (lastFailure === undefined) return undefined;
+
+  const stripped = stripQuoteErroredClosures(lastFailure.output, quoteErrorClosureIndices(lastFailure.problems));
+  const retainedShape = checkQuestionsOutput(stripped, input.revision, input.source);
+  if (!retainedShape.ok) return undefined;
+  const retainedQuestions = retainedShape.value.questions;
+  const retainedClosedBySource = retainedShape.value.closedBySource;
+  if (checkQuestionLinks(openIssueIds, retainedQuestions, retainedClosedBySource).length > 0) return undefined;
+  if (checkQuestionSet(openIssueIds, retainedQuestions).length > 0) return undefined;
+  if (retainedQuestions.length >= input.remaining) return undefined;
+
+  const coverage = questionCoverageDetail(openIssues, input.remaining, retainedQuestions, retainedClosedBySource);
+  if (coverage.uncoveredIds.length === 0) return undefined;
+  const uncoveredIds = coverage.uncoveredIds;
+  const uncoveredSet = new Set(uncoveredIds);
+  const uncoveredIssues = openIssues.filter((issue) => uncoveredSet.has(issue.id));
+  const supplementRemaining = input.remaining - retainedQuestions.length;
+
+  const supplementRequest = buildStructuredRequest({
+    rules: QUESTIONS_SUPPLEMENT_RULES,
+    documents: input.documents,
+    data: [
+      { name: "依頼文", text: input.source },
+      { name: "残りの問数", text: String(supplementRemaining) },
+      { name: "未解決の事項", text: serializeJson(uncoveredIssues) },
+    ],
+    schemaName: QUESTIONS_SUPPLEMENT_SCHEMA_NAME,
+    schema: QUESTIONS_SUPPLEMENT_SCHEMA,
+    maxOutputTokens: input.gateway.maxOutputTokens("questions"),
+  });
+
+  let supplementAttempt = 0;
+  const supplementOutcome = await callStructuredChecked(input.gateway, {
+    request: supplementRequest,
+    check: (output) => {
+      supplementAttempt += 1;
+      const shape = checkQuestionsSupplementOutput(output, input.revision, supplementRemaining);
+      if (!shape.ok) return shape;
+      const links = checkQuestionLinks(uncoveredIds, shape.value.questions, []);
+      if (links.length > 0) {
+        return {
+          ok: false,
+          problems: links.map((problem) => ({
+            field: problem.path,
+            code: problem.code,
+            message: `${problem.code}: ${problem.message}`,
+          })),
+        };
+      }
+      const supplementCoverage = checkQuestionCoverage(
+        uncoveredIssues,
+        supplementRemaining,
+        shape.value.questions,
+        [],
+      );
+      if (supplementCoverage.length > 0) {
+        input.onCoverageRejected?.({
+          attempt: STEP_ATTEMPTS + supplementAttempt,
+          ...questionCoverageDetail(uncoveredIssues, supplementRemaining, shape.value.questions, []),
+        });
+        return { ok: false, problems: supplementCoverage };
+      }
+      return { ok: true, value: { questions: shape.value.questions } };
+    },
+    // 補う呼び出しの検査の落ちは、試行の番号を 3 から付けて既存の口へ渡す（Issue #1044）
+    onShapeRejected: (rejection) => {
+      input.onShapeRejected?.({ ...rejection, attempt: STEP_ATTEMPTS + rejection.attempt });
+    },
+  });
+  if (!supplementOutcome.ok) {
+    // 検査に 2 回落ちた・adapter が形の誤りを返したときは、補う前の失敗で停止する
+    if (supplementOutcome.failure.kind === "malformed") return preFailure;
+    // 締切・予算・呼び出しの上限・通信で終わったときは、その失敗の種類で停止する
+    return supplementOutcome;
+  }
+
+  const supplementedQuestions = reassignSupplementQuestionIds(
+    retainedQuestions,
+    supplementOutcome.value.questions,
+    input.revision,
+  );
+  const combinedQuestions = [...retainedQuestions, ...supplementedQuestions];
+  // 合わせた結果に、元の残りの問数でつながり・網羅・集合の検査を掛ける（切り捨ては掛けない。Issue #1044）
+  if (checkQuestionLinks(openIssueIds, combinedQuestions, retainedClosedBySource).length > 0) return preFailure;
+  if (checkQuestionCoverage(openIssues, input.remaining, combinedQuestions, retainedClosedBySource).length > 0) {
+    return preFailure;
+  }
+  if (checkQuestionSet(openIssueIds, combinedQuestions).length > 0) return preFailure;
+  return {
+    ok: true,
+    value: { questions: combinedQuestions, closedBySource: retainedClosedBySource },
+  };
 }
