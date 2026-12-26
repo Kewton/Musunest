@@ -12211,6 +12211,17 @@ describe("系統の答えで重大な観点を閉じる（Issue #1043）", () =>
     );
     expect(flowRow!.closed.ancestor).toBeUndefined();
     expect(flowRow!.inheritedResolved).toBe(1);
+    // 目録の trace では、この規則で閉じた観点の扱いは `not-open` のまま（`inherited` にしない。Issue #1043）
+    const traceRow = result.catalogTrace?.catalog.find(
+      (row) => row.requirementId === "R:A:Q2-1" && row.facetId === "counted-state",
+    );
+    expect(traceRow).toBeDefined();
+    expect(traceRow?.disposition).toBe("not-open");
+    // trace の `inherited` の行数との差は、`answer_id` のある行の数と等しい（本文やること 3）
+    const inheritedTraceRows =
+      result.catalogTrace?.catalog.filter((row) => row.disposition === "inherited").length ?? 0;
+    const answerIdRows = (record.closed_by_ancestor ?? []).filter((row) => row.answer_id !== undefined).length;
+    expect(flowRow!.inheritedResolved - inheritedTraceRows).toBe(answerIdRows);
   });
 
   it("3 往復目の答えの後に開く形（m202g P9-r3）でも、問いを増やさず D:ancestor で閉じる", async () => {
