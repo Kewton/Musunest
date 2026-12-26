@@ -1492,6 +1492,60 @@ describe("引用の誤りで 2 回落ちたとき、取れなかった事項だ�
     expect(outcome.failure.attempts).toBe(2);
     expect(outcome.failure.problems.map((problem) => problem.code)).toEqual(["source-closure-quote"]);
   });
+
+  it("合わせた結果の選択肢の数が誤りなら、補う前の失敗で止まる", async () => {
+    const { outcome, recording } = await runQuestionsFor([
+      ...quoteQuoteMainOutputs(),
+      { questions: [question({ choices: choices("c1") }, "OI-3")] },
+    ]);
+    expect(recording.structured).toHaveLength(3);
+    expect(outcome).toEqual({
+      ok: false,
+      failure: {
+        kind: "malformed",
+        attempts: 2,
+        problems: [
+          {
+            field: "closedBySource[1].quote",
+            code: "source-closure-quote",
+            message: "引用が依頼文にそのまま（逐語で）含まれていない",
+          },
+        ],
+      },
+    });
+  });
+
+  it("残した問いが逐語で閉じた事項を一緒に閉じようとするなら、つながりの検査で補わず今の失敗のまま止まる", async () => {
+    const { outcome, recording } = await runQuestionsFor([
+      {
+        questions: [question({ id: "Q-1", alsoCloses: ["OI-2"] }, "OI-1")],
+        closedBySource: [{ issueId: "OI-3", quote: "依頼文に無い", value: "合計する" }],
+      },
+      {
+        questions: [question({ id: "Q-1", alsoCloses: ["OI-2"] }, "OI-1")],
+        closedBySource: [
+          { issueId: "OI-2", quote: "タスクを記録する", value: "記録する" },
+          { issueId: "OI-3", quote: "依頼文に無い", value: "合計する" },
+        ],
+      },
+      { questions: [question({ id: "Q-2" }, "OI-3")] },
+    ]);
+    expect(recording.structured).toHaveLength(2);
+    expect(outcome).toEqual({
+      ok: false,
+      failure: {
+        kind: "malformed",
+        attempts: 2,
+        problems: [
+          {
+            field: "closedBySource[1].quote",
+            code: "source-closure-quote",
+            message: "引用が依頼文にそのまま（逐語で）含まれていない",
+          },
+        ],
+      },
+    });
+  });
 });
 
 // ── Issue #1044：補う条件に当たらない走りは、要求・結果・記録が変更前とバイト列で同じ ──
