@@ -68,12 +68,15 @@ import {
   CATALOG_FACETS,
   INHERIT_FACET_KINDS,
   INHERIT_FACET_MISSES,
+  ancestorAnsweredOutcome,
   ancestorDefaultOutcome,
   catalogDefaultOf,
   catalogGateQuestionName,
   catalogOpenIssue,
   inheritFacetsForAnswer,
+  inheritedFacetAnswerOf,
   runCatalog,
+  type AncestorAnsweredRow,
   type CatalogRequirement,
   type CatalogResult,
   type CatalogRowRef,
@@ -82,6 +85,7 @@ import {
   type InheritFacetKind,
   type InheritFacetMainIssue,
   type InheritFacetMissKind,
+  type InheritFacetPrevious,
   type InheritedFacet,
   type UnspecifiedFacet,
 } from "./catalog.js";
@@ -494,6 +498,8 @@ export interface PlanAncestorClosure {
   readonly facetId: string;
   /** 根拠の祖先の要件 ID */
   readonly ancestorRequirementId: string;
+  /** この規則で閉じたときだけ、条件 3 の答えの ID を持つ（#1032 の行には足さない。Issue #1043） */
+  readonly answerId?: string;
 }
 
 /**
@@ -2328,10 +2334,10 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
   const answerDerivedRequirements: { id: string; text: string }[] = [];
   // 既定・依頼文で閉じた事項の、**実際に作った決定の ID**（引き継ぎの分類に使う。Issue #461）
   const closureDecisionIds = new Map<string, string>();
-  // それまでの引き継ぎの表（事項 ID → 要件 ID・観点 ID・決定 ID・値。Issue #461）
+  // それまでの引き継ぎの表（事項 ID → 要件 ID・観点 ID・決定 ID・値・根拠の答え。Issue #461・#1043）
   const inheritedFacetTable = new Map<
     string,
-    { requirementId: string; facetId: string; decisionId: string; value: string }
+    { requirementId: string; facetId: string; decisionId: string; value: string; answerId: string | null }
   >();
 
   // ── 開いている事項の行と、その出どころ・由来・衝突の記録（Issue #460・#464）────────────
@@ -3551,6 +3557,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
             facetId: facet.facetId,
             decisionId,
             value,
+            // D:ancestor の行は「答えではない」（値が答えの値ではなく、定めた文のため。Issue #1043）
+            answerId: null,
           });
           // 事項の流れに、系統の祖先の文で閉じた件数を数える（`total` に含める。Issue #1032）
           if (currentIssueFlow !== null) currentIssueFlow.closedAncestor += 1;
@@ -3779,7 +3787,15 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         },
       );
       // 答え由来の要件ごとの、系統の並び（親を先頭に近い順。Issue #1021）。既定を当てる前の確認に使う。
-      const answerRequirementLineage = new Map<string, readonly string[]>();
+      // 答えの ID と、その答えが閉じた要件の ID も添える（Issue #1043 の条件 4・5 に使う）。
+      const answerRequirementLineage = new Map<
+        string,
+        {
+          readonly lineage: readonly string[];
+          readonly answerId: string;
+          readonly closedRequirementIds: readonly string[];
+        }
+      >();
       for (const requirement of diff) {
         const change = requirement.change;
         if (change === undefined || change.kind !== "added") continue;
@@ -3811,10 +3827,11 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         // 定まらない（B-1 の #1016 と同じ理由）。**根拠の祖先を 1 つに選べない**ので、どの祖先の文を指す
         // 決定にするかを決められない——規則を働かせない（Issue #1032）。
         if (closedRequirementIds.length <= 1) {
-          answerRequirementLineage.set(
-            requirement.id,
-            parentRequirementId === null ? ancestors : [parentRequirementId, ...ancestors],
-          );
+          answerRequirementLineage.set(requirement.id, {
+            lineage: parentRequirementId === null ? ancestors : [parentRequirementId, ...ancestors],
+            answerId,
+            closedRequirementIds,
+          });
         }
         const result = inheritFacetsForAnswer({
           answerId,
@@ -3853,6 +3870,7 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
             facetId: entry.facetId,
             decisionId: entry.decisionId,
             value: entry.value,
+            answerId: entry.answerId,
           })),
           // 穴 1 の入口と、穴 2 の祖先（系統の関数の並びそのもの。Issue #1016）
           ...(answerMainIssues.get(answerId) === undefined ? {} : { mainIssue: answerMainIssues.get(answerId) as InheritFacetMainIssue }),
@@ -3899,7 +3917,7 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       reviewRecord.inheritEntrance += inheritanceEntrance;
       reviewRecord.inheritAncestor += inheritanceAncestor;
       reviewRecord.inheritStopped += inheritanceStopped;
-      const effectiveUnspecified = diffCatalog.unspecified.filter(
+      const effectiveUnspecifiedBeforeAncestorAnswered = diffCatalog.unspecified.filter(
         (facet) => !inheritedSkip.has(`${facet.requirementId}\u0000${facet.facetId}`),
       );
       // ── 既定を当てる前に系統の祖先を見る（Issue #1021）────────────────────────────
@@ -3924,10 +3942,99 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           facetId: entry.facetId,
         })),
       ];
-      for (const [requirementId, lineage] of answerRequirementLineage) {
+      // ── 系統の答えで重大な観点を閉じる（Issue #1043）──────────────────────────────
+      // B-1 の後・洗い出しの前に 1 回だけ判定し、閉じる観点を `effectiveUnspecified` から外す。目録の
+      // 開いた事項として洗い出しに見せない。決定は #1032 の関数をそのまま使う（祖先は X）。
+      const ancestorAnsweredSkip = new Set<string>();
+      const ancestorAnsweredClosures: {
+        readonly facet: UnspecifiedFacet;
+        readonly issue: { readonly id: string; readonly text: string; readonly critical: boolean; readonly status: "open" };
+        readonly decisionId: string;
+        readonly value: string;
+        readonly reason: string;
+        readonly decision: PlanDecision;
+        readonly nearestRequirementId: string;
+        readonly answerId: string;
+        readonly answerRequirementId: string | null;
+      }[] = [];
+      /**
+       * 系統の行の答えの根拠を組む（Issue #1043）。同じ ID の行が 2 つ以上あれば数えない行（`answerId: null`）。
+       * 答えで解けた目録の行は `resolution.answer_id`、引き継いだ行は表の `answerId` を写す。
+       */
+      const buildAncestorAnsweredRows = (): readonly AncestorAnsweredRow[] => {
+        const idCounts = new Map<string, number>();
+        for (const issue of openIssues) idCounts.set(issue.id, (idCounts.get(issue.id) ?? 0) + 1);
+        const rows: AncestorAnsweredRow[] = [];
+        for (const issue of openIssues) {
+          const facet = catalogIssueFacets.get(issue.id);
+          const inherited = inheritedFacetTable.get(issue.id);
+          const requirementId = facet?.requirementId ?? inherited?.requirementId;
+          const facetId = facet?.facetId ?? inherited?.facetId;
+          if (requirementId === undefined || facetId === undefined) continue;
+          const duplicated = (idCounts.get(issue.id) ?? 0) > 1;
+          let answerId: string | null = null;
+          if (!duplicated) {
+            if (issue.status === "resolved" && issue.resolution?.answer_id !== undefined) {
+              answerId = issue.resolution.answer_id;
+            } else if (inherited !== undefined) {
+              answerId = inherited.answerId;
+            }
+          }
+          rows.push({ requirementId, facetId, answerId });
+        }
+        return rows;
+      };
+      const answeredRows = buildAncestorAnsweredRows();
+      const answerRequirementIds = answerDerivedRequirements.map((requirement) => requirement.id);
+      for (const [requirementId, { lineage, answerId, closedRequirementIds }] of answerRequirementLineage) {
+        const contradictsAnswer = answerMainIssues.get(answerId)?.relation === "contradicts-answer";
+        for (const facet of effectiveUnspecifiedBeforeAncestorAnswered) {
+          if (facet.requirementId !== requirementId) continue;
+          if (!facet.critical) continue;
+          const outcome = ancestorAnsweredOutcome({
+            requirementId,
+            facetId: facet.facetId,
+            lineage,
+            statuses: defaultStatuses,
+            rows: answeredRows,
+            answerRequirementIds,
+            closedRequirementIds,
+            contradictsAnswer,
+          });
+          if (outcome.verdict !== "close") continue;
+          const nearestRequirementId = outcome.nearestRequirementId as string;
+          const answerIdOfRow = outcome.answerId as string;
+          const key = catalogTargetKey(facet.requirementId, facet.facetId);
+          ancestorAnsweredSkip.add(key);
+          const issue = catalogOpenIssue(facet);
+          const decisionId = ancestorDecisionId(issue.id);
+          const value = ancestorDecisionValue(nearestRequirementId);
+          const reason = ancestorDecisionReason(nearestRequirementId, facet.facetId);
+          const decision: PlanDecision = { id: decisionId, subject: issue.text, value, reason };
+          // 条件 3 の答えの要件は、答えの閉じた記録から渡す（組み立てない）
+          const answerRequirementId =
+            answerClosures.find((closure) => closure.answerId === answerIdOfRow)?.answerRequirementId ?? null;
+          ancestorAnsweredClosures.push({
+            facet,
+            issue,
+            decisionId,
+            value,
+            reason,
+            decision,
+            nearestRequirementId,
+            answerId: answerIdOfRow,
+            answerRequirementId,
+          });
+        }
+      }
+      const effectiveUnspecified = effectiveUnspecifiedBeforeAncestorAnswered.filter(
+        (facet) => !ancestorAnsweredSkip.has(`${facet.requirementId}\u0000${facet.facetId}`),
+      );
+      for (const [requirementId, { lineage }] of answerRequirementLineage) {
         for (const facet of effectiveUnspecified) {
           if (facet.requirementId !== requirementId) continue;
-          // 重大な観点・既定の無い観点は、そもそも既定を当てない（規則の対象外）
+          // 重大な観点は既定を当てない（別の規則 `ancestorAnsweredOutcome` が扱う。Issue #1043）。
+          // 既定の無い観点も、そもそも既定を当てない
           if (facet.critical) continue;
           if (defaultFor(facet) === undefined) continue;
           const key = catalogTargetKey(facet.requirementId, facet.facetId);
@@ -3967,12 +4074,36 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       // 引き継いだ観点の**根拠の決定**を、この往復の P3 の参照用文脈にも載せる（Issue #461・F2）。
       // 決定の実体（事項の文・値・理由）はここで組み、diff の点検が終わってから `decisions` と
       // `openIssues` に足す——**この往復の P3 には参照用の文脈として渡す**（決定そのものはここで 1 つに組む）。
+      // 根拠の答え（Issue #1043）は、それまでの表の写しから純粋な関数で決める。
+      const previousTableSnapshot: readonly InheritFacetPrevious[] = [...inheritedFacetTable.entries()].map(
+        ([issueId, entry]) => ({
+          issueId,
+          requirementId: entry.requirementId,
+          facetId: entry.facetId,
+          decisionId: entry.decisionId,
+          value: entry.value,
+          answerId: entry.answerId,
+        }),
+      );
       const inheritDecisions = appliedInheritance.map(({ facet, diffFacet }) => {
         const issue = catalogOpenIssue(diffFacet);
         const decisionId = `${INHERIT_DECISION_PREFIX}${issue.id}`;
         const reason = `${INHERIT_DECISION_REASON}（親の事項: ${facet.sourceIssueId}）`;
         const decision: PlanDecision = { id: decisionId, subject: issue.text, value: facet.value, reason };
-        return { facet, diffFacet, issue, decisionId, reason, decision };
+        const sourceRow = openIssues.find((candidate) => candidate.id === facet.sourceIssueId);
+        const answerId = inheritedFacetAnswerOf({
+          facet,
+          sourceRow:
+            sourceRow === undefined
+              ? undefined
+              : {
+                  id: sourceRow.id,
+                  status: sourceRow.status,
+                  ...(sourceRow.resolution === undefined ? {} : { resolution: sourceRow.resolution }),
+                },
+          previous: previousTableSnapshot,
+        });
+        return { facet, diffFacet, issue, decisionId, reason, decision, answerId };
       });
 
       // ── 差分の洗い出し（対象は差分だけ。文脈は参照用のデータで渡す。Issue #434）────
@@ -3998,7 +4129,11 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           text: textOf(requirement),
           origin: requirement.origin.input_id,
         })),
-        decisions: [...decisions, ...inheritDecisions.map((entry) => entry.decision)],
+        decisions: [
+          ...decisions,
+          ...inheritDecisions.map((entry) => entry.decision),
+          ...ancestorAnsweredClosures.map((entry) => entry.decision),
+        ],
         acceptedUnwritable: acceptedUnwritable.slice(),
         questionsAndAnswers: relatedQuestionsAndAnswers(inputsNow),
       };
@@ -4010,10 +4145,14 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         catalog: diffCatalogData.openIssues.map((issue) => issue.id),
         defaults: diffCatalogData.defaults.map((entry) => entry.issueId),
         inherited: inheritDecisions.map((entry) => entry.issue.id),
-        decisions: openIssues.flatMap((issue) => {
-          const decisionId = issue.resolution?.decision_id;
-          return decisionId !== undefined && decisionIdsInContext.has(decisionId) ? [issue.id] : [];
-        }),
+        decisions: [
+          ...openIssues.flatMap((issue) => {
+            const decisionId = issue.resolution?.decision_id;
+            return decisionId !== undefined && decisionIdsInContext.has(decisionId) ? [issue.id] : [];
+          }),
+          // この規則で閉じる事項は、まだ登録していないので明示で足す（提示元は `decisions` だけ。Issue #1043）
+          ...ancestorAnsweredClosures.map((entry) => entry.issue.id),
+        ],
       };
       // 上の 4 つの提示元に入らない既存の行（答えで閉じた P3 の事項・前の版から開いたままの事項・
       // 初回の要件化の未解決の行など。状態を問わない。Issue #887）
@@ -4162,15 +4301,55 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       // 引き継いだ観点を、確定した仕様に**根拠つきで**残す（既定・依頼文で閉じる処理と同じ型。Issue #461）。
       // 根拠の決定を 1 つ作り（値は元の解決の値そのもの）、事項を状態 resolved で足す。行を足す経路
       // （`addOpenIssue`）を通すので、同じ ID の行が既にあれば畳まず、#460 の衝突として記録される。
-      for (const { facet, diffFacet, issue, decisionId, reason, decision } of inheritDecisions) {
+      for (const { facet, diffFacet, issue, decisionId, reason, decision, answerId } of inheritDecisions) {
         decisions.push(decision);
         inheritedFacetTable.set(issue.id, {
           requirementId: diffFacet.requirementId,
           facetId: facet.facetId,
           decisionId,
           value: facet.value,
+          answerId,
         });
         addOpenIssue({ ...issue, status: "resolved", resolution: { decision_id: decisionId, reason } }, "catalog", "inherit");
+      }
+      // 系統の答えで閉じた重大な観点を、引き継ぎと同じく由来 `inherit` の resolved の行として足す（Issue #1043）。
+      // `catalogIssueFacets` には入れない。決定・閉じた記録・確認の画面の並びは、洗い出しが成功した後で積む。
+      for (const {
+        facet,
+        issue,
+        decisionId,
+        value,
+        reason,
+        decision,
+        nearestRequirementId,
+        answerId,
+        answerRequirementId,
+      } of ancestorAnsweredClosures) {
+        decisions.push(decision);
+        inheritedFacetTable.set(issue.id, {
+          requirementId: facet.requirementId,
+          facetId: facet.facetId,
+          decisionId,
+          value,
+          // この規則で閉じた行は「答えではない」（値が答えの値ではなく、定めた文のため。Issue #1043）
+          answerId: null,
+        });
+        addOpenIssue({ ...issue, status: "resolved", resolution: { decision_id: decisionId, reason } }, "catalog", "inherit");
+        closedByAncestors.push({
+          issueId: issue.id,
+          facetId: facet.facetId,
+          ancestorRequirementId: nearestRequirementId,
+          answerId,
+        });
+        ancestorClosures.push({
+          decisionId,
+          requirementId: facet.requirementId,
+          facetId: facet.facetId,
+          ancestorRequirementId: nearestRequirementId,
+          ...(answerRequirementId !== null && answerRequirementId !== nearestRequirementId
+            ? { answerRequirementId }
+            : {}),
+        });
       }
       // 引き継ぎを実際に反映したので、差分の目録の行の扱いを `inherited`（種類つき）にする（Issue #1007）。
       reflectCatalogTrace(

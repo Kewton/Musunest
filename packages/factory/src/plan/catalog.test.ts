@@ -19,6 +19,7 @@ import {
   CATALOG_TARGET_STATUSES,
   INHERIT_FACET_KINDS,
   INHERIT_FACET_MISSES,
+  ancestorAnsweredOutcome,
   ancestorDefaultOutcome,
   catalogAppliesQuestionName,
   catalogDefaultOf,
@@ -26,11 +27,16 @@ import {
   catalogOpenIssue,
   catalogQuestionName,
   inheritFacetsForAnswer,
+  inheritedFacetAnswerOf,
   runCatalog,
   type CatalogFacet,
   type FacetDefaultMatch,
   type CatalogRequirement,
   type InheritFacetInput,
+  type InheritFacetIssueRow,
+  type InheritFacetKind,
+  type InheritFacetPrevious,
+  type InheritedFacet,
 } from "./catalog.js";
 import { ancestorRequirementIdsOf, catalogTargetKey } from "./catalog-trace.js";
 import type { PlanAnswerClosure } from "./run-plan.js";
@@ -2190,6 +2196,332 @@ describe("既定を当てる前の系統の確認（04 §3 P3・Issue #1021）",
     ).toEqual({ verdict: "suppress", ancestorRequirementId: "R:root", stoppedUnknown: 0 });
     // `catalogTargetKey` で作った鍵と、内部の鍵の組み方が一致する（同じ入力で同じ結果）
     expect(catalogTargetKey("R:mid", "aggregation")).toBe("R:mid\u0000aggregation");
+  });
+});
+
+// ── Issue #1043：系統の答えで重大な観点を閉じる（根拠の答えと条件の純粋な関数）─────────────
+/** 引き継いだ観点の試験用の入力（Issue #1043） */
+function inheritedFacetOf(kind: InheritFacetKind, sourceIssueId: string): InheritedFacet {
+  return {
+    parentRequirementId: "R-1",
+    facetId: "aggregation",
+    kind,
+    basis: "A:Q1-1",
+    value: "全員を数える",
+    sourceIssueId,
+  };
+}
+
+/** 出どころの事項の行の試験用の入力（Issue #1043） */
+function sourceRowOf(resolution: InheritFacetIssueRow["resolution"]): InheritFacetIssueRow {
+  return {
+    id: "OI:source",
+    status: "resolved",
+    ...(resolution === undefined ? {} : { resolution }),
+  };
+}
+
+/** それまでの引き継ぎの表の試験用の入力（Issue #1043） */
+function previousTableOf(answerId: string | null, decisionId = "D:inherit:OI:source"): InheritFacetPrevious {
+  return {
+    issueId: "OI:source",
+    requirementId: "R:A:Q1-1",
+    facetId: "aggregation",
+    decisionId,
+    value: "全員を数える",
+    answerId,
+  };
+}
+
+describe("引き継いだ観点の根拠の答えを決める（Issue #1043）", () => {
+  it("(a) 出どころの事項が答えで解けていれば、その答えを返す", () => {
+    expect(
+      inheritedFacetAnswerOf({
+        facet: inheritedFacetOf("a", "OI:source"),
+        sourceRow: sourceRowOf({ answer_id: "A:Q1-1" }),
+        previous: [],
+      }),
+    ).toBe("A:Q1-1");
+  });
+
+  it("(b) 答えで解けた行は、その答えを返す", () => {
+    expect(
+      inheritedFacetAnswerOf({
+        facet: inheritedFacetOf("b", "OI:source"),
+        sourceRow: sourceRowOf({ answer_id: "A:Q1-2" }),
+        previous: [],
+      }),
+    ).toBe("A:Q1-2");
+  });
+
+  it("(b) 依頼文で閉じた行は、答えではない（null）", () => {
+    expect(
+      inheritedFacetAnswerOf({
+        facet: inheritedFacetOf("b", "OI:source"),
+        sourceRow: sourceRowOf({ decision_id: "D:source:OI:source", reason: "引用" }),
+        previous: [],
+      }),
+    ).toBeNull();
+  });
+
+  it("(c) 既定で閉じた行は、答えではない（null）", () => {
+    expect(
+      inheritedFacetAnswerOf({
+        facet: inheritedFacetOf("c", "OI:source"),
+        sourceRow: sourceRowOf({ decision_id: "D:default:OI:source", reason: "既定" }),
+        previous: [],
+      }),
+    ).toBeNull();
+  });
+
+  it("(d) 答えを持つ行からは、その答えを写す", () => {
+    expect(
+      inheritedFacetAnswerOf({
+        facet: inheritedFacetOf("d", "OI:source"),
+        sourceRow: sourceRowOf({ decision_id: "D:inherit:OI:source" }),
+        previous: [previousTableOf("A:Q1-1")],
+      }),
+    ).toBe("A:Q1-1");
+  });
+
+  it("(d) 答えを持たない行からは、答えではない（null）", () => {
+    expect(
+      inheritedFacetAnswerOf({
+        facet: inheritedFacetOf("d", "OI:source"),
+        sourceRow: sourceRowOf({ decision_id: "D:inherit:OI:source" }),
+        previous: [previousTableOf(null)],
+      }),
+    ).toBeNull();
+  });
+
+  it("#1032 の行（D:ancestor）は、答えではない（null）", () => {
+    expect(
+      inheritedFacetAnswerOf({
+        facet: inheritedFacetOf("d", "OI:source"),
+        sourceRow: sourceRowOf({ decision_id: "D:ancestor:OI:source" }),
+        previous: [previousTableOf(null, "D:ancestor:OI:source")],
+      }),
+    ).toBeNull();
+  });
+
+  it("この規則で閉じた行（D:ancestor）は、答えではない（null）", () => {
+    expect(
+      inheritedFacetAnswerOf({
+        facet: inheritedFacetOf("d", "OI:source"),
+        sourceRow: sourceRowOf({ decision_id: "D:ancestor:OI:source" }),
+        previous: [previousTableOf(null, "D:ancestor:OI:source")],
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("系統の答えで重大な観点を閉じるかの判定（Issue #1043）", () => {
+  const base = {
+    requirementId: "R:A:Q3-1",
+    facetId: "counted-state",
+    lineage: ["R:A:Q2-1", "R:A:Q1-2", "R-8"],
+    statuses: [
+      { requirementId: "R:A:Q2-1", facetId: "counted-state", status: "決まっている" as const },
+      { requirementId: "R:A:Q1-2", facetId: "counted-state", status: "決まっている" as const },
+    ],
+    rows: [{ requirementId: "R-8", facetId: "counted-state", answerId: "A:Q1-2" }],
+    answerRequirementIds: ["R:A:Q2-1", "R:A:Q1-2", "R:A:Q3-1"],
+    closedRequirementIds: ["R:A:Q2-1"],
+    contradictsAnswer: false,
+  };
+
+  it("根の観点に答え、中間が「決まっている」、次の答えの要件で開くなら、近い要件 X と答えを返す", () => {
+    expect(ancestorAnsweredOutcome(base)).toEqual({
+      verdict: "close",
+      nearestRequirementId: "R:A:Q2-1",
+      answerId: "A:Q1-2",
+    });
+  });
+
+  it("(d) の行が答えを持つなら閉じる", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        rows: [{ requirementId: "R-8", facetId: "counted-state", answerId: "A:Q1-2" }],
+      }),
+    ).toEqual({ verdict: "close", nearestRequirementId: "R:A:Q2-1", answerId: "A:Q1-2" });
+  });
+
+  it("(d) の行が答えを持たない（既定から引き継いだ）なら閉じない", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        rows: [{ requirementId: "R-8", facetId: "counted-state", answerId: null }],
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("この規則で閉じた行（答えではない）の上では閉じない", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        rows: [{ requirementId: "R-8", facetId: "counted-state", answerId: null }],
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("条件 2：祖先が依頼文の要件だけ（答えの要件でない）なら閉じない", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        lineage: ["R-8"],
+        statuses: [{ requirementId: "R-8", facetId: "counted-state", status: "決まっている" }],
+        rows: [],
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("条件 2 の変異：依頼文の要件の上に答えの行があっても、答えの要件でなければ閉じない", () => {
+    // 依頼文の要件 R-8 が「決まっている」、その上に答えの行（R:A:Q1-2）がある。条件 2 の「答えの要件」を
+    // 外すと R-8 を X にして閉じてしまう
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        lineage: ["R-8", "R:A:Q1-2"],
+        statuses: [{ requirementId: "R-8", facetId: "counted-state", status: "決まっている" }],
+        rows: [{ requirementId: "R:A:Q1-2", facetId: "counted-state", answerId: "A:Q1-2" }],
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("条件 2：近い要件に行があれば閉じない（先に行）", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        rows: [
+          { requirementId: "R:A:Q2-1", facetId: "counted-state", answerId: "A:Q2-1" },
+          { requirementId: "R-8", facetId: "counted-state", answerId: "A:Q1-2" },
+        ],
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("条件 2：間が「判定不明」なら閉じない", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        statuses: [
+          { requirementId: "R:A:Q2-1", facetId: "counted-state", status: "判定不明" },
+          { requirementId: "R:A:Q1-2", facetId: "counted-state", status: "決まっている" },
+        ],
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("条件 2：間が「開いている」なら閉じない", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        statuses: [
+          { requirementId: "R:A:Q2-1", facetId: "counted-state", status: "開いている" },
+          { requirementId: "R:A:Q1-2", facetId: "counted-state", status: "決まっている" },
+        ],
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("条件 2：「当てはまらない」と未点検は 1 つ上へ進む", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        lineage: ["R:A:Q2-1", "R:A:Q1-2", "R-8"],
+        statuses: [
+          { requirementId: "R:A:Q2-1", facetId: "counted-state", status: "当てはまらない" },
+          { requirementId: "R:A:Q1-2", facetId: "counted-state", status: "決まっている" },
+        ],
+      }),
+    ).toEqual({ verdict: "close", nearestRequirementId: "R:A:Q1-2", answerId: "A:Q1-2" });
+  });
+
+  it("条件 3：上の行が答えでない（既定・依頼文・開いている）なら閉じない", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        rows: [{ requirementId: "R-8", facetId: "counted-state", answerId: null }],
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("条件 3：間が「判定不明」なら閉じない", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        statuses: [
+          { requirementId: "R:A:Q2-1", facetId: "counted-state", status: "決まっている" },
+          { requirementId: "R:A:Q1-2", facetId: "counted-state", status: "判定不明" },
+        ],
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("条件 3：間が「開いている」なら閉じない", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        statuses: [
+          { requirementId: "R:A:Q2-1", facetId: "counted-state", status: "決まっている" },
+          { requirementId: "R:A:Q1-2", facetId: "counted-state", status: "開いている" },
+        ],
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("条件 3：間の「決まっている」「当てはまらない」・未点検は上へ進む", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        lineage: ["R:A:Q2-1", "R:A:Q1-2", "R:A:Q1-3", "R-8"],
+        statuses: [
+          { requirementId: "R:A:Q2-1", facetId: "counted-state", status: "決まっている" },
+          { requirementId: "R:A:Q1-2", facetId: "counted-state", status: "当てはまらない" },
+          // R:A:Q1-3 は未点検
+        ],
+      }),
+    ).toEqual({ verdict: "close", nearestRequirementId: "R:A:Q2-1", answerId: "A:Q1-2" });
+  });
+
+  it("条件 4：答えが 2 つの要件を閉じたら閉じない", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        closedRequirementIds: ["R:A:Q2-1", "R:A:Q2-2"],
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("条件 5：主の事項が contradicts-answer なら閉じない", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        contradictsAnswer: true,
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("同じ ID の行が 2 つある（重複）なら閉じない", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        rows: [
+          { requirementId: "R-8", facetId: "counted-state", answerId: "A:Q1-2" },
+          { requirementId: "R-8", facetId: "counted-state", answerId: "A:Q1-2" },
+        ],
+      }),
+    ).toEqual({ verdict: "none" });
+  });
+
+  it("系統が循環していても閉じない", () => {
+    expect(
+      ancestorAnsweredOutcome({
+        ...base,
+        lineage: ["R:A:Q2-1", "R:A:Q1-2", "R:A:Q2-1", "R-8"],
+      }),
+    ).toEqual({ verdict: "none" });
   });
 });
 

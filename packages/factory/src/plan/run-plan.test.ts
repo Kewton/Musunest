@@ -11,7 +11,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { checkConfirmedPlan, HOST_CAPABILITIES, isConfirmationValid, planDigest, type ConfirmedPlan, type PlanAcceptedUnwritable, type PlanOpenIssue, type PlanPart, type PlanRequirement } from "@musunest/appspec-schema";
 import { sha256Hex } from "@musunest/spec-engine";
-import { buildCatalogTraceDiagnostic, buildPlanCliRecord, createPlanTranscript, planStopReasonLine } from "../cli-plan.js";
+import { buildCatalogTraceDiagnostic, buildPlanCliRecord, createPlanTranscript, planStopReasonLine, writeConfirmationBody } from "../cli-plan.js";
 import { createFakeJudge } from "../judge-fake.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "../judge.js";
 import { createJevJudge, type JevFetch } from "../judge-jev.js";
@@ -6308,6 +6308,7 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
   it("指摘 1（実経路）：前の往復の判定で孫が止まり、引き継がない（2 往復・値の注入でない）", async () => {
     // 1 往復目の差分の目録が中間 R:A:Q1-1 の aggregation を「決まっている」と判定する。2 往復目に
     // 孫 R:A:Q2-1 が aggregation を開くが、前の往復の判定で親（中間）で止まり、引き継がない。
+    // 新しい規則（Issue #1043）が働き、孫の aggregation は D:ancestor で閉じる（3 往復目に問わない）。
     const recording = createRecordingClient([
       structured(REQUIREMENT_LIST_OUTPUT),
       structured(REVERSE_CHECK_OUTPUT),
@@ -6317,17 +6318,13 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
       // 2 往復目：孫が開く counted-state に問いを出す
       structured(questionsFor("OI:catalog:R:A:Q1-1:counted-state")),
       structured(SURFACE_OUTPUT_CLEAR),
-      // 3 往復目：止まって開いたままの孫の aggregation に問いを出す
-      structured(questionsFor("OI:catalog:R:A:Q2-1:aggregation")),
-      structured(SURFACE_OUTPUT_CLEAR),
     ]);
     const judge = createFakeJudge({
       ...catalogUnspecifiedFor({ "R-1": ["aggregation"] }),
       // 中間 R:A:Q1-1 は counted-state だけ未指定（aggregation は「決まっている」）
       ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state"] }, ["R:A:Q1-1"]),
       ...catalogUnspecifiedFor({ "R:A:Q2-1": ["aggregation"] }, ["R:A:Q2-1"]),
-      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
-      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
     });
     const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
     expect(result.kind).toBe("confirmed");
@@ -6335,11 +6332,20 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     // 2 往復目の差分点検で、孫の aggregation を引き継がず止めた（前の往復の判定が届いている）
     expect(result.diffReviews[1]?.inherit.stoppedAtIntermediate).toBe(1);
     expect(result.diffReviews[1]?.inherit.ancestorInherited).toBeUndefined();
-    // 孫の aggregation は引き継がれていない（開いたまま → 3 往復目に問いで閉じる）
+    // 孫の aggregation は引き継がれていない（新しい規則で D:ancestor で閉じる）
     expect(result.plan.open_issues.some((issue) => issue.id === "OI:catalog:R:A:Q2-1:aggregation")).toBe(true);
     expect(
       result.plan.open_issues.find((issue) => issue.id === "OI:catalog:R:A:Q2-1:aggregation")?.status,
     ).toBe("resolved");
+    // 新しい規則（Issue #1043）：中間 R:A:Q1-1 を X、根 R-1 の答え A:Q1-1 を根拠にして D:ancestor で閉じる
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: "OI:catalog:R:A:Q2-1:aggregation",
+        facetId: "aggregation",
+        ancestorRequirementId: "R:A:Q1-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
   });
 
   /** 別々の要件の洗い出しの事項（R-1・R-2）を、1 問（alsoCloses）で閉じる偽応答 */
@@ -12071,6 +12077,926 @@ describe("主の事項に要件が無いとき、alsoCloses の要件が 1 つ�
     ]);
     expect(measured.record).toBe("0b684a3a78fc8b5e3b67c653227fc3bbd9cedd6cd104037eaf033181dc23babb");
     expect(measured.trace).toBe("74f92f99e38ce276bf8b8bf70d4ac67c109dc034cb79f8dd3e4d46d7e16bfd9b");
+  });
+});
+
+// ── Issue #1043：系統の答えで重大な観点を閉じる ─────────────────────────────────
+describe("系統の答えで重大な観点を閉じる（Issue #1043）", () => {
+  const ROOT_COUNTED_ISSUE = "OI:catalog:R-1:counted-state";
+  const CHILD_AGGREGATION_ISSUE = "OI:catalog:R:A:Q1-1:aggregation";
+  const COUNTED_ISSUE = "OI:catalog:R:A:Q2-1:counted-state";
+  const SURFACE_CHILD2 = {
+    ambiguities: [{ id: "OI-child2", requirementId: "R:A:Q2-1", text: "孫の別の曖昧さ", critical: true }],
+    unwritable: [],
+  };
+  const TWO_QUESTIONS = {
+    questions: [
+      {
+        id: "Q-1",
+        openIssueId: ROOT_COUNTED_ISSUE,
+        text: "どの状態を数えますか",
+        choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+        recommended: { choiceId: "c1", reason: "依頼に沿う" },
+        allowFreeText: true,
+      },
+      {
+        id: "Q-2",
+        openIssueId: "OI-extra",
+        text: "どうしますか",
+        choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+        recommended: { choiceId: "c1", reason: "依頼に沿う" },
+        allowFreeText: true,
+      },
+    ],
+  };
+
+  it("根の観点に答え、中間が「決まっている」、次の答えの要件で目録が開くなら、問いを増やさず D:ancestor で閉じる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 1 往復目：R-1 の counted-state に答える
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const views: PlanConfirmationView[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm(view) {
+        views.push(view);
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 問いは 2 往復・2 問（counted-state は 3 往復目に聞かない）
+    expect(asked).toHaveLength(2);
+    expect(asked.flatMap((round) => round.questions.map((question) => question.openIssueId))).toEqual([
+      ROOT_COUNTED_ISSUE,
+      CHILD_AGGREGATION_ISSUE,
+    ]);
+    // 決定・resolved の行
+    expect(result.plan.decisions.find((decision) => decision.id === `D:ancestor:${COUNTED_ISSUE}`)).toEqual({
+      id: `D:ancestor:${COUNTED_ISSUE}`,
+      subject: expect.any(String),
+      value: ancestorDecisionValue("R:A:Q1-1"),
+      reason: ancestorDecisionReason("R:A:Q1-1", "counted-state"),
+    });
+    expect(result.plan.open_issues.find((issue) => issue.id === COUNTED_ISSUE)?.resolution).toEqual({
+      decision_id: `D:ancestor:${COUNTED_ISSUE}`,
+      reason: ancestorDecisionReason("R:A:Q1-1", "counted-state"),
+    });
+    // closedByAncestor に answer_id が出る
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: COUNTED_ISSUE,
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q1-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+    // 洗い出しの文脈に決定が載る
+    expect(
+      result.diffInputTrace?.[1]?.surface?.context?.decisions.some(
+        (decision) => decision.id === `D:ancestor:${COUNTED_ISSUE}`,
+      ) ?? false,
+    ).toBe(true);
+    // 確認の view に祖先の閉鎖が載る（X と答えの要件が同じなので answerRequirementId は無い）
+    expect(views[0]?.ancestorClosures).toEqual([
+      {
+        decisionId: `D:ancestor:${COUNTED_ISSUE}`,
+        requirementId: "R:A:Q2-1",
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q1-1",
+      },
+    ]);
+    // CLI の確認の本文に D:ancestor の決定の値が出る
+    const lines: string[] = [];
+    writeConfirmationBody((line) => lines.push(line), views[0] as PlanConfirmationView);
+    expect(lines.some((line) => line.includes(ancestorDecisionValue("R:A:Q1-1")))).toBe(true);
+    // CLI の記録に closed_by_ancestor の answer_id が出る
+    const record = buildPlanCliRecord({
+      result,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(record.closed_by_ancestor).toEqual([
+      {
+        issue_id: COUNTED_ISSUE,
+        facet_id: "counted-state",
+        ancestor_requirement_id: "R:A:Q1-1",
+        answer_id: "A:Q1-1",
+      },
+    ]);
+    // 事項の流れの収支が合う（inherited_resolved に数え、closed.ancestor には数えない）
+    const flowRow = result.issueFlow.find((row) => row.revision === 3);
+    expect(flowRow).toBeDefined();
+    expect(flowRow!.startOpen + flowRow!.opened.total - flowRow!.closed.total).toBe(
+      flowRow!.endOpen.critical + flowRow!.endOpen.nonCritical,
+    );
+    expect(flowRow!.closed.ancestor).toBeUndefined();
+    expect(flowRow!.inheritedResolved).toBe(1);
+    // 目録の trace では、この規則で閉じた観点の扱いは `not-open` のまま（`inherited` にしない。Issue #1043）
+    const traceRow = result.catalogTrace?.catalog.find(
+      (row) => row.requirementId === "R:A:Q2-1" && row.facetId === "counted-state",
+    );
+    expect(traceRow).toBeDefined();
+    expect(traceRow?.disposition).toBe("not-open");
+    // trace の `inherited` の行数との差は、`answer_id` のある行の数と等しい（本文やること 3）
+    const inheritedTraceRows =
+      result.catalogTrace?.catalog.filter((row) => row.disposition === "inherited").length ?? 0;
+    const answerIdRows = (record.closed_by_ancestor ?? []).filter((row) => row.answer_id !== undefined).length;
+    expect(flowRow!.inheritedResolved - inheritedTraceRows).toBe(answerIdRows);
+  });
+
+  it("3 往復目の答えの後に開く形（m202g P9-r3）でも、問いを増やさず D:ancestor で閉じる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 1 往復目：R-1 の counted-state に答える
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      // 2 往復目の差分の洗い出し：R:A:Q2-1 に別の曖昧さを開く
+      structured(SURFACE_CHILD2),
+      // 3 往復目：R:A:Q2-1 の別の曖昧さに答える
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["counted-state"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const views: PlanConfirmationView[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm(view) {
+        views.push(view);
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 3 往復・3 問（counted-state は 4 往復目に聞かない）
+    expect(asked).toHaveLength(3);
+    expect(asked.flatMap((round) => round.questions.map((question) => question.openIssueId))).toEqual([
+      ROOT_COUNTED_ISSUE,
+      CHILD_AGGREGATION_ISSUE,
+      "OI-child2",
+    ]);
+    // X は R:A:Q2-1、答えの要件は R:A:Q1-1（違うので answerRequirementId を持つ）
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: "OI:catalog:R:A:Q3-1:counted-state",
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q2-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+    expect(views[0]?.ancestorClosures).toEqual([
+      {
+        decisionId: "D:ancestor:OI:catalog:R:A:Q3-1:counted-state",
+        requirementId: "R:A:Q3-1",
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q2-1",
+        answerRequirementId: "R:A:Q1-1",
+      },
+    ]);
+  });
+
+  it("根を alsoCloses で閉じた形でも、孫の重大な観点を D:ancestor で閉じる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      // 1 往復目：主 OI-extra、alsoCloses で R-1 の counted-state を閉じる
+      structured({
+        questions: [
+          {
+            id: "Q-1",
+            openIssueId: "OI-extra",
+            alsoCloses: [ROOT_COUNTED_ISSUE],
+            text: "どうしますか",
+            choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+            recommended: { choiceId: "c1", reason: "依頼に沿う" },
+            allowFreeText: true,
+          },
+        ],
+      }),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: COUNTED_ISSUE,
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q1-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+  });
+
+  it("(a) で引き継いだ行の上でも、孫の重大な観点を D:ancestor で閉じる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 1 往復目：R-1 の counted-state に答える
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_CHILD2),
+      // 3 往復目：R:A:Q2-1 の別の曖昧さに答える
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      // R:A:Q1-1 は counted-state を開き、B-1 が (a) で R-1 から引き継ぐ。aggregation は開く
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state", "aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["counted-state"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // R:A:Q1-1 の counted-state は (a) で引き継いでいる
+    expect(result.diffReviews[0]?.inherit.facets).toContainEqual({ kind: "a", facetId: "counted-state", count: 1 });
+    // 孫 R:A:Q3-1 の counted-state は、R:A:Q1-1 の (a) の行（答え A:Q1-1）を根拠に D:ancestor で閉じる
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: "OI:catalog:R:A:Q3-1:counted-state",
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q2-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+  });
+
+  it("答えの (b) で引き継いだ行の上でも、孫の重大な観点を D:ancestor で閉じる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      // 1 往復目：R-1 の counted-state と OI-extra に答える（A:Q1-1・A:Q1-2）
+      structured(TWO_QUESTIONS),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-2 の aggregation に答える
+      structured(questionsFor("OI:catalog:R:A:Q1-2:aggregation")),
+      structured(SURFACE_CHILD2),
+      // 3 往復目：R:A:Q2-1 の別の曖昧さに答える
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      // R:A:Q1-1 はすべて「決まっている」
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      // R:A:Q1-2 は counted-state（B-1 が (b) で R-1 から引き継ぐ）と aggregation（開く）
+      ...catalogUnspecifiedFor({ "R:A:Q1-2": ["counted-state", "aggregation"] }, ["R:A:Q1-2"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["counted-state"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q1-2", "A:Q2-1", "A:Q3-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // R:A:Q1-2 の counted-state は (b) で引き継いでいる
+    expect(result.diffReviews[0]?.inherit.facets).toContainEqual({ kind: "b", facetId: "counted-state", count: 1 });
+    // 孫 R:A:Q3-1 の counted-state は、R:A:Q1-2 の (b) の行（答え A:Q1-1）を根拠に D:ancestor で閉じる
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: "OI:catalog:R:A:Q3-1:counted-state",
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q2-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+  });
+
+  it("依頼文の (b) で引き継いだ行の上では閉じない（今までどおり開く）", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      // 1 往復目：R-1 の counted-state を依頼文で閉じ、OI-extra に答える
+      structured({
+        questions: [
+          {
+            id: "Q-1",
+            openIssueId: "OI-extra",
+            text: "どうしますか",
+            choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+            recommended: { choiceId: "c1", reason: "依頼に沿う" },
+            allowFreeText: true,
+          },
+        ],
+        closedBySource: [{ issueId: ROOT_COUNTED_ISSUE, quote: "タスクを記録する", value: "記録する内容を 1 行にする" }],
+      }),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_CHILD2),
+      // 3 往復目：R:A:Q2-1 の別の曖昧さに答える
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      // R:A:Q1-1 は counted-state（B-1 が依頼文の (b) で R-1 から引き継ぐ）と aggregation（開く）
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state", "aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["counted-state"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    // 閉じないので、3 往復目の後に counted-state が開いたまま残り、往復の上限で確定できない
+    expect(result.kind).toBe("cannot-confirm");
+    if (result.kind !== "cannot-confirm") return;
+    expect(result.closedByAncestor).toBeUndefined();
+    expect(
+      result.unfinished?.decisions.some((decision) => decision.id === "D:ancestor:OI:catalog:R:A:Q3-1:counted-state") ??
+        false,
+    ).toBe(false);
+    expect(result.openIssues.some((issue) => issue.id === "OI:catalog:R:A:Q3-1:counted-state")).toBe(true);
+  });
+
+  it("閉じた要件の子で同じ観点が開いたら、(d) で引き継ぎ、unresolved を増やさない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 1 往復目：R-1 の counted-state に答える
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      // 2 往復目の差分の洗い出し：R:A:Q2-1 に別の曖昧さを開く
+      structured(SURFACE_CHILD2),
+      // 3 往復目：R:A:Q2-1 の別の曖昧さに答える
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      // 2 往復目：R:A:Q2-1 の counted-state は新しい規則で D:ancestor で閉じる
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      // 3 往復目：子 R:A:Q3-1 が同じ counted-state を開く → B-1 が (d) で引き継ぐ
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["counted-state"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 2 往復目で R:A:Q2-1 の counted-state を D:ancestor で閉じる
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: COUNTED_ISSUE,
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q1-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+    // 3 往復目：子 R:A:Q3-1 の counted-state は (d) で引き継ぐ（新しい規則は働かない）
+    expect(result.diffReviews[2]?.inherit.facets).toContainEqual({ kind: "d", facetId: "counted-state", count: 1 });
+    for (const count of result.diffReviews[2]?.inherit.unresolved ?? []) expect(count.count).toBe(0);
+    expect(result.closedByAncestor).toHaveLength(1);
+  });
+
+  it("この規則で閉じた行は「答えではない」を持ち、孫の (d) に写る", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_CHILD2),
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["counted-state"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const spy = vi.spyOn(catalogModule, "inheritedFacetAnswerOf");
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    const calls = spy.mock.calls.map((call) => call[0] as Parameters<typeof catalogModule.inheritedFacetAnswerOf>[0]);
+    spy.mockRestore();
+    expect(result.kind).toBe("confirmed");
+    // 孫の (d) の引き継ぎの入力（それまでの表）で、この規則で閉じた行の answerId が null（答えではない）
+    const grandchild = calls.find((input) => input.facet.sourceIssueId === COUNTED_ISSUE);
+    expect(grandchild).toBeDefined();
+    expect(grandchild?.previous.find((row) => row.issueId === COUNTED_ISSUE)?.answerId).toBeNull();
+  });
+
+  it("閉じた往復の見せた ID では、その事項が decisions だけに入る", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    const shown = result.diffInputTrace?.[1]?.surface?.shownIssueIds;
+    expect(shown?.decisions).toContain(COUNTED_ISSUE);
+    expect(shown?.catalog).not.toContain(COUNTED_ISSUE);
+    expect(shown?.defaults).not.toContain(COUNTED_ISSUE);
+    expect(shown?.inherited).not.toContain(COUNTED_ISSUE);
+    expect(shown?.existing ?? []).not.toContain(COUNTED_ISSUE);
+  });
+
+  it("閉じるはずの往復で洗い出しが止まった走りでは、closed_by_ancestor に answer_id の行が出ない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      // 2 往復目の差分の洗い出しが形で止まる（2 回とも形に落ちる）
+      structured({}),
+      structured({}),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("stopped");
+    expect(result.closedByAncestor).toBeUndefined();
+    const record = buildPlanCliRecord({
+      result,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(record.closed_by_ancestor).toBeUndefined();
+  });
+
+  it("閉じた往復で洗い出しが contradicts-answer を返したら、その事項が開いて問いになる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      // 2 往復目の差分の洗い出し：閉じた要件に contradicts-answer の曖昧さを返す
+      structured({
+        ambiguities: [
+          {
+            id: "OI-contra",
+            requirementId: "R:A:Q2-1",
+            text: "前の答えと食い違う",
+            critical: true,
+            relation: "contradicts-answer",
+            answerId: "A:Q1-1",
+          },
+        ],
+        unwritable: [],
+      }),
+      // 3 往復目：その事項に答える
+      structured(questionsFor("OI-contra")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 閉じた要件の counted-state は D:ancestor で閉じ、contradicts-answer の事項は開いて問いになる
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: COUNTED_ISSUE,
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q1-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+    expect(asked[2]?.questions.map((question) => question.openIssueId)).toEqual(["OI-contra"]);
+    expect(result.plan.open_issues.find((issue) => issue.id === "OI-contra")?.status).toBe("resolved");
+  });
+
+  it("祖先が依頼文の要件だけ（m202d P1-r1・d2 P4-r3 の形）なら閉じない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 が開いた aggregation に答える
+      structured(questionsFor("OI:catalog:R:A:Q1-1:aggregation")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 祖先が依頼文の要件 R-1 だけなので、R:A:Q1-1 の aggregation は閉じずに問いになる
+    expect(asked[1]?.questions.map((question) => question.openIssueId)).toEqual([
+      "OI:catalog:R:A:Q1-1:aggregation",
+    ]);
+    expect(result.closedByAncestor).toBeUndefined();
+  });
+
+  it("間が「判定不明」なら閉じない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 3 往復目：判定不明で閉じなかった counted-state に答える
+      structured(questionsFor(COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      // 中間 R:A:Q1-1 の counted-state を「判定不明」にする（applies が 0〜1 の外）
+      [catalogAppliesQuestionName("R:A:Q1-1", "counted-state")]: noul(2),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 判定不明で止まるので、counted-state は閉じずに 3 往復目に問いになる
+    expect(asked[2]?.questions.map((question) => question.openIssueId)).toEqual([COUNTED_ISSUE]);
+    expect(result.closedByAncestor).toBeUndefined();
+  });
+
+  it("答えが 2 つの要件を閉じたら閉じない", async () => {
+    const surfaceTwo = {
+      ambiguities: [
+        { id: "OI-a", requirementId: "R-1", text: "数をどう出すか", critical: true },
+        { id: "OI-b", requirementId: "R-2", text: "丸め方をどうするか", critical: true },
+      ],
+      unwritable: [],
+    };
+    const oneQuestionTwo = {
+      questions: [
+        {
+          id: "Q-1",
+          openIssueId: "OI-a",
+          alsoCloses: ["OI-b"],
+          text: "まとめて数えますか",
+          choices: [{ id: "c1", text: "件数" }, { id: "c2", text: "合計" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+      ],
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(surfaceTwo),
+      structured(oneQuestionTwo),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 が開いた counted-state に答える
+      structured(questionsFor("OI:catalog:R:A:Q1-1:counted-state")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 2 つの要件を閉じたので、新しい規則は働かず、counted-state は問いになる
+    expect(asked[1]?.questions.map((question) => question.openIssueId)).toEqual([
+      "OI:catalog:R:A:Q1-1:counted-state",
+    ]);
+    expect(result.closedByAncestor).toBeUndefined();
+  });
+
+  it("主の事項が contradicts-answer なら閉じない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      // 1 往復目の差分の洗い出し：R:A:Q1-1 に contradicts-answer の曖昧さを開く
+      structured({
+        ambiguities: [
+          {
+            id: "OI-contra",
+            requirementId: "R:A:Q1-1",
+            text: "前の答えと食い違う",
+            critical: true,
+            relation: "contradicts-answer",
+            answerId: "A:Q1-1",
+          },
+        ],
+        unwritable: [],
+      }),
+      // 2 往復目：その事項に答える
+      structured(questionsFor("OI-contra")),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 3 往復目：閉じなかった counted-state に答える
+      structured(questionsFor(COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 主の事項が contradicts-answer なので、counted-state は閉じずに 3 往復目に問いになる
+    expect(asked[2]?.questions.map((question) => question.openIssueId)).toEqual([COUNTED_ISSUE]);
+    expect(result.closedByAncestor).toBeUndefined();
+  });
+
+  it("上の行が依頼文で閉じたなら閉じない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      // 1 往復目：R-1 の counted-state を依頼文で閉じ、OI-extra に答える
+      structured({
+        questions: [
+          {
+            id: "Q-1",
+            openIssueId: "OI-extra",
+            text: "どうしますか",
+            choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+            recommended: { choiceId: "c1", reason: "依頼に沿う" },
+            allowFreeText: true,
+          },
+        ],
+        closedBySource: [{ issueId: ROOT_COUNTED_ISSUE, quote: "タスクを記録する", value: "記録する内容を 1 行にする" }],
+      }),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 3 往復目：閉じなかった counted-state に答える
+      structured(questionsFor(COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 上の行が依頼文で閉じているので、counted-state は閉じずに 3 往復目に問いになる
+    expect(asked[2]?.questions.map((question) => question.openIssueId)).toEqual([COUNTED_ISSUE]);
+    expect(result.closedByAncestor).toBeUndefined();
+  });
+
+  it("上の行が開いているなら閉じない", async () => {
+    const twoQuestions = {
+      questions: [
+        {
+          id: "Q-1",
+          openIssueId: ROOT_COUNTED_ISSUE,
+          text: "どの状態を数えますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+        {
+          id: "Q-2",
+          openIssueId: "OI-extra",
+          text: "どうしますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+      ],
+    };
+    const round2Questions = {
+      questions: [
+        {
+          id: "Q-1",
+          openIssueId: ROOT_COUNTED_ISSUE,
+          text: "どの状態を数えますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+        {
+          id: "Q-2",
+          openIssueId: "OI:catalog:R:A:Q1-2:aggregation",
+          text: "どう数えますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+      ],
+    };
+    const round3Questions = {
+      questions: [
+        {
+          id: "Q-1",
+          openIssueId: ROOT_COUNTED_ISSUE,
+          text: "どの状態を数えますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+        {
+          id: "Q-2",
+          openIssueId: "OI:catalog:R:A:Q2-2:counted-state",
+          text: "どの状態を数えますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+      ],
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(twoQuestions),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(round2Questions),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(round3Questions),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-2": ["aggregation"] }, ["R:A:Q1-2"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-2": ["counted-state"] }, ["R:A:Q2-2"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1", "R:A:Q3-2"]),
+      ...coverAnswersFor(["A:Q1-2", "A:Q2-2", "A:Q3-1", "A:Q3-2"]),
+    });
+    let round = 0;
+    const responder: PlanResponder = {
+      async answer(request) {
+        round += 1;
+        if (round === 1 || round === 2) {
+          // 1 問目（ROOT_COUNTED_ISSUE）は断られる選択肢、2 問目は c1
+          return {
+            kind: "answers",
+            answers: [
+              {
+                id: "A-1",
+                questionId: request.questions[0]?.id ?? "",
+                revision: request.questions[0]?.revision ?? 1,
+                choiceId: "cX",
+              },
+              answerTo(request.questions[1]),
+            ],
+          };
+        }
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 上の行（R-1 の counted-state）が開いたままなので、counted-state は閉じない
+    expect(result.closedByAncestor).toBeUndefined();
+    expect(result.plan.decisions.some((decision) => decision.id === "D:ancestor:OI:catalog:R:A:Q2-2:counted-state")).toBe(
+      false,
+    );
   });
 });
 

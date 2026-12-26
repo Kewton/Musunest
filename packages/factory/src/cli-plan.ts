@@ -392,6 +392,8 @@ export interface PlanCliAncestorClosureRecord {
   readonly issue_id: string;
   readonly facet_id: string;
   readonly ancestor_requirement_id: string;
+  /** この規則で閉じたときだけ、条件 3 の答えの ID を持つ（#1032 の行には足さない。Issue #1043） */
+  readonly answer_id?: string;
 }
 
 /** 記録に入れる答え（選択肢 ID か自由入力のちょうど一方） */
@@ -1552,6 +1554,7 @@ export function buildPlanCliRecord(input: {
             issue_id: closure.issueId,
             facet_id: closure.facetId,
             ancestor_requirement_id: closure.ancestorRequirementId,
+            ...(closure.answerId === undefined ? {} : { answer_id: closure.answerId }),
           })),
         }),
     requirements_diagnosis: toRequirementsDiagnosisRecord(input.result.requirementsDiagnosis),
