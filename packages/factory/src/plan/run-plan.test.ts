@@ -3106,13 +3106,9 @@ describe("P3 の「書けない」の申告を判定の口で点検する（04 �
       // not-a-problem でも、仕分けの確信度が閾値未満 → 落とさず再点検へ回す
       [surfaceTriageQuestionName(0)]: choice("not-a-problem", 0.1),
     });
-    // 再点検も判定不能 → 未点検（確定させない）
-    const recheckJudge = createFakeJudge({
-      [surfaceRecheckKindQuestionName(0)]: choice("undecidable", 0.9),
-      [surfaceRecheckEvidenceQuestionName(0)]: choice(SURFACE_RECHECK_NO_EVIDENCE, 0.9),
-    });
 
-    const result = await runPlan(makePlanInput(recording.client, judge, responder, { recheckJudge }));
+    // 再点検の口を渡さない（仕分けの段の確かめを残す。再点検へ回った申告は未点検になる）
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
 
     expect(result.kind).toBe("cannot-confirm");
     if (result.kind !== "cannot-confirm") return;
@@ -3253,7 +3249,7 @@ describe("判定も、生成と共有する締切・総呼び出し数の門を�
 
     const result = await runPlan(
       makePlanInput(recording.client, judge, ANSWER_NONE, {
-        limits: { ...AGENT_LIMITS, callCount: 5 },
+        limits: { ...AGENT_LIMITS, callCount: 4 },
         recheckJudge,
       }),
     );
@@ -3263,10 +3259,15 @@ describe("判定も、生成と共有する締切・総呼び出し数の門を�
     expect(result.reason).toBe("call-limit");
     expect(result.failure?.stage).toBe("surface-check");
     expect(result.failure?.kind).toBe("call-limit");
-    // 仕分けは終わっている（その判定の記録が残る）が、再点検は開始していない
-    expect(result.surfaceCheck.judgments.map((judgment) => judgment.questionId)).toEqual(["plan-triage:0"]);
+    // 再点検の前に上限に達しているので、再点検は開始していない（判定の行も無い）
+    expect(result.surfaceCheck.judgments.map((judgment) => judgment.questionId)).toEqual([]);
     expect(recheckCalls).toBe(0);
     expect(result.surfaceCheck.accepted).toBe(0);
+    // 再点検の前に止まったので、申告は「未実行」で残り、完了の印は偽（Issue #1050）
+    expect(result.surfaceCheck.completed).toBe(false);
+    expect(result.surfaceCheckDiagnostics).toEqual([
+      expect.objectContaining({ index: 0, stage: "unexecuted", classification: "unexecuted" }),
+    ]);
   });
 
   it("生成の再試行も、判定と合算した上限に掛かる", async () => {
@@ -13434,6 +13435,11 @@ function isCatalogRequest(request: JudgeRequest): boolean {
   return Object.keys(request.questions).some((name) => name.startsWith("catalog"));
 }
 
+/** 確認（P6 の覆い）の問いか（問いの名前の頭が `cover:`） */
+function isConfirmCoverRequest(request: JudgeRequest): boolean {
+  return Object.keys(request.questions).some((name) => name.startsWith("cover:"));
+}
+
 /** 切り替えも読めない応答も無い走りの CLIO の条件（指紋の材料。Issue #1049） */
 const FINGERPRINT_1049_CONDITIONS = {
   model: "gpt-6-luna",
@@ -13449,33 +13455,29 @@ const FINGERPRINT_1049_CONDITIONS = {
 };
 
 describe("判定の主が落ちて切り替わった理由と、読めない応答の種類を残す（Issue #1049）", () => {
-  it("申告の点検でだけ主が 422 で落ちると、surface-check の 1 行だけが出て、件数が主の呼ばれた回数に等しい", async () => {
+  it("目録でだけ主が 422 で落ちると、catalog の 1 行だけが出て、件数が主の呼ばれた回数に等しい", async () => {
     const MARK = "MARK_JEV_FALLBACK_422";
-    const recording = recordingOfRequirementsAndSurface(SURFACE_ONE_UNWRITABLE_1049);
+    const recording = recordingOfRequirementsAndSurface(SURFACE_OUTPUT_CLEAR);
     const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
     const primary = throwingPrimary(
-      isClaimCheckRequest,
+      isCatalogRequest,
       () => new JevAdapterError("invalidRequest", MARK, 422),
       base,
     );
-    const fallback = fakeLlmJudge({
-      ...catalogAnswers(),
-      ...coverAnswersFor([]),
-      [surfaceTriageQuestionName(0)]: choice("not-a-problem", 0.9),
-    });
+    const fallback = fakeLlmJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
 
     const result = await runPlan(
       makePlanInput(recording.client, judgeWithFallback(primary.judge, fallback), ANSWER_NONE),
     );
 
     expect(result.kind).toBe("confirmed");
-    // 偽の Jev は申告の点検（束と 1 件ずつの聞き直し）で呼ばれた回数だけ落ちた
+    // 偽の Jev は目録の問いで呼ばれた回数だけ落ちた
     expect(primary.thrown()).toBeGreaterThan(0);
     expect(result.judgePrimaryFallbacks).toEqual([
-      { stage: "surface-check", origin: "jev", kind: "invalidRequest", status: 422, count: primary.thrown() },
+      { stage: "catalog", origin: "jev", kind: "invalidRequest", status: 422, count: primary.thrown() },
     ]);
-    // 目録の行は出ない
-    expect(result.judgePrimaryFallbacks?.some((row) => row.stage === "catalog")).toBe(false);
+    // 申告の点検の行は出ない（Plan は再点検の口へ直接行き、主の Jev を呼ばない。Issue #1050）
+    expect(result.judgePrimaryFallbacks?.some((row) => row.stage === "surface-check")).toBe(false);
     // 台帳をそのまま写す（4 欄、この順）
     expect(Object.keys(result.judgeAttemptsByAdapter ?? {})).toEqual(["jev", "llm", "fake", "unknown"]);
     expect(result.judgeAttemptsByAdapter?.llm).toBe(primary.thrown());
@@ -13488,27 +13490,27 @@ describe("判定の主が落ちて切り替わった理由と、読めない応�
       planId: "plan-1",
     });
     expect(record.judge_primary_fallbacks).toEqual([
-      { stage: "surface-check", origin: "jev", kind: "invalidRequest", status: 422, count: primary.thrown() },
+      { stage: "catalog", origin: "jev", kind: "invalidRequest", status: 422, count: primary.thrown() },
     ]);
     expect(record.judge_attempts_by_adapter).toEqual(result.judgeAttemptsByAdapter);
     expect(JSON.stringify(record)).not.toContain(MARK);
   });
 
-  it("目録でも主が落ちると、段ごとに別の行になる", async () => {
+  it("目録と確認で主が落ちると、段ごとに別の行になる", async () => {
     const recording = recordingOfRequirementsAndSurface(SURFACE_ONE_UNWRITABLE_1049);
     const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
     let catalogThrown = 0;
-    let claimThrown = 0;
+    let confirmThrown = 0;
     const primary: Judge = {
       source: "jev",
       async judge(request: JudgeRequest): Promise<JudgeResponse> {
-        if (isClaimCheckRequest(request)) {
-          claimThrown += 1;
-          throw new JevAdapterError("invalidRequest", "申告の点検で落ちた", 422);
-        }
         if (isCatalogRequest(request)) {
           catalogThrown += 1;
           throw new JevAdapterError("invalidRequest", "目録で落ちた", 422);
+        }
+        if (isConfirmCoverRequest(request)) {
+          confirmThrown += 1;
+          throw new JevAdapterError("invalidRequest", "確認で落ちた", 422);
         }
         const response = await base.judge(request);
         return { ...response, answeredBy: "jev" };
@@ -13517,17 +13519,18 @@ describe("判定の主が落ちて切り替わった理由と、読めない応�
     const fallback = fakeLlmJudge({
       ...catalogAnswers(),
       ...coverAnswersFor([]),
-      [surfaceTriageQuestionName(0)]: choice("not-a-problem", 0.9),
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
 
     const result = await runPlan(makePlanInput(recording.client, judgeWithFallback(primary, fallback), ANSWER_NONE));
 
     expect(result.kind).toBe("confirmed");
     expect(catalogThrown).toBeGreaterThan(0);
-    expect(claimThrown).toBeGreaterThan(0);
+    expect(confirmThrown).toBeGreaterThan(0);
     expect(result.judgePrimaryFallbacks).toEqual([
       { stage: "catalog", origin: "jev", kind: "invalidRequest", status: 422, count: catalogThrown },
-      { stage: "surface-check", origin: "jev", kind: "invalidRequest", status: 422, count: claimThrown },
+      { stage: "confirm", origin: "jev", kind: "invalidRequest", status: 422, count: confirmThrown },
     ]);
   });
 
@@ -13535,28 +13538,25 @@ describe("判定の主が落ちて切り替わった理由と、読めない応�
     const recording = recordingOfRequirementsAndSurface(SURFACE_ONE_UNWRITABLE_1049);
     const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
     const primary = throwingPrimary(
-      isClaimCheckRequest,
+      isCatalogRequest,
       () => new JevAdapterError("invalidRequest", "要求が不正です", 422),
       base,
     );
     const fallback = fakeLlmJudge({
       ...catalogAnswers(),
       ...coverAnswersFor([]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("not-stated", 0.9),
+      // 再点検が根拠を取れない答えを返す → 未点検で確定できない
       [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
       [surfaceRecheckEvidenceQuestionName(0)]: choice(SURFACE_RECHECK_NO_EVIDENCE, 0.9),
     });
 
     const result = await runPlan(
-      makePlanInput(recording.client, judgeWithFallback(primary.judge, fallback), ANSWER_NONE, {
-        recheckJudge: fallback,
-      }),
+      makePlanInput(recording.client, judgeWithFallback(primary.judge, fallback), ANSWER_NONE),
     );
 
     expect(result.kind).toBe("cannot-confirm");
     expect(result.judgePrimaryFallbacks).toEqual([
-      { stage: "surface-check", origin: "jev", kind: "invalidRequest", status: 422, count: primary.thrown() },
+      { stage: "catalog", origin: "jev", kind: "invalidRequest", status: 422, count: primary.thrown() },
     ]);
   });
 
@@ -13765,8 +13765,13 @@ describe("判定の主が落ちて切り替わった理由と、読めない応�
       }),
       // 1 往復目の問い（3 件）
       structured({ questions: [questionOf("OI-a1", "Q-1"), questionOf("OI-a2", "Q-2"), questionOf("OI-a3", "Q-3")] }),
-      // 1 往復目の差分の洗い出し
-      structured(SURFACE_OUTPUT_CLEAR),
+      // 1 往復目の差分の洗い出し（申告 1 件。Plan は再点検 1 回で決めるので、判定の実試行が 1 増える）
+      structured({
+        ambiguities: [],
+        unwritable: [
+          { id: "U-diff", requirementId: "R:A:Q1-1", part: "差分の部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+        ],
+      }),
       // 2 往復目の問い（残った 2 件）
       structured({ questions: [questionOf("OI-a2", "Q-1"), questionOf("OI-a3", "Q-2")] }),
       // 2 往復目の差分の洗い出し
@@ -13789,6 +13794,8 @@ describe("判定の主が落ちて切り替わった理由と、読めない応�
         for (const [name, question] of Object.entries(request.questions)) {
           if (name.startsWith("plan-triage:")) answers[name] = choice("vocabulary-hole", 0.9);
           else if (name.startsWith("plan-support:")) answers[name] = choice("supports", 0.95);
+          else if (name.startsWith("plan-recheck-kind:")) answers[name] = choice("vocabulary-hole", 0.9);
+          else if (name.startsWith("plan-recheck-evidence:")) answers[name] = choice("記録", 0.9);
           else if (name.startsWith(`${freeTextQuestionName("")}`)) answers[name] = choice("new-requirement", 0.9);
           else if (question.kind === "noul") answers[name] = noul(1);
           else if (question.kind === "choice") answers[name] = choice("c1", 0.9);
@@ -13831,6 +13838,158 @@ describe("判定の主が落ちて切り替わった理由と、読めない応�
     );
     const judge = Object.values(result.judgeAttemptsByAdapter ?? {}).reduce((total, value) => total + value, 0);
     expect(generation + judge).toBe(AGENT_LIMITS.callCount);
+  });
+});
+
+// ── Issue #1050：Plan は申告の点検の仕分けと裏付けを飛ばし、独立の再点検 1 回で決める ──────────
+
+describe("Plan は申告の点検の仕分けと裏付けを飛ばし、独立の再点検 1 回で決める（Issue #1050）", () => {
+  /** 初回の洗い出しの申告 1 件（制約 ID は文書に実在する） */
+  const CLAIM_ON_R1 = {
+    ambiguities: [],
+    unwritable: [
+      { id: "U-0", requirementId: "R-1", part: "部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+    ],
+  };
+  /** 差分の洗い出しの申告 1 件（差分の要件に由来する） */
+  const CLAIM_ON_ANSWER = {
+    ambiguities: [],
+    unwritable: [
+      { id: "U-0", requirementId: "R:A:Q1-1", part: "差分の部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+    ],
+  };
+
+  /**
+   * 主（偽の Jev）と落とし先（偽の LLM）を合成した口。**申告の点検の要求に限って**、主は adapter の
+   * 誤り（422）を投げ、落とし先は確信度なしで答える。申告の点検の要求の実試行を口ごとに数える。
+   */
+  function compositeForClaimCheck() {
+    const base = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswersFor(["A:Q1-1"]),
+    });
+    const thrownPrimary = throwingPrimary(
+      isClaimCheckRequest,
+      () => new JevAdapterError("invalidRequest", "申告の点検で落ちた", 422),
+      base,
+    );
+    let primaryClaimAttempts = 0;
+    const primary: Judge = {
+      source: "jev",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (isClaimCheckRequest(request)) primaryClaimAttempts += 1;
+        return thrownPrimary.judge.judge(request);
+      },
+    };
+    const fallbackInner = fakeLlmJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswersFor(["A:Q1-1"]),
+      // 確信度なしで答える（仕分けも再点検も）
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole"),
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole"),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録"),
+    });
+    let fallbackClaimAttempts = 0;
+    const fallback: Judge = {
+      source: "llm",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (isClaimCheckRequest(request)) fallbackClaimAttempts += 1;
+        return fallbackInner.judge(request);
+      },
+    };
+    return {
+      judge: judgeWithFallback(primary, fallback),
+      primaryClaimAttempts: () => primaryClaimAttempts,
+      fallbackClaimAttempts: () => fallbackClaimAttempts,
+      claimAttempts: () => primaryClaimAttempts + fallbackClaimAttempts,
+    };
+  }
+
+  it("初回の点検は再点検 1 回だけで、主の Jev は呼ばれず、切り替えの行も 0 行", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(CLAIM_ON_R1),
+    ]);
+    const composite = compositeForClaimCheck();
+
+    const result = await runPlan(makePlanInput(recording.client, composite.judge, ANSWER_NONE));
+
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    expect(result.plan.accepted_unwritable).toHaveLength(1);
+    // 申告のある点検 1 回の実試行は 1（再点検の 1 回だけ）。主の Jev は呼ばれない
+    expect(composite.claimAttempts()).toBe(1);
+    expect(composite.primaryClaimAttempts()).toBe(0);
+    expect(composite.fallbackClaimAttempts()).toBe(1);
+    // 主が落ちて切り替わった行は 0 行（surface-check の切り替えの行も出ない）
+    expect(result.judgePrimaryFallbacks ?? []).toEqual([]);
+  });
+
+  it("差分の点検も再点検 1 回だけで、主の Jev は呼ばれず、切り替えの行も 0 行", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "曖昧", critical: true }], unwritable: [] }),
+      structured(questionsFor("OI-1")),
+      structured(CLAIM_ON_ANSWER),
+    ]);
+    const composite = compositeForClaimCheck();
+
+    const result = await runPlan(makePlanInput(recording.client, composite.judge, ANSWER_FIRST));
+
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    expect(result.plan.accepted_unwritable).toHaveLength(1);
+    // 差分の点検 1 回の実試行は 1（再点検の 1 回だけ）。主の Jev は呼ばれない
+    expect(composite.claimAttempts()).toBe(1);
+    expect(composite.primaryClaimAttempts()).toBe(0);
+    expect(composite.fallbackClaimAttempts()).toBe(1);
+    expect(result.judgePrimaryFallbacks ?? []).toEqual([]);
+  });
+
+  it("残りの呼び出しが 1 のときは再点検の口が 1 回呼ばれ、その後段 surface-check が call-limit で止まる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(CLAIM_ON_R1),
+    ]);
+    const judge = createFakeJudge(catalogAnswers());
+    const recheckInner = createFakeJudge({
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
+    });
+    let recheckCalls = 0;
+    const recheckJudge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        recheckCalls += 1;
+        return recheckInner.judge(request);
+      },
+    };
+
+    const result = await runPlan(
+      makePlanInput(recording.client, judge, ANSWER_NONE, {
+        limits: { ...AGENT_LIMITS, callCount: 5 },
+        recheckJudge,
+      }),
+    );
+
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.reason).toBe("call-limit");
+    expect(result.failure?.stage).toBe("surface-check");
+    expect(result.failure?.kind).toBe("call-limit");
+    // 残りの 1 回を再点検が使い、その後の門で止まる
+    expect(recheckCalls).toBe(1);
+    // 往復の記録の申告の点検には再点検の判定の行が残り、完了の印は偽
+    expect(result.surfaceCheck.completed).toBe(false);
+    expect(result.surfaceCheck.judgments.map((judgment) => judgment.questionId)).toEqual([
+      "plan-recheck-kind:0",
+      "plan-recheck-evidence:0",
+    ]);
+    expect(result.surfaceCheck.accepted).toBe(1);
   });
 });
 

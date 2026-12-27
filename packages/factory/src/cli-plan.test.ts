@@ -1952,8 +1952,9 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
     const judge = createFakeJudge({
       ...catalogAnswers(),
       ...coverAnswers([]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      // Plan は仕分けと裏付けを飛ばし、再点検 1 回で決める（Issue #1050）
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
     const dir = `${directory}/surface-check`;
     const answersPath = "surface-check-answers.json";
@@ -1985,10 +1986,10 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
     expect(record.surface_check.unchecked).toBe(0);
     // 最後まで点検し終えている
     expect(record.surface_check.completed).toBe(true);
-    // 判定の記録（点検の番号・問いの ID・答え・確信度・モデルの版・adapter）
+    // 判定の記録（再点検の分類・根拠の 2 問。点検の番号・問いの ID・答え・確信度・モデルの版・adapter）
     expect(record.surface_check.judgments).toEqual([
-      { check: 1, question_id: "plan-triage:0", answer: "vocabulary-hole", confidence: 0.9, model: "fake-judge", answered_by: "fake" },
-      { check: 1, question_id: "plan-support:0", answer: "supports", confidence: 0.95, model: "fake-judge", answered_by: "fake" },
+      { check: 1, question_id: "plan-recheck-kind:0", answer: "vocabulary-hole", confidence: 0.9, model: "fake-judge", answered_by: "fake" },
+      { check: 1, question_id: "plan-recheck-evidence:0", answer: "記録", confidence: 0.9, model: "fake-judge", answered_by: "fake" },
     ]);
     // 別ファイルの診断（`plan-surface-check.json`）に、申告 1 件の対応が残る
     const diagnostic = await readSurfaceCheck(dir);
@@ -2002,18 +2003,18 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
         reason: "理由",
         constraint_ids: ["記録"],
         doc_version: "v1",
-        stage: "support",
-        classification: "supports",
+        stage: "recheck",
+        classification: "vocabulary-hole",
         adapter: "fake",
-        confidence: 0.95,
-        evidence_id: null,
+        confidence: 0.9,
+        evidence_id: "記録",
       },
     ]);
     // 確定したので Build が流れる
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
-  it("仕分けの束が例外でも、聞き直しで答えが返れば確定し、診断に救われた印（束の例外）が残る", async () => {
+  it("再点検の束が例外でも、聞き直しで答えが返れば確定し、診断に救われた印（束の例外）が残る", async () => {
     const recording = createRecordingClient([
       structured(REQUIREMENT_LIST_OUTPUT),
       structured(REVERSE_CHECK_OUTPUT),
@@ -2023,16 +2024,16 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
     const answering = createFakeJudge({
       ...catalogAnswers(),
       ...coverAnswers([]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
-    // 仕分けの束（1 回目）だけ例外で返し、申告ごとの聞き直し（2 回目）は答える（Issue #1006）
-    let triageCalls = 0;
+    // 再点検の束（1 回目）だけ例外で返し、申告ごとの聞き直し（2 回目）は答える（Issue #1006・#1050）
+    let recheckCalls = 0;
     const judge: Judge = {
       async judge(request: JudgeRequest): Promise<JudgeResponse> {
-        if (Object.keys(request.questions).some((name) => name.startsWith("plan-triage:"))) {
-          triageCalls += 1;
-          if (triageCalls === 1) throw new OpenAiAdapterError("timeout", "秘密の文");
+        if (Object.keys(request.questions).some((name) => name.startsWith("plan-recheck-"))) {
+          recheckCalls += 1;
+          if (recheckCalls === 1) throw new OpenAiAdapterError("timeout", "秘密の文");
         }
         return answering.judge(request);
       },
@@ -2063,14 +2064,15 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
     expect(record.outcome).toBe("confirmed");
     expect(record.surface_check.accepted).toBe(1);
     expect(record.surface_check.unchecked).toBe(0);
-    expect(triageCalls).toBe(2);
+    expect(recheckCalls).toBe(2);
     // 診断ファイルには、束の例外の段・出どころ・種類（救われた印）が残る
     const diagnostic = await readSurfaceCheck(dir);
     expect(diagnostic.claims[0]).toMatchObject({
       index: 0,
-      stage: "support",
-      classification: "supports",
-      bundle_failures: [{ stage: "triage", origin: "llm", kind: "timeout" }],
+      stage: "recheck",
+      classification: "vocabulary-hole",
+      evidence_id: "記録",
+      bundle_failures: [{ stage: "recheck", origin: "llm", kind: "timeout" }],
     });
     // 答えが返ったので、未点検の例外の欄は持たない。文も載らない
     expect(diagnostic.claims[0]).not.toHaveProperty("unchecked_origin");
@@ -2146,7 +2148,7 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
     expect(lines.some((line) => line.includes("not-stated"))).toBe(true);
   });
 
-  it("裏付けの予算が尽きても、仕分けまでに得た分類と判定が plan-record に残る（completed は false）", async () => {
+  it("再点検の前に予算が尽きると、申告は「未実行」のまま残る（completed は false）", async () => {
     const hugeUsage: LlmUsage = {
       inputTokens: 0,
       cachedInputTokens: 0,
@@ -2160,30 +2162,13 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
         { id: "U-1", requirementId: "R-2", part: "部分 1", constraintIds: ["合計"], reason: "理由 1", alternative: "代案 1" },
       ],
     };
+    // 洗い出しの応答で予算を使い切る → 再点検の予約が失敗する
     const recording = createRecordingClient([
       structured(REQUIREMENT_LIST_OUTPUT),
       structured(REVERSE_CHECK_OUTPUT),
-      structured(surface),
+      structured(surface, hugeUsage),
     ]);
-    // 仕分けの判定は答えつつ、巨大な usage（LLM の adapter）で予算を使い切る → 裏付けの予約が失敗する
-    const triageAnswers: Record<string, JudgeAnswer> = {
-      [surfaceTriageQuestionName(0)]: choice("not-a-problem", 0.9),
-      [surfaceTriageQuestionName(1)]: choice("vocabulary-hole", 0.9),
-    };
-    const judge: Judge = {
-      async judge(request: JudgeRequest): Promise<JudgeResponse> {
-        const answers: Record<string, JudgeAnswer> = {};
-        let triage = false;
-        for (const name of Object.keys(request.questions)) {
-          if (name.startsWith("plan-triage:")) triage = true;
-          answers[name] = triageAnswers[name] ?? choice("supports", 0.9);
-        }
-        // 仕分けの呼び出しだけ巨大な usage（LLM の adapter）で予算を使い切る → 裏付けの予約が失敗する
-        return triage
-          ? { answers, inputTokens: 0, usage: hugeUsage, model: "judge", answeredBy: "llm" }
-          : { answers, inputTokens: 0, model: "judge", answeredBy: "fake" };
-      },
-    };
+    const judge = createFakeJudge({ ...catalogAnswers(), ...coverAnswers([]) });
     const dir = `${directory}/surface-check-partial`;
     const answersPath = "surface-check-partial-answers.json";
     const spy = vi.spyOn(runModule, "runGeneration");
@@ -2211,16 +2196,17 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
     expect(record.outcome).toBe("stopped");
     expect(record.failure?.stage).toBe("surface-check");
     expect(record.failure?.kind).toBe("budget");
-    // 途中までの分類と判定が記録に残る（全件 0 と区別できる）
+    // 再点検の前に止まったので、件数も判定の行も空で、完了の印は偽（Issue #1050）
     expect(record.surface_check.completed).toBe(false);
-    expect(record.surface_check.dropped).toBe(1);
-    expect(record.surface_check.judgments).toHaveLength(2);
-    expect(record.surface_check.judgments.map((judgment) => judgment.answer)).toEqual(["not-a-problem", "vocabulary-hole"]);
-    // 途中停止でも、申告 1 件ずつの診断が別ファイルに残る（落とした 1 件目と、裏付けの前に止まった 2 件目）
+    expect(record.surface_check.accepted).toBe(0);
+    expect(record.surface_check.dropped).toBe(0);
+    expect(record.surface_check.judgments).toEqual([]);
+    // 途中停止でも、申告 1 件ずつの診断が別ファイルに残る（どちらも「未実行」）
     const diagnostic = await readSurfaceCheck(dir);
-    expect(diagnostic.claims).toHaveLength(2);
-    expect(diagnostic.claims[0]).toMatchObject({ index: 0, stage: "triage", classification: "not-a-problem" });
-    expect(diagnostic.claims[1]).toMatchObject({ index: 1, stage: "triage", classification: "vocabulary-hole" });
+    expect(diagnostic.claims).toEqual([
+      expect.objectContaining({ index: 0, stage: "unexecuted", classification: "unexecuted" }),
+      expect.objectContaining({ index: 1, stage: "unexecuted", classification: "unexecuted" }),
+    ]);
   });
 
   it("最初の判定の予約が失敗しても、診断ファイルに全申告が未実行で残る（申告 0 件と区別できる）", async () => {
@@ -2416,8 +2402,9 @@ describe("差分点検でも、受理・未点検・途中停止の記録を pla
     const judge = createFakeJudge({
       ...catalogAnswers(),
       ...coverAnswers(["A:Q1-1", "A:Q1-2", "A:Q1-3"]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      // Plan は仕分けと裏付けを飛ばし、再点検 1 回で決める（Issue #1050）
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
     const dir = `${directory}/diff-accepted`;
     const answersPath = "diff-accepted-answers.json";
@@ -2446,14 +2433,14 @@ describe("差分点検でも、受理・未点検・途中停止の記録を pla
     expect(record.surface_check.accepted).toBe(1);
     expect(record.surface_check.completed).toBe(true);
     expect(record.surface_check.judgments.map((judgment) => judgment.question_id)).toEqual([
-      "plan-triage:0",
-      "plan-support:0",
+      "plan-recheck-kind:0",
+      "plan-recheck-evidence:0",
     ]);
     expect(record.diff_reviews).toEqual([{ round: 1, added: 3, open_issues: 0, accepted_unwritable: 1, out_of_scope: NO_CLI_OUT_OF_SCOPE, inherit: cliInherit({ no_parent: 3 }) }]);
     // 別ファイルの診断に、差分の申告 1 件が残る
     const diagnostic = await readSurfaceCheck(dir);
     expect(diagnostic.claims).toEqual([
-      expect.objectContaining({ index: 0, requirement_id: "R:A:Q1-1", stage: "support", classification: "supports" }),
+      expect.objectContaining({ index: 0, requirement_id: "R:A:Q1-1", stage: "recheck", classification: "vocabulary-hole" }),
     ]);
     expect(spy).toHaveBeenCalledTimes(1);
   });
@@ -2563,7 +2550,7 @@ describe("差分点検でも、受理・未点検・途中停止の記録を pla
     ]);
   });
 
-  it("差分の点検の裏付けが途中で止まっても、仕分けまでの記録が plan-record に残る（completed は false）", async () => {
+  it("差分の点検の再点検の前に予算が尽きると、申告は「未実行」のまま残る（completed は false）", async () => {
     const hugeUsage: LlmUsage = {
       inputTokens: 0,
       cachedInputTokens: 0,
@@ -2575,23 +2562,11 @@ describe("差分点検でも、受理・未点検・途中停止の記録を pla
       structured(REVERSE_CHECK_OUTPUT),
       structured(SURFACE_THREE),
       structured(QUESTIONS_THREE),
-      structured(DIFF_TWO),
+      // 差分の洗い出しの応答で予算を使い切る → 差分の申告の再点検の予約が失敗する
+      structured(DIFF_TWO, hugeUsage),
     ]);
     const inner = createFakeJudge({ ...catalogAnswers(), ...coverAnswers(["A:Q1-1", "A:Q1-2", "A:Q1-3"]) });
-    const triageAnswers: Record<string, JudgeAnswer> = {
-      [surfaceTriageQuestionName(0)]: choice("not-a-problem", 0.9),
-      [surfaceTriageQuestionName(1)]: choice("vocabulary-hole", 0.9),
-    };
-    const judge: Judge = {
-      async judge(request: JudgeRequest): Promise<JudgeResponse> {
-        const hasTriage = Object.keys(request.questions).some((name) => name.startsWith("plan-triage:"));
-        if (!hasTriage) return inner.judge(request);
-        const answers: Record<string, JudgeAnswer> = {};
-        for (const name of Object.keys(request.questions)) answers[name] = triageAnswers[name] ?? choice("supports", 0.9);
-        // 仕分けの呼び出しだけ巨大な usage で予算を使い切る → 裏付けの予約が失敗する
-        return { answers, inputTokens: 0, usage: hugeUsage, model: "judge", answeredBy: "llm" };
-      },
-    };
+    const judge: Judge = { judge: (request) => inner.judge(request) };
     const dir = `${directory}/diff-partial`;
     const answersPath = "diff-partial-answers.json";
     const spy = vi.spyOn(runModule, "runGeneration");
@@ -2618,13 +2593,19 @@ describe("差分点検でも、受理・未点検・途中停止の記録を pla
     const record = await readPlanRecord(dir);
     expect(record.outcome).toBe("stopped");
     expect(record.failure?.stage).toBe("surface-check");
-    // 仕分けまでに得た分類と判定が残る（全件 0 と区別できる）
+    expect(record.failure?.kind).toBe("budget");
+    // 再点検の前に止まったので、件数も判定の行も空で、完了の印は偽（Issue #1050）
     expect(record.surface_check.completed).toBe(false);
-    expect(record.surface_check.dropped).toBe(1);
-    expect(record.surface_check.judgments).toHaveLength(2);
+    expect(record.surface_check.accepted).toBe(0);
+    expect(record.surface_check.dropped).toBe(0);
+    expect(record.surface_check.judgments).toEqual([]);
     expect(record.diff_reviews).toEqual([{ round: 1, added: 3, open_issues: 0, accepted_unwritable: 0, out_of_scope: NO_CLI_OUT_OF_SCOPE, inherit: cliInherit({ no_parent: 3 }) }]);
+    // 全申告が「未実行」で別ファイルに残る
     const diagnostic = await readSurfaceCheck(dir);
-    expect(diagnostic.claims.map((claim) => claim.classification)).toEqual(["not-a-problem", "vocabulary-hole"]);
+    expect(diagnostic.claims.map((claim) => [claim.stage, claim.classification])).toEqual([
+      ["unexecuted", "unexecuted"],
+      ["unexecuted", "unexecuted"],
+    ]);
   });
 });
 
@@ -2685,8 +2666,9 @@ describe("点検の番号を plan-record に残し、判定・診断を一意に
     ]);
     const judge = createFakeJudge({
       ...catalogAnswers(),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      // Plan は仕分けと裏付けを飛ばし、再点検 1 回で決める（Issue #1050）
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
     const dir = `${directory}/check-number`;
     const answersPath = "check-number-answers.json";
@@ -2726,16 +2708,16 @@ describe("点検の番号を plan-record に残し、判定・診断を一意に
     expect(record.outcome).toBe("stopped");
     expect(record.failure?.stage).toBe("surface-check");
     expect(record.failure?.kind).toBe("budget");
-    // 判定は、点検の番号（1=初回）つき。同じ問いの名前（添字 0）が点検で区別できる
+    // 判定は、点検の番号（1=初回）つき。再点検の 2 問が点検 1 に残る
     expect(record.surface_check.judgments.map((judgment) => [judgment.check, judgment.question_id])).toEqual([
-      [1, "plan-triage:0"],
-      [1, "plan-support:0"],
+      [1, "plan-recheck-kind:0"],
+      [1, "plan-recheck-evidence:0"],
     ]);
     expect(record.surface_check.completed).toBe(false);
     // 診断も点検の番号つき。申告 0 件の点検（2）は空、途中停止の点検（3）は未実行
     const diagnostic = await readSurfaceCheck(dir);
     expect(diagnostic.claims.map((claim) => [claim.check, claim.index, claim.classification])).toEqual([
-      [1, 0, "supports"],
+      [1, 0, "vocabulary-hole"],
       [3, 0, "unexecuted"],
     ]);
     // 差分点検の記録は往復ごとに 2 件（停止した往復も数える）
@@ -2791,8 +2773,9 @@ describe("差分点検・§3：受理済み申告の再申告を除いた記録�
     const judge = createFakeJudge({
       ...catalogAnswers(),
       ...coverAnswers(["A:Q1-1"]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      // Plan は仕分けと裏付けを飛ばし、再点検 1 回で決める（Issue #1050）
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
     const dir = `${directory}/dedup-record`;
     const answersPath = "dedup-answers.json";
@@ -2861,8 +2844,9 @@ describe("差分点検・§3：受理済み申告の再申告を除いた記録�
     const judge = createFakeJudge({
       ...catalogAnswers(),
       ...coverAnswers(["A:Q1-1"]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      // Plan は仕分けと裏付けを飛ばし、再点検 1 回で決める（Issue #1050）
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
     const dir = `${directory}/dedup-stop`;
     const answersPath = "dedup-stop-answers.json";
@@ -2929,8 +2913,9 @@ describe("差分点検・§3：受理済み申告の再申告を除いた記録�
     const judge = createFakeJudge({
       ...catalogAnswers(),
       ...coverAnswers(["A:Q1-1"]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      // Plan は仕分けと裏付けを飛ばし、再点検 1 回で決める（Issue #1050）
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
     const dir = `${directory}/dedup-constraint-stop`;
     const answersPath = "dedup-constraint-stop-answers.json";
