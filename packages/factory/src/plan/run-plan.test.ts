@@ -11,7 +11,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { checkConfirmedPlan, HOST_CAPABILITIES, isConfirmationValid, planDigest, type ConfirmedPlan, type PlanAcceptedUnwritable, type PlanOpenIssue, type PlanPart, type PlanRequirement } from "@musunest/appspec-schema";
 import { sha256Hex } from "@musunest/spec-engine";
-import { buildCatalogTraceDiagnostic, buildPlanCliRecord, createPlanTranscript, planStopReasonLine, writeConfirmationBody } from "../cli-plan.js";
+import { buildCatalogTraceDiagnostic, buildDiffInputTraceDiagnostic, buildPlanCliRecord, buildSurfaceCheckDiagnostic, createPlanTranscript, planStopReasonLine, writeConfirmationBody } from "../cli-plan.js";
 import { createFakeJudge } from "../judge-fake.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "../judge.js";
 import { createJevJudge, type JevFetch } from "../judge-jev.js";
@@ -29,6 +29,7 @@ import type {
 import type { RecordedCall } from "../llm-fake.js";
 import {
   DEFAULT_PLAN_JUDGE_THRESHOLD,
+  acceptedUnwritableIdsOf,
   ancestorDecisionReason,
   ancestorDecisionValue,
   buildPlanDiffInputTrace,
@@ -12997,6 +12998,372 @@ describe("系統の答えで重大な観点を閉じる（Issue #1043）", () =>
     expect(result.plan.decisions.some((decision) => decision.id === "D:ancestor:OI:catalog:R:A:Q2-2:counted-state")).toBe(
       false,
     );
+  });
+});
+
+// ── Issue #1047：受理した「書けない」の申告の部分 ID と代わりの案の ID を、コードで一意にする ──────────
+
+/** 受理した申告の 1 対 1 の対応（部分・代わりの案・了承除外・受理した控え）を確かめる（Issue #1047） */
+function expectAcceptedUnwritableOneToOne(
+  result: PlanResult,
+  expected: readonly { readonly partId: string; readonly alternativeId: string }[],
+): void {
+  expect(result.kind).toBe("confirmed");
+  if (result.kind !== "confirmed") return;
+  expect(
+    result.plan.accepted_unwritable.map((entry) => ({
+      partId: entry.part_id,
+      alternativeId: entry.alternative_id,
+    })),
+  ).toEqual(expected);
+  const parts = result.plan.requirements.flatMap((requirement) =>
+    requirement.parts
+      .filter((part) => part.disposition === "accepted_removal")
+      .map((part) => part.id),
+  );
+  expect(parts).toEqual(expected.map((entry) => entry.partId));
+  const requirementIds = result.plan.requirements.map((requirement) => requirement.id);
+  expect(requirementIds.filter((id) => expected.some((entry) => entry.alternativeId === id))).toEqual(
+    expected.map((entry) => entry.alternativeId),
+  );
+  const traceRows = result.diffInputTrace ?? [];
+  const last = traceRows[traceRows.length - 1];
+  expect(last).toBeDefined();
+  const snapshots = last?.recheck.snapshots ?? [];
+  expect(
+    snapshots.map((snapshot) => ({
+      partId: snapshot.partId,
+      alternativeId: snapshot.alternativeId,
+    })),
+  ).toEqual(expected);
+}
+
+describe("受理した「書けない」の申告の部分 ID と代わりの案の ID を、コードで一意にする（Issue #1047）", () => {
+  it("ID が重ならない走り（初回と差分の双方で申告が 1 件ずつ受理される）は、要求の列・結果・記録・CLI の書き出し・確定した仕様の SHA-256 が 35fedb2 とバイト列で同じ", async () => {
+    const initialClaim = {
+      id: "U-0",
+      requirementId: "R-1",
+      part: "初回の部分",
+      constraintIds: ["記録"],
+      reason: "理由",
+      alternative: "代案",
+    };
+    const diffClaim = {
+      id: "U-9",
+      requirementId: "R:A:Q1-1",
+      part: "差分の部分",
+      constraintIds: ["記録"],
+      reason: "理由",
+      alternative: "代案",
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "曖昧", critical: true }], unwritable: [initialClaim] }),
+      structured(questionsFor("OI-1")),
+      structured({ ambiguities: [], unwritable: [diffClaim] }),
+    ]);
+    const innerJudge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+    });
+    // 生成（llm）と判定（judge）の要求を、種別付きで 1 つの列に呼び出し順で積む（Issue #1016 の 8 と同じ）
+    const calls: { kind: "llm" | "judge"; request: unknown }[] = [];
+    const innerClient = recording.client;
+    const client: LlmClient = {
+      async callStructured<T>(request: LlmStructuredRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callStructured<T>(request);
+      },
+      async callWithTools(request: LlmToolRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callWithTools(request);
+      },
+    };
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        calls.push({ kind: "judge", request });
+        return innerJudge.judge(request);
+      },
+    };
+
+    const result = await runPlan(makePlanInput(client, judge, ANSWER_FIRST));
+
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 初回と差分で、それぞれ別の ID の申告が 1 件ずつ受理された（規則が 1 度も働かない走り）
+    expect(
+      result.plan.accepted_unwritable.map((entry) => ({ partId: entry.part_id, alternativeId: entry.alternative_id })),
+    ).toEqual([
+      { partId: "P:U-0", alternativeId: "R:alt:U-0" },
+      { partId: "P:U-9", alternativeId: "R:alt:U-9" },
+    ]);
+    const ordered = await Promise.all(
+      calls.map(async (call) => ({ kind: call.kind, sha: await sha256Hex(JSON.stringify([call.kind, call.request])) })),
+    );
+    const record = buildPlanCliRecord({ result, transcript: createPlanTranscript(), budgetUsd: 10, planId: "plan-1" });
+    const surfaceCheckRecord = buildSurfaceCheckDiagnostic({ result, planId: "plan-1" });
+    const diffInputTrace = buildDiffInputTraceDiagnostic({ result, planId: "plan-1" });
+    const catalogTrace = buildCatalogTraceDiagnostic({ result, planId: "plan-1" });
+    expect(ordered.map((call) => call.kind)).toEqual([
+      "llm",
+      "llm",
+      "judge",
+      "llm",
+      "judge",
+      "judge",
+      "llm",
+      "judge",
+      "llm",
+      "judge",
+      "judge",
+      "judge",
+    ]);
+    expect(ordered.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
+      "4eae7a58cb906d2aaf796c5fcc439052a1fc903359dbec772777b2715018dcfc",
+      "3a83ee3a5e089f5700ee0dcfbcd3d7f414389267f89441581c6ced9976bafa10",
+      "ee06509d7ea099d80f83221cc0aa252df01279cfb1e4a15bdae68356a9622dc1",
+      "7547d5bb6cf12e1dc9733aeb99dbb27abbc90337a03a9ccbd4d37cbec8041224",
+      "7e4398269b69ef2ee5386068971d654bc1c039f9286468e3296318ee8b6febdd",
+      "5bf4a6fb75a5709c4035f9ffe644f1ca4816a79bf336db61c002026890d89886",
+      "2a1d6d62a9783703597bf02f406b8014e4a0a9c163d0e694c39907d862403002",
+      "e5d257b815c07fe70af8cf944a8f3f9476e7f2ac1f4429c55acd67cda64a4ea1",
+    ]);
+    expect(await sha256Hex(JSON.stringify(result))).toBe("82648dc701c1527ef69af35c348dfbb79b44b9c31b4bb8ef6e428e59ead4d22d");
+    expect(await sha256Hex(JSON.stringify(record))).toBe("c8a6e655c653add1d9bd6743a72e45be5bd722dfd42cc96234a8bb91058d0b24");
+    expect(await sha256Hex(JSON.stringify(surfaceCheckRecord))).toBe(
+      "ec20c7b972a55796ce4e844e0e36c0c2f8f60254c29773fdefe8937039dec9d3",
+    );
+    expect(await sha256Hex(JSON.stringify(diffInputTrace))).toBe("a76d494330bd186ddaddee489e779bc55d2e468b126a7f961fda743583c663aa");
+    expect(await sha256Hex(JSON.stringify(catalogTrace))).toBe("e23853e00937c809c4d9e69ddec4041dac02c767790711cd9ea232db27d03a49");
+    expect(result.plan.confirmation.sha256).toBe("ea5ff2c1b3edb9b0f92bdea18fb2d881d32ca05427e2cf67dfffec09630fb696");
+    expect(result.plan.confirmation.sha256).toBe(await planDigest(result.plan));
+  });
+
+  /** 初回と差分で申告が 1 件ずつ受理される走り（ID は同じ）の台本 */
+  function recordingSameIdAcrossRounds(): ReturnType<typeof createRecordingClient> {
+    const initialClaim = {
+      id: "U-2",
+      requirementId: "R-1",
+      part: "初回の部分",
+      constraintIds: ["記録"],
+      reason: "理由",
+      alternative: "代案",
+    };
+    const diffClaim = {
+      id: "U-2",
+      requirementId: "R:A:Q1-1",
+      part: "差分の部分",
+      constraintIds: ["記録"],
+      reason: "理由",
+      alternative: "代案",
+    };
+    return createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "曖昧", critical: true }], unwritable: [initialClaim] }),
+      structured(questionsFor("OI-1")),
+      structured({ ambiguities: [{ id: "OI-diff", requirementId: "R:A:Q1-1", text: "差分の曖昧", critical: true }], unwritable: [diffClaim] }),
+      structured(questionsFor("OI-diff")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+  }
+
+  it("ID の組を決める純粋な関数：未使用ならそのまま・片方でも使用済みなら両方に #2・#2 の片方だけが使用済みでも #3 へ進む", () => {
+    const empty = { claimId: "U-2", usedPartIds: new Set<string>(), usedRequirementIds: new Set<string>() };
+    expect(acceptedUnwritableIdsOf(empty)).toEqual({ partId: "P:U-2", alternativeId: "R:alt:U-2" });
+    // 関係の無い使用済みの ID は影響しない
+    expect(
+      acceptedUnwritableIdsOf({
+        ...empty,
+        usedPartIds: new Set(["P:U-3"]),
+        usedRequirementIds: new Set(["R:alt:U-3"]),
+      }),
+    ).toEqual({ partId: "P:U-2", alternativeId: "R:alt:U-2" });
+    // 部分だけ・要件だけ・両方が使用済みの 3 つの形でも、両方に #2 が付く
+    for (const used of [
+      { usedPartIds: new Set(["P:U-2"]), usedRequirementIds: new Set<string>() },
+      { usedPartIds: new Set<string>(), usedRequirementIds: new Set(["R:alt:U-2"]) },
+      { usedPartIds: new Set(["P:U-2"]), usedRequirementIds: new Set(["R:alt:U-2"]) },
+    ]) {
+      expect(acceptedUnwritableIdsOf({ claimId: "U-2", ...used })).toEqual({
+        partId: "P:U-2#2",
+        alternativeId: "R:alt:U-2#2",
+      });
+    }
+    // #2 の片方だけが使用済みでも、両方が未使用になる最小の番号（#3）へ進む
+    expect(
+      acceptedUnwritableIdsOf({
+        claimId: "U-2",
+        usedPartIds: new Set(["P:U-2", "P:U-2#2"]),
+        usedRequirementIds: new Set(["R:alt:U-2"]),
+      }),
+    ).toEqual({ partId: "P:U-2#3", alternativeId: "R:alt:U-2#3" });
+    expect(
+      acceptedUnwritableIdsOf({
+        claimId: "U-2",
+        usedPartIds: new Set(["P:U-2"]),
+        usedRequirementIds: new Set(["R:alt:U-2", "R:alt:U-2#2"]),
+      }),
+    ).toEqual({ partId: "P:U-2#3", alternativeId: "R:alt:U-2#3" });
+    // コードが付けた番号つきの ID と同じ字面を、後の往復の申告が返しても重ならない
+    expect(
+      acceptedUnwritableIdsOf({
+        claimId: "U-2#2",
+        usedPartIds: new Set(["P:U-2", "P:U-2#2"]),
+        usedRequirementIds: new Set(["R:alt:U-2", "R:alt:U-2#2"]),
+      }),
+    ).toEqual({ partId: "P:U-2#2#2", alternativeId: "R:alt:U-2#2#2" });
+  });
+
+  it("初回と差分の申告が同じ ID でも、コードが決めた別の ID で確定し、部分・代わりの案・了承除外・控えが 1 対 1 で対応する", async () => {
+    const recording = recordingSameIdAcrossRounds();
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1", "R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+
+    expectAcceptedUnwritableOneToOne(result, [
+      { partId: "P:U-2", alternativeId: "R:alt:U-2" },
+      { partId: "P:U-2#2", alternativeId: "R:alt:U-2#2" },
+    ]);
+    if (result.kind !== "confirmed") return;
+    expect(await checkConfirmedPlan(result.plan)).toEqual([]);
+  });
+
+  it("1 つの応答の中で 2 件が同じ ID（別々の要件）でも、コードが決めた別の ID で確定し、4 か所が 1 対 1 で対応する", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({
+        ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "曖昧", critical: true }],
+        unwritable: [
+          { id: "U-2", requirementId: "R-1", part: "部分 A", constraintIds: ["記録"], reason: "理由 A", alternative: "代案 A" },
+          { id: "U-2", requirementId: "R-2", part: "部分 B", constraintIds: ["記録"], reason: "理由 B", alternative: "代案 B" },
+        ],
+      }),
+      structured(questionsFor("OI-1")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceTriageQuestionName(1)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      [surfaceSupportQuestionName(1)]: choice("supports", 0.95),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+
+    expectAcceptedUnwritableOneToOne(result, [
+      { partId: "P:U-2", alternativeId: "R:alt:U-2" },
+      { partId: "P:U-2#2", alternativeId: "R:alt:U-2#2" },
+    ]);
+    if (result.kind !== "confirmed") return;
+    expect(await checkConfirmedPlan(result.plan)).toEqual([]);
+  });
+
+  it("1 つの応答の中で 2 件が同じ ID（同じ要件の別の部分）でも、コードが決めた別の ID で確定し、4 か所が 1 対 1 で対応する", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({
+        ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "曖昧", critical: true }],
+        unwritable: [
+          { id: "U-2", requirementId: "R-1", part: "部分 A", constraintIds: ["記録"], reason: "理由 A", alternative: "代案 A" },
+          { id: "U-2", requirementId: "R-1", part: "部分 B", constraintIds: ["記録"], reason: "理由 B", alternative: "代案 B" },
+        ],
+      }),
+      structured(questionsFor("OI-1")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceTriageQuestionName(1)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      [surfaceSupportQuestionName(1)]: choice("supports", 0.95),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+
+    expectAcceptedUnwritableOneToOne(result, [
+      { partId: "P:U-2", alternativeId: "R:alt:U-2" },
+      { partId: "P:U-2#2", alternativeId: "R:alt:U-2#2" },
+    ]);
+    if (result.kind !== "confirmed") return;
+    expect(await checkConfirmedPlan(result.plan)).toEqual([]);
+  });
+
+  it("ID が重なった走りで、さらに後の往復に受理した 2 件を字句どおり出し直すと、2 件とも重複として除かれ、件数は増えず confirmed", async () => {
+    const initialClaim = {
+      id: "U-2",
+      requirementId: "R-1",
+      part: "初回の部分",
+      constraintIds: ["記録"],
+      reason: "理由",
+      alternative: "代案",
+    };
+    const diffClaim = {
+      id: "U-2",
+      requirementId: "R:A:Q1-1",
+      part: "差分の部分",
+      constraintIds: ["記録"],
+      reason: "理由",
+      alternative: "代案",
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "曖昧", critical: true }], unwritable: [initialClaim] }),
+      structured(questionsFor("OI-1")),
+      structured({ ambiguities: [{ id: "OI-diff", requirementId: "R:A:Q1-1", text: "差分の曖昧", critical: true }], unwritable: [diffClaim] }),
+      structured(questionsFor("OI-diff")),
+      // 2 往復目の差分の対象は R:A:Q2-1。2 件とも対象外の要件を指すまま、字句どおり出し直す
+      structured({ ambiguities: [], unwritable: [initialClaim, diffClaim] }),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1", "R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+
+    expectAcceptedUnwritableOneToOne(result, [
+      { partId: "P:U-2", alternativeId: "R:alt:U-2" },
+      { partId: "P:U-2#2", alternativeId: "R:alt:U-2#2" },
+    ]);
+    if (result.kind !== "confirmed") return;
+    expect(result.diffReviews).toHaveLength(2);
+    expect(result.diffReviews[1]?.outOfScope).toEqual(
+      diffOutOfScope({
+        claims: 2,
+        deduped: 2,
+        kinds: { source: { claims: 1 }, "previous-answer": { claims: 1 } },
+        dedupedIndexes: [0, 1],
+      }),
+    );
+    expect(result.plan.accepted_unwritable).toHaveLength(2);
+    expect(await checkConfirmedPlan(result.plan)).toEqual([]);
   });
 });
 

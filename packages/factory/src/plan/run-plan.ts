@@ -1971,6 +1971,30 @@ export interface AcceptedClaimSnapshot {
 }
 
 /**
+ * 受理した「書けない」の申告を、部分の ID と代わりの案の要件 ID に写す（Issue #1047）。元の申告 ID から
+ * `P:<ID>` と `R:alt:<ID>` を組み、**どちらも未使用ならそのまま**返す。片方でも使用済みなら、`#2`・`#3`… を
+ * 順に試し、両方が未使用になる最小の番号を両方の後ろに付ける。**純粋な関数**である。
+ */
+export function acceptedUnwritableIdsOf(input: {
+  readonly claimId: string;
+  readonly usedPartIds: ReadonlySet<string>;
+  readonly usedRequirementIds: ReadonlySet<string>;
+}): { readonly partId: string; readonly alternativeId: string } {
+  const basePartId = `P:${input.claimId}`;
+  const baseAlternativeId = `R:alt:${input.claimId}`;
+  if (!input.usedPartIds.has(basePartId) && !input.usedRequirementIds.has(baseAlternativeId)) {
+    return { partId: basePartId, alternativeId: baseAlternativeId };
+  }
+  for (let suffix = 2; ; suffix += 1) {
+    const partId = `${basePartId}#${suffix}`;
+    const alternativeId = `${baseAlternativeId}#${suffix}`;
+    if (!input.usedPartIds.has(partId) && !input.usedRequirementIds.has(alternativeId)) {
+      return { partId, alternativeId };
+    }
+  }
+}
+
+/**
  * 対象外の「書けない」の申告が、**受理済みの申告の正確な再申告**か（§3 の 2・3。Issue #434）。
  * 完全一致を部分一致・空白除去・意味の推測へ広げない。部分 ID の接頭辞やモデル作の申告 ID を正本にせず、
  * `parts` と `accepted_unwritable` の実際の参照で引く。**純粋な関数**である。
@@ -3315,13 +3339,34 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
      * 差分の共通の関数に切り出した）。代わりの案の要件を足し、加えた件数を返す。
      */
     const applyAcceptedUnwritable = (items: readonly PlanUnwritable[]): number => {
+      // コードが ID の組を決めるための使用済みの集合（Issue #1047）。**Plan の全部の要件**の ID と部分 ID
+      // （確認の検査は部分 ID の重複を要件をまたいで断る）・了承除外の表・受理した控えから組み、1 件写す
+      // ごとに足す。
+      const usedPartIds = new Set<string>();
+      const usedRequirementIds = new Set<string>();
+      for (const requirement of requirements) {
+        usedRequirementIds.add(requirement.id);
+        for (const part of requirement.parts) usedPartIds.add(part.id);
+      }
+      for (const entry of acceptedUnwritable) {
+        usedPartIds.add(entry.part_id);
+        usedRequirementIds.add(entry.alternative_id);
+      }
+      for (const snapshot of acceptedClaimSnapshots) {
+        usedPartIds.add(snapshot.partId);
+        usedRequirementIds.add(snapshot.alternativeId);
+      }
       let added = 0;
       for (const item of items) {
         const index = requirements.findIndex((requirement) => requirement.id === item.requirementId);
         const target = requirements[index];
         if (target === undefined) continue;
-        const alternativeId = `R:alt:${item.id}`;
-        const part: PlanPart = { id: `P:${item.id}`, text: item.part, disposition: "accepted_removal" };
+        const { partId, alternativeId } = acceptedUnwritableIdsOf({
+          claimId: item.id,
+          usedPartIds,
+          usedRequirementIds,
+        });
+        const part: PlanPart = { id: partId, text: item.part, disposition: "accepted_removal" };
         requirements[index] = { ...target, parts: [...target.parts, part] };
         requirements.push({
           id: alternativeId,
@@ -3330,6 +3375,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           origin: { input_id: target.origin.input_id, quote: item.alternative },
           parts: [],
         });
+        usedPartIds.add(part.id);
+        usedRequirementIds.add(alternativeId);
         acceptedUnwritable.push({
           part_id: part.id,
           alternative_id: alternativeId,
