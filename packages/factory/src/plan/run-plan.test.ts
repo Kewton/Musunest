@@ -11,10 +11,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { checkConfirmedPlan, HOST_CAPABILITIES, isConfirmationValid, planDigest, type ConfirmedPlan, type PlanAcceptedUnwritable, type PlanOpenIssue, type PlanPart, type PlanRequirement } from "@musunest/appspec-schema";
 import { sha256Hex } from "@musunest/spec-engine";
-import { buildCatalogTraceDiagnostic, buildDiffInputTraceDiagnostic, buildPlanCliRecord, buildSurfaceCheckDiagnostic, createPlanTranscript, planStopReasonLine, writeConfirmationBody } from "../cli-plan.js";
+import { buildCatalogTraceDiagnostic, buildDiffInputTraceDiagnostic, buildPlanCliRecord, buildPlanOnlyResult, buildSurfaceCheckDiagnostic, createPlanTranscript, planStopReasonLine, writeConfirmationBody } from "../cli-plan.js";
 import { createFakeJudge } from "../judge-fake.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "../judge.js";
-import { createJevJudge, type JevFetch } from "../judge-jev.js";
+import { createJevJudge, DEFAULT_JEV_MAX_ATTEMPTS, JevAdapterError, type JevFetch } from "../judge-jev.js";
 import { JudgeBudgetExceededError, JudgeCallLimitExceededError } from "../judge-budget.js";
 import { OpenAiAdapterError } from "../openai.js";
 import { AGENT_LIMITS } from "../limits.js";
@@ -13364,6 +13364,473 @@ describe("受理した「書けない」の申告の部分 ID と代わりの案
     );
     expect(result.plan.accepted_unwritable).toHaveLength(2);
     expect(await checkConfirmedPlan(result.plan)).toEqual([]);
+  });
+});
+
+// ── Issue #1049：判定の主が落ちて切り替わった理由と、読めない応答の種類を残す ────────────────
+
+/** 申告（書けない）1 件を持つ P3 の応答（制約 ID は文書に実在する） */
+const SURFACE_ONE_UNWRITABLE_1049 = {
+  ambiguities: [],
+  unwritable: [
+    { id: "U-0", requirementId: "R-1", part: "部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+  ],
+};
+
+/** P1/P2 と表面の応答を組んだ台本（表面の応答を差し替えて使う） */
+function recordingOfRequirementsAndSurface(surface: unknown): ReturnType<typeof createRecordingClient> {
+  return createRecordingClient([
+    structured(REQUIREMENT_LIST_OUTPUT),
+    structured(REVERSE_CHECK_OUTPUT),
+    structured(surface),
+  ]);
+}
+
+/** 偽の LLM の判定（名乗りは llm。答えた adapter も llm にする） */
+function fakeLlmJudge(answers: Readonly<Record<string, JudgeAnswer>>): Judge {
+  const inner = createFakeJudge(answers, { model: "fake-llm" });
+  return {
+    source: "llm",
+    async judge(request: JudgeRequest): Promise<JudgeResponse> {
+      const response = await inner.judge(request);
+      return { ...response, answeredBy: "llm" };
+    },
+  };
+}
+
+/** 主（偽の Jev）と落とし先（偽の LLM）を合成した判定の口 */
+function judgeWithFallback(primary: Judge, fallback: Judge): Judge {
+  return { judge: primary.judge, primary, fallback };
+}
+
+/**
+ * 決めた条件の問いでだけ例外を返す主（偽の Jev）。ほかの問いは `base` が答える（答えた adapter は jev にする）。
+ * 例外を投げた回数も数える。
+ */
+function throwingPrimary(
+  shouldThrow: (request: JudgeRequest) => boolean,
+  makeError: () => Error,
+  base: Judge,
+): { readonly judge: Judge; readonly thrown: () => number } {
+  let thrown = 0;
+  return {
+    thrown: () => thrown,
+    judge: {
+      source: "jev",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (shouldThrow(request)) {
+          thrown += 1;
+          throw makeError();
+        }
+        const response = await base.judge(request);
+        return { ...response, answeredBy: "jev" };
+      },
+    },
+  };
+}
+
+/** 目録の問いか（問いの名前の頭が `catalog`） */
+function isCatalogRequest(request: JudgeRequest): boolean {
+  return Object.keys(request.questions).some((name) => name.startsWith("catalog"));
+}
+
+/** 切り替えも読めない応答も無い走りの CLIO の条件（指紋の材料。Issue #1049） */
+const FINGERPRINT_1049_CONDITIONS = {
+  model: "gpt-6-luna",
+  effort: "high",
+  budget_usd: 10,
+  deadline_ms: 60_000,
+  timeout_ms: null,
+  vocabulary_version: "v1",
+  prompt_version: "p1",
+  contract_version: "c1",
+  factory_version: "f1",
+  spec_engine_version: "s1",
+};
+
+describe("判定の主が落ちて切り替わった理由と、読めない応答の種類を残す（Issue #1049）", () => {
+  it("申告の点検でだけ主が 422 で落ちると、surface-check の 1 行だけが出て、件数が主の呼ばれた回数に等しい", async () => {
+    const MARK = "MARK_JEV_FALLBACK_422";
+    const recording = recordingOfRequirementsAndSurface(SURFACE_ONE_UNWRITABLE_1049);
+    const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    const primary = throwingPrimary(
+      isClaimCheckRequest,
+      () => new JevAdapterError("invalidRequest", MARK, 422),
+      base,
+    );
+    const fallback = fakeLlmJudge({
+      ...catalogAnswers(),
+      ...coverAnswersFor([]),
+      [surfaceTriageQuestionName(0)]: choice("not-a-problem", 0.9),
+    });
+
+    const result = await runPlan(
+      makePlanInput(recording.client, judgeWithFallback(primary.judge, fallback), ANSWER_NONE),
+    );
+
+    expect(result.kind).toBe("confirmed");
+    // 偽の Jev は申告の点検（束と 1 件ずつの聞き直し）で呼ばれた回数だけ落ちた
+    expect(primary.thrown()).toBeGreaterThan(0);
+    expect(result.judgePrimaryFallbacks).toEqual([
+      { stage: "surface-check", origin: "jev", kind: "invalidRequest", status: 422, count: primary.thrown() },
+    ]);
+    // 目録の行は出ない
+    expect(result.judgePrimaryFallbacks?.some((row) => row.stage === "catalog")).toBe(false);
+    // 台帳をそのまま写す（4 欄、この順）
+    expect(Object.keys(result.judgeAttemptsByAdapter ?? {})).toEqual(["jev", "llm", "fake", "unknown"]);
+    expect(result.judgeAttemptsByAdapter?.llm).toBe(primary.thrown());
+    // 例外の文に入れた目印は、結果にも記録にも出ない
+    expect(JSON.stringify(result)).not.toContain(MARK);
+    const record = buildPlanCliRecord({
+      result,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(record.judge_primary_fallbacks).toEqual([
+      { stage: "surface-check", origin: "jev", kind: "invalidRequest", status: 422, count: primary.thrown() },
+    ]);
+    expect(record.judge_attempts_by_adapter).toEqual(result.judgeAttemptsByAdapter);
+    expect(JSON.stringify(record)).not.toContain(MARK);
+  });
+
+  it("目録でも主が落ちると、段ごとに別の行になる", async () => {
+    const recording = recordingOfRequirementsAndSurface(SURFACE_ONE_UNWRITABLE_1049);
+    const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    let catalogThrown = 0;
+    let claimThrown = 0;
+    const primary: Judge = {
+      source: "jev",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (isClaimCheckRequest(request)) {
+          claimThrown += 1;
+          throw new JevAdapterError("invalidRequest", "申告の点検で落ちた", 422);
+        }
+        if (isCatalogRequest(request)) {
+          catalogThrown += 1;
+          throw new JevAdapterError("invalidRequest", "目録で落ちた", 422);
+        }
+        const response = await base.judge(request);
+        return { ...response, answeredBy: "jev" };
+      },
+    };
+    const fallback = fakeLlmJudge({
+      ...catalogAnswers(),
+      ...coverAnswersFor([]),
+      [surfaceTriageQuestionName(0)]: choice("not-a-problem", 0.9),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judgeWithFallback(primary, fallback), ANSWER_NONE));
+
+    expect(result.kind).toBe("confirmed");
+    expect(catalogThrown).toBeGreaterThan(0);
+    expect(claimThrown).toBeGreaterThan(0);
+    expect(result.judgePrimaryFallbacks).toEqual([
+      { stage: "catalog", origin: "jev", kind: "invalidRequest", status: 422, count: catalogThrown },
+      { stage: "surface-check", origin: "jev", kind: "invalidRequest", status: 422, count: claimThrown },
+    ]);
+  });
+
+  it("確定できない走りにも行が出る", async () => {
+    const recording = recordingOfRequirementsAndSurface(SURFACE_ONE_UNWRITABLE_1049);
+    const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    const primary = throwingPrimary(
+      isClaimCheckRequest,
+      () => new JevAdapterError("invalidRequest", "要求が不正です", 422),
+      base,
+    );
+    const fallback = fakeLlmJudge({
+      ...catalogAnswers(),
+      ...coverAnswersFor([]),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("not-stated", 0.9),
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice(SURFACE_RECHECK_NO_EVIDENCE, 0.9),
+    });
+
+    const result = await runPlan(
+      makePlanInput(recording.client, judgeWithFallback(primary.judge, fallback), ANSWER_NONE, {
+        recheckJudge: fallback,
+      }),
+    );
+
+    expect(result.kind).toBe("cannot-confirm");
+    expect(result.judgePrimaryFallbacks).toEqual([
+      { stage: "surface-check", origin: "jev", kind: "invalidRequest", status: 422, count: primary.thrown() },
+    ]);
+  });
+
+  it("状態コードは出どころに応じて読み、整えられない値と分類できない例外は null にする", async () => {
+    const variants: readonly {
+      readonly name: string;
+      readonly makeError: () => Error;
+      readonly origin: string;
+      readonly kind: string;
+      readonly status: number | null;
+    }[] = [
+      { name: "Jev の通信", makeError: () => new JevAdapterError("network", "通信"), origin: "jev", kind: "network", status: null },
+      { name: "Jev の打ち切り", makeError: () => new JevAdapterError("timeout", "打ち切り"), origin: "jev", kind: "timeout", status: null },
+      { name: "Jev の形の誤り", makeError: () => new JevAdapterError("malformed", "形"), origin: "jev", kind: "malformed", status: null },
+      { name: "Jev の 0 の状態コード", makeError: () => new JevAdapterError("http", "HTTP", 0), origin: "jev", kind: "http", status: null },
+      { name: "Jev の整数でない状態コード", makeError: () => new JevAdapterError("http", "HTTP", 422.5), origin: "jev", kind: "http", status: null },
+      { name: "LLM の通信", makeError: () => new OpenAiAdapterError("network", "通信"), origin: "llm", kind: "network", status: null },
+      { name: "LLM の打ち切り", makeError: () => new OpenAiAdapterError("timeout", "打ち切り"), origin: "llm", kind: "timeout", status: null },
+      { name: "LLM の形の誤り", makeError: () => new OpenAiAdapterError("malformed", "形"), origin: "llm", kind: "malformed", status: null },
+      { name: "LLM の HTTP", makeError: () => new OpenAiAdapterError("http", "HTTP", 503), origin: "llm", kind: "http", status: 503 },
+      {
+        name: "数の status を持つ普通の Error",
+        makeError: () => Object.assign(new Error("分類できない"), { status: 422 }),
+        origin: "other",
+        kind: "other",
+        status: null,
+      },
+    ];
+    for (const variant of variants) {
+      const recording = recordingOfRequirementsAndSurface(SURFACE_OUTPUT_CLEAR);
+      const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+      const primary = throwingPrimary(isCatalogRequest, variant.makeError, base);
+      const fallback = fakeLlmJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+
+      const result = await runPlan(
+        makePlanInput(recording.client, judgeWithFallback(primary.judge, fallback), ANSWER_NONE),
+      );
+
+      expect(result.kind, variant.name).toBe("confirmed");
+      expect(result.judgePrimaryFallbacks, variant.name).toEqual([
+        { stage: "catalog", origin: variant.origin, kind: variant.kind, status: variant.status, count: 1 },
+      ]);
+    }
+  });
+
+  it("混み合い（429）が Jev の試行の上限 4 回続くと、unavailable・429・件数 1 の行と jev の実試行 4 になる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+    ]);
+    let calls = 0;
+    const client: LlmClient = {
+      async callStructured<T>(request: LlmStructuredRequest): Promise<LlmStructuredResponse<T>> {
+        calls += 1;
+        // 洗い出し（3 回目の生成）で止まる。目録の判定（Jev）のあと、後段へ進まない
+        if (calls >= 3) throw new OpenAiAdapterError("malformed", "形の誤り", undefined, undefined, "schema");
+        return recording.client.callStructured<T>(request);
+      },
+      callWithTools: (request: LlmToolRequest): Promise<LlmToolResponse> => recording.client.callWithTools(request),
+    };
+    let fetchCalls = 0;
+    const fetchImpl: JevFetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ error: "busy" }), {
+        status: 429,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const jev = createJevJudge({ apiKey: "k", fetch: fetchImpl, sleep: async () => {} });
+    const fallback = fakeLlmJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+
+    const result = await runPlan(makePlanInput(client, judgeWithFallback(jev, fallback), ANSWER_NONE));
+
+    expect(DEFAULT_JEV_MAX_ATTEMPTS).toBe(4);
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.failure?.stage).toBe("surface");
+    expect(result.failure?.kind).toBe("malformed");
+    expect(fetchCalls).toBe(DEFAULT_JEV_MAX_ATTEMPTS);
+    expect(result.judgePrimaryFallbacks).toEqual([
+      { stage: "catalog", origin: "jev", kind: "unavailable", status: 429, count: 1 },
+    ]);
+    expect(result.judgeAttemptsByAdapter?.jev).toBe(DEFAULT_JEV_MAX_ATTEMPTS);
+  });
+
+  it("形の誤りの印を返すと、要件の一覧の段の記録に種類と数が出る。印の無い形の誤りは other", async () => {
+    const zero = { "no-body": 0, "not-json": 0, envelope: 0, "wrong-stage": 0, schema: 0, other: 0 };
+    for (const mark of ["schema", undefined] as const) {
+      const client: LlmClient = {
+        async callStructured<T>(): Promise<LlmStructuredResponse<T>> {
+          throw new OpenAiAdapterError("malformed", "形の誤り", undefined, undefined, mark);
+        },
+        async callWithTools(): Promise<LlmToolResponse> {
+          throw new Error("道具の呼び出しは使わない");
+        },
+      };
+      const result = await runPlan(makePlanInput(client, createFakeJudge({}), ANSWER_NONE));
+
+      expect(result.kind).toBe("stopped");
+      if (result.kind !== "stopped") continue;
+      expect(result.failure?.stage).toBe("requirements");
+      expect(result.failure?.kind).toBe("malformed");
+      const requirements = result.stages.find((stage) => stage.stage === "requirements");
+      expect(requirements?.attempts.malformed).toEqual({
+        ...zero,
+        ...(mark === undefined ? { other: 1 } : { schema: 1 }),
+      });
+    }
+  });
+
+  it("切り替えも読めない応答も無い走りは、要求の列・結果・記録・CLI の書き出しが f301d10 とバイト列で同じで、新しい欄の名前が出ない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const innerJudge = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    const calls: { kind: "llm" | "judge"; request: unknown }[] = [];
+    const innerClient = recording.client;
+    const client: LlmClient = {
+      async callStructured<T>(request: LlmStructuredRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callStructured<T>(request);
+      },
+      async callWithTools(request: LlmToolRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callWithTools(request);
+      },
+    };
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        calls.push({ kind: "judge", request });
+        return innerJudge.judge(request);
+      },
+    };
+
+    const result = await runPlan(makePlanInput(client, judge, ANSWER_NONE));
+
+    expect(result.kind).toBe("confirmed");
+    // 新しい欄は 0 件なので名前も出ない（結果）
+    expect(result).not.toHaveProperty("judgePrimaryFallbacks");
+    expect(result).not.toHaveProperty("judgeAttemptsByAdapter");
+    expect(JSON.stringify(result)).not.toContain("judgePrimaryFallbacks");
+    expect(JSON.stringify(result)).not.toContain("judgeAttemptsByAdapter");
+    // 段の attempts にも malformed の欄が無い
+    for (const stage of result.stages) expect(stage.attempts).not.toHaveProperty("malformed");
+    const record = buildPlanCliRecord({
+      result,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(record).not.toHaveProperty("judge_primary_fallbacks");
+    expect(record).not.toHaveProperty("judge_attempts_by_adapter");
+    expect(JSON.stringify(record)).not.toContain("judge_primary_fallbacks");
+    expect(JSON.stringify(record)).not.toContain("judge_attempts_by_adapter");
+    const planOnly = buildPlanOnlyResult({
+      result,
+      planSha256: result.kind === "confirmed" ? await planDigest(result.plan) : null,
+      sourceSha256: await sha256Hex(SOURCE_TEXT),
+      conditions: FINGERPRINT_1049_CONDITIONS,
+    });
+    const ordered = await Promise.all(
+      calls.map(async (call) => ({ kind: call.kind, sha: await sha256Hex(JSON.stringify([call.kind, call.request])) })),
+    );
+    // 指紋は f301d10 で採った値（Issue #1049）
+    expect(ordered.map((call) => call.kind)).toEqual(["llm", "llm", "judge", "llm", "judge"]);
+    expect(ordered.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
+      "63a82148a8cec9a15d15201f7012d806e753412d4aa109240cc6c35648c3abb1",
+    ]);
+    expect(await sha256Hex(JSON.stringify(result))).toBe(
+      "a4eaf485205ae0030d6e1c7c5d977049fe8c105ef0519fb7b74b69b8ec40f054",
+    );
+    expect(await sha256Hex(JSON.stringify(record))).toBe(
+      "3a483f92aa3384d303eb460644cbedbec8c8a6263b7d5940eeb78666f7f4f5cf",
+    );
+    expect(await sha256Hex(JSON.stringify(planOnly))).toBe(
+      "21ca83f46d3d6a9c3945e2415cb3cf81d5ac9378b48b29569231b1d39b833d15",
+    );
+  });
+
+  it("呼び出しの上限で止まった走りにも行が出て、生成の開始数と実試行の合計が 24 になる", async () => {
+    const claims = Array.from({ length: 4 }, (_value, index) => ({
+      id: `U-${index}`,
+      requirementId: index < 2 ? "R-1" : "R-2",
+      part: `部分 ${index}`,
+      constraintIds: ["記録"],
+      reason: `理由 ${index}`,
+      alternative: `代案 ${index}`,
+    }));
+    const questionOf = (issueId: string, id: string) => questionsFor(issueId, id).questions[0];
+    const recorded = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({
+        ambiguities: [
+          { id: "OI-a1", requirementId: "R-1", text: "曖昧 1", critical: true },
+          { id: "OI-a2", requirementId: "R-1", text: "曖昧 2", critical: true },
+          { id: "OI-a3", requirementId: "R-1", text: "曖昧 3", critical: true },
+        ],
+        unwritable: claims,
+      }),
+      // 1 往復目の問い（3 件）
+      structured({ questions: [questionOf("OI-a1", "Q-1"), questionOf("OI-a2", "Q-2"), questionOf("OI-a3", "Q-3")] }),
+      // 1 往復目の差分の洗い出し
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目の問い（残った 2 件）
+      structured({ questions: [questionOf("OI-a2", "Q-1"), questionOf("OI-a3", "Q-2")] }),
+      // 2 往復目の差分の洗い出し
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 3 往復目の問い（残った 1 件）
+      structured({ questions: [questionOf("OI-a3", "Q-1")] }),
+    ]);
+    let jevCalls = 0;
+    const primary: Judge = {
+      source: "jev",
+      async judge(): Promise<JudgeResponse> {
+        jevCalls += 1;
+        throw new JevAdapterError("invalidRequest", "要求が不正です", 422);
+      },
+    };
+    const fallback: Judge = {
+      source: "llm",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        const answers: Record<string, JudgeAnswer> = {};
+        for (const [name, question] of Object.entries(request.questions)) {
+          if (name.startsWith("plan-triage:")) answers[name] = choice("vocabulary-hole", 0.9);
+          else if (name.startsWith("plan-support:")) answers[name] = choice("supports", 0.95);
+          else if (name.startsWith(`${freeTextQuestionName("")}`)) answers[name] = choice("new-requirement", 0.9);
+          else if (question.kind === "noul") answers[name] = noul(1);
+          else if (question.kind === "choice") answers[name] = choice("c1", 0.9);
+        }
+        return { answers, inputTokens: 0, model: "fake-llm", answeredBy: "llm" };
+      },
+    };
+    // 毎回、提示された最初の問いだけに自由入力で答える（残りの事項を開いたままにする）
+    const responder: PlanResponder = {
+      async answer(request) {
+        const question = request.questions[0];
+        return {
+          kind: "answers",
+          answers: [
+            { id: "A-1", questionId: question?.id ?? "", revision: question?.revision ?? 1, freeText: "全員で数える" },
+          ],
+        };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+
+    const result = await runPlan(makePlanInput(recorded.client, judgeWithFallback(primary, fallback), responder));
+
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.reason).toBe("call-limit");
+    expect(jevCalls).toBeGreaterThan(0);
+    expect(result.judgePrimaryFallbacks?.length).toBeGreaterThan(0);
+    expect(result.judgeAttemptsByAdapter).toBeDefined();
+    // 段の開始（と予算・timeout の未着手）と判定の実試行の合計が、上限の 24 に等しい
+    const generation = result.stages.reduce(
+      (total, stage) =>
+        total +
+        stage.attempts.started +
+        stage.attempts.not_started.budget +
+        stage.attempts.not_started.timeout,
+      0,
+    );
+    const judge = Object.values(result.judgeAttemptsByAdapter ?? {}).reduce((total, value) => total + value, 0);
+    expect(generation + judge).toBe(AGENT_LIMITS.callCount);
   });
 });
 

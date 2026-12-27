@@ -17,6 +17,7 @@ import {
   EXIT_USAGE,
   DEFAULT_RATES,
   FACTORY_VERSION,
+  JEV_API_KEY_ENV,
   PROMPT_VERSION,
   SPEC_ENGINE_VERSION,
   TERRA_RATES,
@@ -64,6 +65,7 @@ import {
 } from "./cli-plan.js";
 import { createFakeJudge } from "./judge-fake.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "./judge.js";
+import { JevAdapterError } from "./judge-jev.js";
 import { OpenAiAdapterError } from "./openai.js";
 import type {
   LlmClient,
@@ -710,6 +712,16 @@ interface PlanCliRecordShape {
     readonly attempts: object;
     readonly retries: object;
   }[];
+  /** 判定の主が落ちて切り替わった理由（1 件以上あるときだけ。Issue #1049） */
+  readonly judge_primary_fallbacks?: readonly {
+    readonly stage: string;
+    readonly origin: string;
+    readonly kind: string;
+    readonly status: number | null;
+    readonly count: number;
+  }[];
+  /** 判定の実試行の内訳（jev・llm・fake・unknown の順。1 件以上あるときだけ。Issue #1049） */
+  readonly judge_attempts_by_adapter?: Readonly<Record<string, number>>;
   /** 段の失敗の診断（止まったときだけ。Issue #397） */
   readonly failure?: {
     readonly stage: string;
@@ -6634,6 +6646,82 @@ describe("既定を当てなかった件数と根拠の祖先を、該当する�
       trace: "50e50b0570f89c4ab624181614e2ff89920a3b1dd8e0bd7ae7a79cb2028891dd",
       confirmationBody: "14fa15dc7604d0b7ab633508ccc968c38ee835fbce7c2b0df1bb655d2471fc3e",
     });
+  });
+});
+
+// ── Issue #1049：切り替えがあった CLI の記録に欄が出て、無ければ欄の名前も出ない ─────────────
+
+describe("切り替えがあった CLI の記録に欄が出て、無ければ欄の名前も出ない（Issue #1049）", () => {
+  const MARK = "MARK_CLI_FALLBACK_422";
+
+  async function runCliPlanOnlyWithJudge(
+    dir: string,
+    withFallback: boolean,
+  ): Promise<{ readonly code: number; readonly text: string }> {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_CLEAR),
+    ]);
+    const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswers([]) });
+    const primary: Judge = {
+      source: "jev",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (Object.keys(request.questions).some((name) => name.startsWith("catalog"))) {
+          throw new JevAdapterError("invalidRequest", MARK, 422);
+        }
+        const response = await base.judge(request);
+        return { ...response, answeredBy: "jev" };
+      },
+    };
+    const innerLlm = createFakeJudge({ ...catalogAnswers(), ...coverAnswers([]) }, { model: "fake-llm" });
+    const llm: Judge = {
+      source: "llm",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        const response = await innerLlm.judge(request);
+        return { ...response, answeredBy: "llm" };
+      },
+    };
+    const answersPath = "cli-1049-answers.json";
+    const code = await runCli({
+      argv: ["--", "request.txt", "--out", dir, "--plan-only", "--answers", answersPath],
+      env: { [API_KEY_ENV]: "sk-FAKE", ...(withFallback ? { [JEV_API_KEY_ENV]: "jev-key" } : {}) },
+      readFile: async (path) => (path === answersPath ? JSON.stringify({}) : SOURCE_TEXT),
+      writeFile: async (path, text) => {
+        await fs.writeFile(path, text, "utf8");
+      },
+      makeDirectory: async (path) => {
+        await fs.mkdir(path, { recursive: true });
+      },
+      loadDocuments: async () => [],
+      makeClient: () => recording.client,
+      makeJevJudge: () => primary,
+      makeLlmJudge: () => llm,
+      now: () => 0,
+      log: () => {},
+    });
+    return { code, text: await fs.readFile(`${dir}/${PLAN_CLI_RECORD_FILE}`, "utf8") };
+  }
+
+  it("切り替えがあれば欄が出て例外の文は出ず、無ければ欄の名前も出ない", async () => {
+    const withDir = `${directory}/cli-1049-with-fallback`;
+    const withFallback = await runCliPlanOnlyWithJudge(withDir, true);
+    expect(withFallback.code).toBe(EXIT_OK);
+    const record = JSON.parse(withFallback.text) as Record<string, unknown>;
+    expect(record["judge_primary_fallbacks"]).toEqual([
+      { stage: "catalog", origin: "jev", kind: "invalidRequest", status: 422, count: 1 },
+    ]);
+    expect(record["judge_attempts_by_adapter"]).toEqual({ jev: 2, llm: 1, fake: 0, unknown: 0 });
+    expect(withFallback.text).not.toContain(MARK);
+
+    const withoutDir = `${directory}/cli-1049-without-fallback`;
+    const withoutFallback = await runCliPlanOnlyWithJudge(withoutDir, false);
+    expect(withoutFallback.code).toBe(EXIT_OK);
+    const plain = JSON.parse(withoutFallback.text) as Record<string, unknown>;
+    expect(plain).not.toHaveProperty("judge_primary_fallbacks");
+    expect(plain).not.toHaveProperty("judge_attempts_by_adapter");
+    expect(withoutFallback.text).not.toContain("judge_primary_fallbacks");
+    expect(withoutFallback.text).not.toContain("judge_attempts_by_adapter");
   });
 });
 

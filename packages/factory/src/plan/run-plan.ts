@@ -41,13 +41,16 @@ import type { BundleJudgeUsage } from "../bundle.js";
 import {
   CallGateway,
   callCountsDelta,
+  categorizeCallError,
   createCallGate,
+  sanitizeHttpStatus,
   type AttemptCounts,
   type CallCounts,
   type RetryCounts,
 } from "../call.js";
-import type { Judge } from "../judge.js";
+import type { Judge, JudgeAttemptSource } from "../judge.js";
 import { JudgeBudgetExceededError, JudgeCallLimitExceededError, JudgeDeadlineExceededError, createBudgetedJudge, type BudgetedJudge } from "../judge-budget.js";
+import { JevAdapterError } from "../judge-jev.js";
 import { AGENT_LIMITS, type AgentLimits, type LimitName } from "../limits.js";
 import type { LlmClient } from "../llm.js";
 import { requirementTextWithQuestionContext, type RequirementList, type ReverseCheckMiss, type SourceRange } from "../pipeline.js";
@@ -125,7 +128,9 @@ import {
   type PlanOpenIssueSource,
 } from "./open-issues.js";
 import {
+  classifyJudgeException,
   runSurfaceCheck,
+  type SurfaceCheckExceptionOrigin,
   type SurfaceCheckRequirement,
   type SurfaceClaimDiagnostic,
   type SurfaceJudgment,
@@ -931,6 +936,18 @@ export interface PlanUnfinished {
   readonly openIssues: readonly PlanOpenIssue[];
 }
 
+/**
+ * 判定の主が落ちて落とし先へ切り替わった理由（Issue #1049）。段・出どころ・種類・状態コードと件数だけを持ち、
+ * 例外の文・応答の本文・URL・鍵は持たない。同じ組は最初に出た順の 1 行にまとめる。
+ */
+export interface PlanJudgePrimaryFallback {
+  readonly stage: PlanStageId;
+  readonly origin: SurfaceCheckExceptionOrigin;
+  readonly kind: string;
+  readonly status: number | null;
+  readonly count: number;
+}
+
 /** 3 つの結果に共通する記録（使った額・残りの額・段ごとの記録・判定の呼び出し） */
 export interface PlanResultBase {
   /** 段ごとの記録（生成の段の記録と同じ形） */
@@ -941,6 +958,15 @@ export interface PlanResultBase {
   readonly remainingUsd: number;
   /** 判定の呼び出しの数（答えた adapter ごと）と費用（USD） */
   readonly judge: BundleJudgeUsage;
+  /**
+   * 判定の主が落ちて落とし先へ切り替わった理由（1 件以上のときだけ欄を出す。Issue #1049）。確定・確定できない・
+   * 止まったの 3 つの結果に共通で、段ごとに出どころ・種類・状態コードの同じ組を 1 行にまとめる。
+   */
+  readonly judgePrimaryFallbacks?: readonly PlanJudgePrimaryFallback[];
+  /**
+   * 判定の包みの台帳（名乗りごとの実試行の数。jev・llm・fake・unknown の 4 欄。1 件以上のときだけ欄を出す。Issue #1049）。
+   */
+  readonly judgeAttemptsByAdapter?: Readonly<Record<JudgeAttemptSource, number>>;
   /** 依頼文で閉じた事項（往復の記録に残す。04 §3 P4・Issue #370） */
   readonly closedBySource: readonly PlanSourceClosure[];
   /** 許可の表の既定で閉じた事項（04 §3・Issue #408） */
@@ -2263,6 +2289,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     limits,
     effort: input.effort,
     gate,
+    // 形の誤りの種類を段の記録に残す（Issue #783・#1049）。確かめ役の口（findingCheckGateway）には渡さない
+    recordMalformedKinds: true,
     ...(input.callTimeoutMs === undefined ? {} : { callTimeoutMs: input.callTimeoutMs }),
   });
   // 確かめ役の口（Issue #967）。**総呼び出しの門を持たない**——確かめの試行は `findingCheckAttempts` で
@@ -2277,6 +2305,51 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     effort: input.effort,
     ...(input.callTimeoutMs === undefined ? {} : { callTimeoutMs: input.callTimeoutMs }),
   });
+  // 判定の主が落ちて落とし先へ切り替わった理由（Issue #1049）。同じ組は最初に出た順の 1 行にまとめる。
+  const judgePrimaryFallbacks: {
+    stage: PlanStageId;
+    origin: SurfaceCheckExceptionOrigin;
+    kind: string;
+    status: number | null;
+    count: number;
+  }[] = [];
+  // 判定を呼ぶ 2 つの段の関数（runStage・runStageOutcome）が、いま回している段を持つ（Issue #1049）。
+  const activeStages: PlanStageId[] = [];
+  const recordPrimaryFallback = (error: unknown): void => {
+    try {
+      const stage = activeStages[activeStages.length - 1];
+      if (stage === undefined) return;
+      const classified = classifyJudgeException(error);
+      const status =
+        classified.origin === "jev"
+          ? error instanceof JevAdapterError
+            ? sanitizeHttpStatus(error.status)
+            : null
+          : classified.origin === "llm"
+            ? sanitizeHttpStatus(categorizeCallError(error).status)
+            : null;
+      const existing = judgePrimaryFallbacks.find(
+        (row) =>
+          row.stage === stage &&
+          row.origin === classified.origin &&
+          row.kind === classified.kind &&
+          row.status === status,
+      );
+      if (existing === undefined) {
+        judgePrimaryFallbacks.push({
+          stage,
+          origin: classified.origin,
+          kind: classified.kind,
+          status,
+          count: 1,
+        });
+      } else {
+        existing.count += 1;
+      }
+    } catch {
+      // 記録のために切り替えを止めない（Issue #1049）
+    }
+  };
   // 判定の口を、**この Plan の予算に結び付けた包み**で包む（#359）。判定の費用も、段の呼び出しと同じ
   // 予算で予約・精算する。予約できなければ判定を呼ばずに `JudgeBudgetExceededError` になる（止まる）。
   // **締切と総呼び出し数の門**（生成と同じ `gate`）も掛け、実試行の直前に照らす（Issue #432）。落とし先
@@ -2288,6 +2361,7 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     ...(input.judgeMaxOutputTokens === undefined ? {} : { maxOutputTokens: input.judgeMaxOutputTokens }),
     ...(input.recheckJudge === undefined ? {} : { recheck: input.recheckJudge }),
     gate,
+    onPrimaryFallback: recordPrimaryFallback,
   });
   const stages: PlanStageRecord[] = [];
   // 依頼文で閉じた事項（往復の記録に残す。04 §3 P4・Issue #370）
@@ -2791,6 +2865,7 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
   const runStage = async <T>(stage: PlanStageId, fn: () => Promise<T>): Promise<T> => {
     const before = meterState();
     const start = input.now();
+    activeStages.push(stage);
     try {
       const value = await fn();
       pushRecord(stage, "ok", before, start, null);
@@ -2814,6 +2889,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       }
       pushRecord(stage, "failed", before, start, "unknown");
       throw error;
+    } finally {
+      activeStages.pop();
     }
   };
 
@@ -2828,6 +2905,7 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     const before = meterState();
     const start = input.now();
     let value: T;
+    activeStages.push(stage);
     try {
       const outcome = await fn();
       if (!outcome.ok) {
@@ -2854,6 +2932,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       }
       pushRecord(stage, "failed", before, start, "unknown");
       throw error;
+    } finally {
+      activeStages.pop();
     }
     pushRecord(stage, "ok", before, start, null);
     return value;
@@ -2973,6 +3053,19 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       spentUsd: budget.spentUsd,
       remainingUsd: budget.remainingUsd,
       judge: { calls_by_adapter: judgeBudget.callsByAdapter, cost_usd: judgeBudget.spentUsd },
+      // 判定の主が落ちて切り替わった理由と実試行の内訳は、1 件以上あるときだけ欄を出す（Issue #1049）
+      ...(judgePrimaryFallbacks.length === 0
+        ? {}
+        : {
+            judgePrimaryFallbacks: judgePrimaryFallbacks.map((row) => ({
+              stage: row.stage,
+              origin: row.origin,
+              kind: row.kind,
+              status: row.status,
+              count: row.count,
+            })),
+            judgeAttemptsByAdapter: { ...judgeBudget.attemptsByAdapter },
+          }),
       closedBySource: closedBySource.slice(),
       closedByDefault: closedByDefaults.slice(),
       // 系統の祖先の文で閉じた事項は、該当するときだけ欄を出す（Issue #1032）
