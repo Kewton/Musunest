@@ -24,6 +24,7 @@ import type { StageOutputLimits } from "./call.js";
 import type { StageModels } from "./limits.js";
 import { pickFailureForRecord, type FailureAttribution } from "./record.js";
 import type { BundleJudgeUsage } from "./bundle.js";
+import type { JudgeAttemptSource } from "./judge.js";
 import type { PlanAnswerDraft } from "./plan/answers.js";
 import type { PlanQuestion } from "./plan/questions.js";
 import type { PlanConfirmationView } from "./plan/session.js";
@@ -940,6 +941,15 @@ export interface PlanCliConfirmCoverageRecord {
   readonly meets_threshold: boolean | null;
 }
 
+/** 判定の主が落ちて落とし先へ切り替わった理由の 1 行（段・出どころ・種類・状態コード・件数。Issue #1049） */
+export interface PlanCliJudgePrimaryFallbackRecord {
+  readonly stage: string;
+  readonly origin: string;
+  readonly kind: string;
+  readonly status: number | null;
+  readonly count: number;
+}
+
 /** 往復の記録（`--out` の `plan-record.json`。質問・答え・段の記録・使った額） */
 export interface PlanCliRecord {
   readonly schema_version: string;
@@ -989,6 +999,10 @@ export interface PlanCliRecord {
   readonly script?: PlanCliScriptRecord;
   readonly stages: readonly PlanStageRecord[];
   readonly judge: BundleJudgeUsage;
+  /** 判定の主が落ちて落とし先へ切り替わった理由（1 件以上あるときだけ欄を出す。Issue #1049） */
+  readonly judge_primary_fallbacks?: readonly PlanCliJudgePrimaryFallbackRecord[];
+  /** 判定の実試行の内訳（jev・llm・fake・unknown の順。1 件以上あるときだけ欄を出す。Issue #1049） */
+  readonly judge_attempts_by_adapter?: Readonly<Record<JudgeAttemptSource, number>>;
   readonly budget_usd: number;
   readonly spent_usd: number;
   readonly remaining_usd: number;
@@ -1743,6 +1757,23 @@ export function buildPlanCliRecord(input: {
         }),
     stages: input.result.stages,
     judge: input.result.judge,
+    ...(input.result.judgePrimaryFallbacks === undefined
+      ? {}
+      : {
+          judge_primary_fallbacks: input.result.judgePrimaryFallbacks.map((entry) => ({
+            stage: entry.stage,
+            origin: entry.origin,
+            kind: entry.kind,
+            status: entry.status,
+            count: entry.count,
+          })),
+          judge_attempts_by_adapter: {
+            jev: input.result.judgeAttemptsByAdapter?.jev ?? 0,
+            llm: input.result.judgeAttemptsByAdapter?.llm ?? 0,
+            fake: input.result.judgeAttemptsByAdapter?.fake ?? 0,
+            unknown: input.result.judgeAttemptsByAdapter?.unknown ?? 0,
+          },
+        }),
     budget_usd: input.budgetUsd,
     spent_usd: input.result.spentUsd,
     remaining_usd: input.result.remainingUsd,
