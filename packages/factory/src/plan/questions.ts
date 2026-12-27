@@ -960,6 +960,12 @@ export async function runQuestions(input: QuestionsInput): Promise<StageOutcome<
   const checkFailures: QuestionCheckFailure[] = [];
   const answer = await callStructuredChecked(input.gateway, {
     request,
+    // adapter の形の誤り（構造化出力として読めない応答）は、1 回目だけ同じ要求を聞き直す（Issue #1048）。
+    // 形のやり直しと同じ 2 回の枠を先着で使い、聞き直した走りでは段の試行の番号を 1 進める。
+    retryMalformed: true,
+    onMalformedRetry: () => {
+      attempt += 1;
+    },
     check: (output) => {
       attempt += 1;
       const shape = checkQuestionsOutput(output, input.revision, input.source);

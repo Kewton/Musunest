@@ -377,6 +377,17 @@ export interface StructuredPlan<T> {
    * （最後の試行の誤りも含む）。**省けば何もしない。** 口の有無で、送る要求・試行の回数・結果は変わらない。
    */
   readonly onShapeRejected?: (rejection: ShapeRejection) => void;
+  /**
+   * adapter の形の誤り（構造化出力として読めない応答）を 1 回だけ聞き直すかどうか（Issue #1048）。
+   * **省けば今のまま**（聞き直さない）。真でも、聞き直すのは 1 回目の結果が adapter の形の誤りのときだけで、
+   * 形のやり直しと同じ 2 回の枠を先着で使う（3 回目は送らない）。
+   */
+  readonly retryMalformed?: boolean;
+  /**
+   * 聞き直しを決めた時点（形のやり直しを数える前、次の呼び出しの門より前）に呼ぶ任意の口（Issue #1048）。
+   * 段はこの口で、自分の試行の番号を 1 進める。**省けば何もしない。**
+   */
+  readonly onMalformedRetry?: () => void;
 }
 
 /**
@@ -411,6 +422,8 @@ export async function callStructuredChecked<T>(
   // HTTP 停止の補足の材料（**この論理呼び出しだけ**。共有の配列の添字で切らない。Issue #899）
   let httpAttempts = 0;
   const httpHistory: CallHttpAttempt[] = [];
+  // adapter の形の誤りを聞き直したか（Issue #1048）。聞き直した後の失敗の試行の数に使う。
+  let malformedRetried = false;
   for (let attempt = 0; attempt < STEP_ATTEMPTS; attempt += 1) {
     // 1 回目は変更前と byte で同じ要求（問題はまだ無い）。2 回目だけ、前回の応答と前回の問題の塊を末尾に足す。
     const request =
@@ -423,13 +436,33 @@ export async function callStructuredChecked<T>(
       httpHistory.push(...trace.history);
     }
     if (result.kind !== "ok") {
+      // adapter の形の誤り（1 回目だけ）は、頼まれた段に限り、同じ要求を 1 回だけ聞き直す（Issue #1048）。
+      // 形のやり直しと同じ 2 回の枠を先着で使う——2 回目の結果がどの種類で終わっても、ここで終わる。
+      if (
+        plan.retryMalformed === true &&
+        attempt === 0 &&
+        result.kind === "failed" &&
+        result.errorKind === "malformed"
+      ) {
+        // 段へ知らせる口を先に呼び、そのあとで形のやり直しを数える（どちらも次の呼び出しの門より前）。
+        plan.onMalformedRetry?.();
+        malformedRetried = true;
+        httpHistory.push(gateway.noteRetry("shape"));
+        continue;
+      }
       // 共通の口の HTTP 停止の補足を、段の失敗へ写す（Issue #899）。最終の状態コードは失敗結果の数値だけ。
-      const failure = withHttpTrace(
-        mapCallFailure(result),
-        { attempts: httpAttempts, history: httpHistory },
-        result.kind === "failed" ? result.status : undefined,
-      );
-      return { ok: false, failure };
+      const mapped = mapCallFailure(result);
+      // 聞き直した後も adapter の形の誤りなら、失敗の試行の数を 2 にする（Issue #1048）。
+      // 2 回目がほかの種類で終われば、その種類を今の写し方のまま返す。
+      const failure = malformedRetried && mapped.kind === "malformed" ? { ...mapped, attempts: STEP_ATTEMPTS } : mapped;
+      return {
+        ok: false,
+        failure: withHttpTrace(
+          failure,
+          { attempts: httpAttempts, history: httpHistory },
+          result.kind === "failed" ? result.status : undefined,
+        ),
+      };
     }
     const checked = plan.check(result.value.output);
     if (checked.ok) return { ok: true, value: checked.value, output: result.value.output };
