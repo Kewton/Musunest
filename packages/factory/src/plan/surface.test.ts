@@ -6,19 +6,20 @@
 //   3. 文書に無い制約 ID を使った「書けない」も断る
 //   4. 代わりの案（alternative）が無い「書けない」は形で断る
 import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { JobBudget } from "../budget.js";
 import { CallGateway } from "../call.js";
 import { maxOutputTokensForEffort } from "../limits.js";
 import { ENVELOPE_SCHEMA, envelopeStageFor } from "../schema-envelope.js";
-import { COMMON_RULES, PREVIOUS_RESPONSE_DATA_NAME, SHAPE_PROBLEMS_DATA_NAME, serializeJson } from "../stages/prompt.js";
-import type { LlmClient } from "../llm.js";
+import { COMMON_RULES, PREVIOUS_RESPONSE_DATA_NAME, SHAPE_PROBLEMS_DATA_NAME, serializeJson, type ShapeRejection } from "../stages/prompt.js";
+import type { LlmClient, LlmStructuredRequest, LlmStructuredResponse, LlmToolResponse } from "../llm.js";
 import {
   REQUIREMENT_LIST,
   SAMPLE_DOCUMENTS,
   createRecordingClient,
   makeGateway,
 } from "../stages/__tests__/prompt.js";
-import { SURFACE_DIFF_SCHEMA_NAME, SURFACE_RELATIONS, SURFACE_RULES, SURFACE_SCHEMA, SURFACE_SCHEMA_NAME, SURFACE_SHOWN_ID_SOURCES, buildSurfaceDiffSchema, checkSurfaceOutput, checkSurfaceTargets, runSurface, surfaceDuplicatedAmbiguityIdsOf, surfaceIdReuseOf, surfaceReusedAmbiguityIdsOf, type PlanSurface, type SurfaceCatalogData, type SurfaceContext, type SurfaceInput, type SurfaceShownIdSource, type SurfaceShownIssueIds, type SurfaceTargetAttempt } from "./surface.js";
+import { SURFACE_DIFF_SCHEMA_NAME, SURFACE_RELATIONS, SURFACE_RULES, SURFACE_SCHEMA, SURFACE_SCHEMA_NAME, SURFACE_SHOWN_ID_SOURCES, buildSurfaceDiffSchema, checkSurfaceOutput, checkSurfaceTargets, runSurface, surfaceDuplicatedAmbiguityIdsOf, surfaceIdReuseOf, surfaceReusedAmbiguityIdsOf, type PlanSurface, type SurfaceCatalogData, type SurfaceContext, type SurfaceIdReuseRejection, type SurfaceInput, type SurfaceShownIdSource, type SurfaceShownIssueIds, type SurfaceTargetAttempt } from "./surface.js";
 
 /** 正しい応答（未解決の事項 1 件・書けないこと 1 件） */
 const SURFACE_OUTPUT = {
@@ -53,6 +54,38 @@ function run(output: unknown) {
     }),
   };
 }
+
+const sha256OfJson = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+interface SurfaceScriptStep {
+  readonly output?: unknown;
+  readonly failWith?: Error;
+}
+
+function scriptedSurfaceClient(steps: readonly SurfaceScriptStep[]): {
+  readonly client: LlmClient;
+  readonly requests: LlmStructuredRequest[];
+} {
+  const requests: LlmStructuredRequest[] = [];
+  let index = 0;
+  const client: LlmClient = {
+    async callStructured<T>(request: LlmStructuredRequest): Promise<LlmStructuredResponse<T>> {
+      requests.push(request);
+      const step = steps[index];
+      index += 1;
+      if (step === undefined) throw new Error("台本が尽きました");
+      if (step.failWith !== undefined) throw step.failWith;
+      return { output: step.output as T, usage: undefined };
+    },
+    async callWithTools(): Promise<LlmToolResponse> {
+      throw new Error("使わない");
+    },
+  };
+  return { client, requests };
+}
+
+const malformedError = (): Error => Object.assign(new Error("形の誤り"), { kind: "malformed" });
+const httpError = (status: number): Error => Object.assign(new Error("HTTP の誤り"), { kind: "http", status });
 
 describe("P3 の洗い出しが送る要求を観測する（04 §2.2）", () => {
   it("規則とデータが別で、データは要件の一覧だけ・JSON Schema が付く", async () => {
@@ -1488,5 +1521,305 @@ describe("Plan の停止の記録（使い回しの中身。Issue #957）", () =
     expect(rejections).toEqual([{ attempt: 1, codes: ["issue-id-reused"] }]);
     // 要求は 2 回（1 回目のやり直し）で、口の有無では変わらない
     expect(recording.structured).toHaveLength(2);
+  });
+});
+
+// ── Issue #1048：聞き直しが 1 度も働かない走りは、要求・結果・記録が 35fedb2 とバイト列で同じ ──
+
+describe("聞き直しが働かない走りは、要求の列・結果・記録の口の呼び出しが 35fedb2 とバイト列で同じ（Issue #1048）", () => {
+  const DIFF_IDS = ["R:A:Q1-1"] as const;
+  const SHOWN: SurfaceShownIssueIds = {
+    catalog: ["OI:shown"],
+    defaults: [],
+    inherited: [],
+    decisions: [],
+    existing: [],
+  };
+  /** 代わりの案が無く形で落ちる応答（初回） */
+  const BAD_SHAPE = {
+    ambiguities: [],
+    unwritable: [
+      { id: "U-1", requirementId: "R-1", part: "部分", constraintIds: ["記録"], reason: "理由" },
+    ],
+  };
+  /** 見せた ID を使い回して形で落ちる応答（差分） */
+  const REUSE_DIFF = {
+    ambiguities: [
+      { id: "OI:shown", requirementId: "R:A:Q1-1", text: "使い回し", critical: true, relation: "new", answerId: null },
+    ],
+    unwritable: [],
+  };
+  /** 点検の対象の内側を指す応答（差分） */
+  const IN_SCOPE_DIFF = {
+    ambiguities: [
+      { id: "OI:new:1", requirementId: "R:A:Q1-1", text: "対象内の事項", critical: true, relation: "new", answerId: null },
+    ],
+    unwritable: [],
+  };
+
+  async function measureSurfaceRun(
+    outputs: readonly unknown[],
+    options: Partial<SurfaceInput> = {},
+  ): Promise<{
+    readonly requests: string;
+    readonly outcome: string;
+    readonly shapeRejections: string;
+    readonly idReuse: string;
+    readonly targetAttempts: string;
+  }> {
+    const recording = createRecordingClient(
+      outputs.map((output) => ({ kind: "structured" as const, output, usage: undefined })),
+    );
+    const shapeRejections: unknown[] = [];
+    const idReuse: unknown[] = [];
+    const targetAttempts: SurfaceTargetAttempt[] = [];
+    const outcome = await runSurface({
+      list: REQUIREMENT_LIST,
+      documents: SAMPLE_DOCUMENTS,
+      gateway: makeGateway(recording.client, { maxAttempts: 1 }),
+      onShapeRejected: (rejection) => shapeRejections.push(rejection),
+      onIdReuse: (rejection) => idReuse.push(rejection),
+      onTargetAttempt: (attempt) => targetAttempts.push(attempt),
+      ...options,
+    });
+    return {
+      requests: sha256OfJson(recording.structured),
+      outcome: sha256OfJson(outcome),
+      shapeRejections: sha256OfJson(shapeRejections),
+      idReuse: sha256OfJson(idReuse),
+      targetAttempts: sha256OfJson(targetAttempts),
+    };
+  }
+
+  it("初回の洗い出し（検査落ち → 正常）の指紋が、35fedb2 の実測と等しい", async () => {
+    const measured = await measureSurfaceRun([BAD_SHAPE, SURFACE_OUTPUT]);
+    expect(measured).toEqual({
+      requests: "519b3ee64779df01fe720e294613293ac2c2bc3e6d9373e370f2d6a95d9622f8",
+      outcome: "7bf3063d86088c5322a42b50d294bfa68f08f19a8399b87bb0cbfd913109c389",
+      shapeRejections: "0ec8e4ea918f5819136da5bf65ef46f81a324389bdfb684c0a216ed105321150",
+      idReuse: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      targetAttempts: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    });
+  });
+
+  it("差分の洗い出し（検査落ち → 正常）の指紋が、35fedb2 の実測と等しい", async () => {
+    const measured = await measureSurfaceRun([REUSE_DIFF, IN_SCOPE_DIFF], {
+      targetRequirementIds: DIFF_IDS,
+      dropClaim: () => false,
+      shownIssueIds: SHOWN,
+    });
+    expect(measured).toEqual({
+      requests: "5b24503c833963d7d0d4f2440f60aad1f851d883c912c011d0ee9d68117483ee",
+      outcome: "2a67d14ca1a7eaf53760af2bd393c67fdd7f057ad822fce8026ac5ba9a186e61",
+      shapeRejections: "fc5b1ace153c21345b33833e7146c7b9751d9897d6aaec6e6cf428e089198e9f",
+      idReuse: "c21e50332242d49ab7fcd4a3898d013679dbab75d75bdeabb1478f42844421b1",
+      targetAttempts: "5cb41cf8f03278aceb7c9b51192a8004b8e76e74cfad5cfbbc0dbad4179a5264",
+    });
+  });
+});
+
+// ── Issue #1048：洗い出しの段で、adapter の形の誤り（読めない応答）を 1 回聞き直す ──
+
+describe("洗い出しの段で、構造化出力が読めないときに 1 回だけ聞き直す（Issue #1048）", () => {
+  const DIFF_IDS = ["R:A:Q1-1"] as const;
+  const SHOWN: SurfaceShownIssueIds = {
+    catalog: ["OI:shown"],
+    defaults: [],
+    inherited: [],
+    decisions: [],
+    existing: [],
+  };
+  const REUSE = {
+    ambiguities: [
+      { id: "OI:shown", requirementId: "R:A:Q1-1", text: "使い回し", critical: true, relation: "new", answerId: null },
+    ],
+    unwritable: [],
+  };
+  const OUT_OF_SCOPE = {
+    ambiguities: [
+      { id: "OI-x", requirementId: "R-1", text: "対象外の事項", critical: true, relation: "new", answerId: null },
+    ],
+    unwritable: [],
+  };
+  const IN_SCOPE = {
+    ambiguities: [
+      { id: "OI:new:1", requirementId: "R:A:Q1-1", text: "対象内の事項", critical: true, relation: "new", answerId: null },
+    ],
+    unwritable: [],
+  };
+  const BAD_CONSTRAINT = {
+    ambiguities: [],
+    unwritable: [
+      { id: "U-1", requirementId: "R:A:Q1-1", part: "部分", constraintIds: ["文書に無い ID"], reason: "理由", alternative: "代案" },
+    ],
+  };
+
+  it("初回の洗い出し：読めない → 正常で通り、要求は 2 本でバイト列が同じ、形のやり直しは 1", async () => {
+    const shapeRejections: ShapeRejection[] = [];
+    const scripted = scriptedSurfaceClient([{ failWith: malformedError() }, { output: SURFACE_OUTPUT }]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await runSurface({
+      list: REQUIREMENT_LIST,
+      documents: SAMPLE_DOCUMENTS,
+      gateway,
+      onShapeRejected: (rejection) => shapeRejections.push(rejection),
+    });
+    expect(outcome.ok).toBe(true);
+    expect(scripted.requests).toHaveLength(2);
+    expect(JSON.stringify(scripted.requests[1])).toBe(JSON.stringify(scripted.requests[0]));
+    expect(gateway.retryCounts.shape).toBe(1);
+    expect(shapeRejections).toEqual([]);
+  });
+
+  it("差分の洗い出し：読めない → 正常で通り、要求は 2 本でバイト列が同じ", async () => {
+    const targetAttempts: SurfaceTargetAttempt[] = [];
+    const scripted = scriptedSurfaceClient([{ failWith: malformedError() }, { output: IN_SCOPE }]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await runSurface({
+      list: REQUIREMENT_LIST,
+      documents: SAMPLE_DOCUMENTS,
+      gateway,
+      targetRequirementIds: DIFF_IDS,
+      dropClaim: () => false,
+      shownIssueIds: SHOWN,
+      onTargetAttempt: (attempt) => targetAttempts.push(attempt),
+    });
+    expect(outcome.ok).toBe(true);
+    expect(scripted.requests).toHaveLength(2);
+    expect(JSON.stringify(scripted.requests[1])).toBe(JSON.stringify(scripted.requests[0]));
+    expect(gateway.retryCounts.shape).toBe(1);
+    expect(targetAttempts.map((attempt) => [attempt.attempt, attempt.result])).toEqual([[2, "accepted"]]);
+  });
+
+  it("差分の洗い出し：読めない → 対象の照合に落ちると unmet・試行 2、照合と形の記録の番号は 2", async () => {
+    const targetAttempts: SurfaceTargetAttempt[] = [];
+    const shapeRejections: ShapeRejection[] = [];
+    const scripted = scriptedSurfaceClient([{ failWith: malformedError() }, { output: OUT_OF_SCOPE }]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await runSurface({
+      list: REQUIREMENT_LIST,
+      documents: SAMPLE_DOCUMENTS,
+      gateway,
+      targetRequirementIds: DIFF_IDS,
+      dropClaim: () => false,
+      onTargetAttempt: (attempt) => targetAttempts.push(attempt),
+      onShapeRejected: (rejection) => shapeRejections.push(rejection),
+    });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("unmet");
+    if (outcome.failure.kind !== "unmet") return;
+    expect(outcome.failure.attempts).toBe(2);
+    expect(outcome.failure.problems.map((problem) => problem.code)).toEqual(["requirement-id-unknown"]);
+    expect(targetAttempts.map((attempt) => [attempt.attempt, attempt.result])).toEqual([[2, "target"]]);
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([2]);
+    expect(scripted.requests).toHaveLength(2);
+    expect(gateway.retryCounts.shape).toBe(1);
+  });
+
+  it("差分の洗い出し：読めない → 事項 ID の使い回しで落ちると、記録の番号がどれも 2、失敗は malformed・試行 2", async () => {
+    const idReuses: SurfaceIdReuseRejection[] = [];
+    const targetAttempts: SurfaceTargetAttempt[] = [];
+    const shapeRejections: ShapeRejection[] = [];
+    const scripted = scriptedSurfaceClient([{ failWith: malformedError() }, { output: REUSE }]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await runSurface({
+      list: REQUIREMENT_LIST,
+      documents: SAMPLE_DOCUMENTS,
+      gateway,
+      targetRequirementIds: DIFF_IDS,
+      dropClaim: () => false,
+      shownIssueIds: SHOWN,
+      onIdReuse: (rejection) => idReuses.push(rejection),
+      onTargetAttempt: (attempt) => targetAttempts.push(attempt),
+      onShapeRejected: (rejection) => shapeRejections.push(rejection),
+    });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    if (outcome.failure.kind !== "malformed") return;
+    expect(outcome.failure.attempts).toBe(2);
+    expect(outcome.failure.problems.some((problem) => problem.code === "issue-id-reused")).toBe(true);
+    expect(idReuses.map((reuse) => reuse.attempt)).toEqual([2]);
+    expect(targetAttempts.map((attempt) => [attempt.attempt, attempt.result])).toEqual([[2, "shape"]]);
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([2]);
+    expect(scripted.requests).toHaveLength(2);
+  });
+
+  it("差分の洗い出し：読めない → 受理したが制約の裏付けが不成立なら、unmet・試行 2・照合の記録の番号は 2", async () => {
+    const targetAttempts: SurfaceTargetAttempt[] = [];
+    const scripted = scriptedSurfaceClient([{ failWith: malformedError() }, { output: BAD_CONSTRAINT }]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await runSurface({
+      list: REQUIREMENT_LIST,
+      documents: SAMPLE_DOCUMENTS,
+      gateway,
+      targetRequirementIds: DIFF_IDS,
+      dropClaim: () => false,
+      onTargetAttempt: (attempt) => targetAttempts.push(attempt),
+    });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("unmet");
+    if (outcome.failure.kind !== "unmet") return;
+    expect(outcome.failure.attempts).toBe(2);
+    expect(outcome.failure.problems.map((problem) => problem.code)).toEqual(["constraint-id-unknown"]);
+    expect(targetAttempts.map((attempt) => [attempt.attempt, attempt.result])).toEqual([[2, "accepted"]]);
+    expect(scripted.requests).toHaveLength(2);
+  });
+
+  it("1 回目の中で 5xx の再送があってから読めず、2 回目が使い回しで落ちると、番号は 2 のまま（開始の数の 3 にならない）", async () => {
+    const idReuses: SurfaceIdReuseRejection[] = [];
+    const shapeRejections: ShapeRejection[] = [];
+    const scripted = scriptedSurfaceClient([
+      { failWith: httpError(503) },
+      { failWith: malformedError() },
+      { output: REUSE },
+    ]);
+    // 通信の再送を許す既定の maxAttempts（2）で回す（timeout を伸ばせるだけの締切を置く）
+    const gateway = makeGateway(scripted.client, { deadline: 10_000_000 });
+    const outcome = await runSurface({
+      list: REQUIREMENT_LIST,
+      documents: SAMPLE_DOCUMENTS,
+      gateway,
+      targetRequirementIds: DIFF_IDS,
+      dropClaim: () => false,
+      shownIssueIds: SHOWN,
+      onIdReuse: (rejection) => idReuses.push(rejection),
+      onShapeRejected: (rejection) => shapeRejections.push(rejection),
+    });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    if (outcome.failure.kind !== "malformed") return;
+    expect(outcome.failure.attempts).toBe(2);
+    // 実開始は 3（5xx・形の誤り・使い回し）だが、段の試行の番号は 2
+    expect(gateway.counts.attempts.started).toBe(3);
+    expect(idReuses.map((reuse) => reuse.attempt)).toEqual([2]);
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([2]);
+    expect(scripted.requests).toHaveLength(3);
+  });
+
+  it("初回の洗い出し：読めない → 正常だが制約の裏付けが不成立なら、unmet・試行は 1 のまま（決め打ちの 1 は変えない）", async () => {
+    const constraintFail = {
+      ambiguities: [],
+      unwritable: [
+        { id: "U-1", requirementId: "R-1", part: "部分", constraintIds: ["文書に無い ID"], reason: "理由", alternative: "代案" },
+      ],
+    };
+    const scripted = scriptedSurfaceClient([{ failWith: malformedError() }, { output: constraintFail }]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await runSurface({
+      list: REQUIREMENT_LIST,
+      documents: SAMPLE_DOCUMENTS,
+      gateway,
+    });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("unmet");
+    if (outcome.failure.kind !== "unmet") return;
+    expect(outcome.failure.attempts).toBe(1);
+    expect(outcome.failure.problems.map((problem) => problem.code)).toEqual(["constraint-id-unknown"]);
+    expect(scripted.requests).toHaveLength(2);
   });
 });

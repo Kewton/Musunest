@@ -859,6 +859,12 @@ export async function runSurface(input: SurfaceInput): Promise<StageOutcome<Plan
   let acceptedProblems: readonly Problem[] = [];
   const answer = await callStructuredChecked(input.gateway, {
     request,
+    // adapter の形の誤り（構造化出力として読めない応答）は、1 回目だけ同じ要求を聞き直す（Issue #1048）。
+    // 形のやり直しと同じ 2 回の枠を先着で使い、聞き直した走りでは段の試行の番号を 1 進める。
+    retryMalformed: true,
+    onMalformedRetry: () => {
+      attempt += 1;
+    },
     // 使い回し（`ambiguities[].id` が見せた ID と一致する）は、**応答全体**を断り、既存の形のやり直しに
     // 回す（2 回続けば `malformed`。Issue #464）。断った件は、試行ごとに `onIdReuse` で知らせる。
     check: (output: unknown): ShapeCheck<PlanSurface> => {

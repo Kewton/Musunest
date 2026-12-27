@@ -148,6 +148,9 @@ function createScriptedClient(calls: readonly ScriptedCall[]): {
   return { client, structured };
 }
 
+/** adapter の形の誤りの例外（Issue #1048 の試験で使う） */
+const malformedStructuredError = (): Error => Object.assign(new Error("adapter の形の誤り"), { kind: "malformed" });
+
 /** 時計を差し込める共通の口（締切の試験用。単価は共通の試験の口と同じ） */
 function makeTimedGateway(client: LlmClient, deadline: number, now: () => number): CallGateway {
   return new CallGateway({
@@ -1614,5 +1617,159 @@ describe("補う条件に当たらない走りは、要求の列・結果・記�
         coverageRejections: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       },
     });
+  });
+});
+
+// ── Issue #1048：聞き直しが 1 度も働かない走りは、要求・結果・記録が 35fedb2 とバイト列で同じ ──
+
+describe("聞き直しが働かない走りは、要求の列・結果・記録の口の呼び出しが 35fedb2 とバイト列で同じ（Issue #1048）", () => {
+  it("質問の段（検査落ち → 正常）の指紋が、35fedb2 の実測と等しい", async () => {
+    const measured = await measureQuestionsRun([
+      { questions: [] },
+      {
+        questions: [
+          question({ id: "Q-1" }, "OI-1"),
+          question({ id: "Q-2" }, "OI-2"),
+          question({ id: "Q-3" }, "OI-3"),
+        ],
+      },
+    ]);
+    expect(measured).toEqual({
+      requests: "534512e611d34989282f9ce92343f81dbea428beafc4d2d76623000a1df21d00",
+      outcome: "9445ab1e3e6c7887546598070c029c80c2fe0b50cada0da4b476f9b87599b42a",
+      shapeRejections: "a5efa294ec4ff9a8eb8e70be4ae4ddf1354981f8ea93546e71aa2bd3d2d6813c",
+      coverageRejections: "c16b11a6e19572418c31b3f7c855792a25c6896bcedad7552b8950398bc77a68",
+    });
+  });
+});
+
+// ── Issue #1048：質問の段で、adapter の形の誤り（読めない応答）を 1 回聞き直す ──
+
+describe("質問の段で、構造化出力が読めないときに 1 回だけ聞き直す（Issue #1048）", () => {
+  const VALID_ALL = {
+    questions: [
+      question({ id: "Q-1" }, "OI-1"),
+      question({ id: "Q-2" }, "OI-2"),
+      question({ id: "Q-3" }, "OI-3"),
+    ],
+  };
+  const QUOTE_ERROR = {
+    questions: [question({ id: "Q-1" }, "OI-1")],
+    closedBySource: [{ issueId: "OI-2", quote: "依頼文に無い", value: "記録する" }],
+  };
+  const COVERAGE_MISS = {
+    questions: [question({ id: "Q-1" }, "OI-1")],
+  };
+
+  it("読めない → 正常で通り、要求は 2 本でバイト列が同じ、形のやり直しは 1", async () => {
+    const shapeRejections: ShapeRejection[] = [];
+    const coverageRejections: QuestionCoverageRejection[] = [];
+    const scripted = createScriptedClient([{ failWith: malformedStructuredError() }, { output: VALID_ALL, usage: undefined }]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await runQuestions({
+      source: SUPPLEMENT_SOURCE,
+      openIssues: [...SUPPLEMENT_ISSUES],
+      remaining: 4,
+      revision: 1,
+      documents: SAMPLE_DOCUMENTS,
+      gateway,
+      onShapeRejected: (rejection) => shapeRejections.push(rejection),
+      onCoverageRejected: (rejection) => coverageRejections.push(rejection),
+    });
+    expect(outcome.ok).toBe(true);
+    expect(scripted.structured).toHaveLength(2);
+    expect(JSON.stringify(scripted.structured[1])).toBe(JSON.stringify(scripted.structured[0]));
+    expect(gateway.retryCounts.shape).toBe(1);
+    expect(shapeRejections).toEqual([]);
+    expect(coverageRejections).toEqual([]);
+  });
+
+  it("読めない → 引用の誤りなら、補う呼び出しをせず malformed・試行 2 で止まる", async () => {
+    const shapeRejections: ShapeRejection[] = [];
+    const scripted = createScriptedClient([{ failWith: malformedStructuredError() }, { output: QUOTE_ERROR, usage: undefined }]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await runQuestions({
+      source: SUPPLEMENT_SOURCE,
+      openIssues: [...SUPPLEMENT_ISSUES],
+      remaining: 4,
+      revision: 1,
+      documents: SAMPLE_DOCUMENTS,
+      gateway,
+      onShapeRejected: (rejection) => shapeRejections.push(rejection),
+    });
+    expect(scripted.structured).toHaveLength(2);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    if (outcome.failure.kind !== "malformed") return;
+    expect(outcome.failure.attempts).toBe(2);
+    expect(outcome.failure.problems.map((problem) => problem.code)).toEqual(["source-closure-quote"]);
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([2]);
+    expect(gateway.retryCounts.shape).toBe(1);
+  });
+
+  it("読めない → 網羅の落ちなら、形の記録と網羅の記録の番号がどちらも 2", async () => {
+    const shapeRejections: ShapeRejection[] = [];
+    const coverageRejections: QuestionCoverageRejection[] = [];
+    const scripted = createScriptedClient([{ failWith: malformedStructuredError() }, { output: COVERAGE_MISS, usage: undefined }]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await runQuestions({
+      source: SUPPLEMENT_SOURCE,
+      openIssues: [...SUPPLEMENT_ISSUES],
+      remaining: 4,
+      revision: 1,
+      documents: SAMPLE_DOCUMENTS,
+      gateway,
+      onShapeRejected: (rejection) => shapeRejections.push(rejection),
+      onCoverageRejected: (rejection) => coverageRejections.push(rejection),
+    });
+    expect(scripted.structured).toHaveLength(2);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    if (outcome.failure.kind !== "malformed") return;
+    expect(outcome.failure.attempts).toBe(2);
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([2]);
+    expect(coverageRejections.map((rejection) => rejection.attempt)).toEqual([2]);
+    expect(gateway.retryCounts.shape).toBe(1);
+  });
+
+  it("読めない → 正常だが意味の検査に落ちるなら、unmet・試行は 1 のまま（決め打ちの 1 は変えない）", async () => {
+    const single: readonly PlanOpenIssue[] = [
+      { id: "OI-1", text: "重大な事項", critical: true, status: "open" },
+    ];
+    const missingRecommended = {
+      questions: [
+        {
+          id: "Q-1",
+          openIssueId: "OI-1",
+          text: "どちらにしますか",
+          choices: choices("c1", "c2"),
+          allowFreeText: true,
+          alsoCloses: [],
+        },
+      ],
+      closedBySource: [],
+    };
+    const scripted = createScriptedClient([
+      { failWith: malformedStructuredError() },
+      { output: missingRecommended, usage: undefined },
+    ]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await runQuestions({
+      source: SUPPLEMENT_SOURCE,
+      openIssues: single,
+      remaining: 4,
+      revision: 1,
+      documents: SAMPLE_DOCUMENTS,
+      gateway,
+    });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("unmet");
+    if (outcome.failure.kind !== "unmet") return;
+    expect(outcome.failure.attempts).toBe(1);
+    expect(outcome.failure.problems.map((problem) => problem.code)).toContain("recommendation");
+    expect(scripted.structured).toHaveLength(2);
   });
 });
