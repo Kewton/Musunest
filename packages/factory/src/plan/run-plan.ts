@@ -146,7 +146,7 @@ export const PLAN_STAGE_IDS = [
   "requirements", // P1 要件にする・P2 逆照合（`runReverseCheckLoop`）
   "catalog", // P3 目録の点検（`runCatalog`）
   "surface", // P3 洗い出し（`runSurface`）
-  "surface-check", // P3 の「書けない」の申告を判定の口で点検する（`runSurfaceCheck`。Issue #432）
+  "surface-check", // P3 の「書けない」の申告を判定の口で点検する（`runSurfaceCheck`。Issue #432）。Plan は仕分けと裏付けを飛ばし、独立の再点検 1 回で決める（Issue #1050）
   "questions", // P4 質問を組み立てる（`runQuestions`）
   "answers", // P5 答えを反映する（`runAnswers`）
   "confirm", // P6 照合と確定（`runConfirm`）
@@ -3354,10 +3354,13 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     reflectCatalogTrace(initialCatalogCheck, catalog.unspecified, "opened");
 
     // ── surface-check（P3 の「書けない」の申告を、確認の前に判定の口で点検する。Issue #432）──
-    // 申告 1 件ずつを仕分け・裏付けし、**裏付けの取れた語彙の穴だけ**を了承除外の候補にする。判定は助言で
+    // 申告 1 件ずつを点検し、**裏付けの取れた語彙の穴だけ**を了承除外の候補にする。判定は助言で
     // あり、点検は申告を減らす・止める方向にだけ効く。申告が 0 件なら判定を呼ばず、段を `ok` で残す
     // （`runSurfaceCheck` が早期に返す）。判定の予算が尽きれば、既存どおり段 `surface-check` の失敗
     // （`budget`）で止まる（`runStage` が `JudgeBudgetExceededError` を握る）。
+    // **仕分けと裏付けは飛ばし（`skipTriage`。Issue #1050）、独立の再点検 1 回で決める**——#910 のあと
+    // 仕分けの Jev が 1 件も答えず、落とし先の LLM は確信度を返さないため、仕分けの答えは使われない
+    // （所有者の決定 2026-12-26）。再点検の口が無いときは、指定があっても今の動きのままである。
     // 点検 1 回ぶんの記録を、開始時に積む（途中停止でも件数が残る。Issue #434）
     surfaceChecks.push({ accepted: 0, dropped: 0, ambiguity: 0, unchecked: 0, judgments: [], diagnostics: [], completed: false });
     const initialCheckIndex = surfaceChecks.length - 1;
@@ -3368,6 +3371,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         judge: judgeBudget,
         // 再点検の宛先（Luna）は、同じ予算で包んだ落とし先だけを使う（主を再点検に使わない。Issue #432）
         ...(judgeBudget.fallback === undefined ? {} : { recheckJudge: judgeBudget.fallback }),
+        // 仕分けと裏付けを飛ばし、全部の申告を番号の順でそのまま再点検へ渡す（Issue #1050）
+        skipTriage: true,
         threshold,
         // 対象の要件の文（再点検の対象のデータ。Issue #432）
         requirements: new Map(requirements.map((requirement) => [requirement.id, requirement.text])),
@@ -4505,6 +4510,7 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       );
 
       // ── 差分の申告の点検（F1 と同じ条件・同じ規則で掛ける。Issue #432・#434）──────
+      // 初回と同じく、仕分けと裏付けは飛ばし（`skipTriage`。Issue #1050）、独立の再点検 1 回で決める。
       // 点検 1 回ぶんの記録を、開始時に積む（途中停止でも件数・診断が残る。Issue #434）
       surfaceChecks.push({ accepted: 0, dropped: 0, ambiguity: 0, unchecked: 0, judgments: [], diagnostics: [], completed: false });
       const diffCheckIndex = surfaceChecks.length - 1;
@@ -4514,6 +4520,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           documents: input.documents,
           judge: judgeBudget,
           ...(judgeBudget.fallback === undefined ? {} : { recheckJudge: judgeBudget.fallback }),
+          // 仕分けと裏付けを飛ばし、全部の申告を番号の順でそのまま再点検へ渡す（Issue #1050）
+          skipTriage: true,
           threshold,
           requirements: new Map(requirements.map((requirement) => [requirement.id, requirement.text])),
           // 差分の点検にも、**その時点の**全要件を新しく渡す（代わりの案の要件は外す。Issue #910）
