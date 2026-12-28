@@ -397,6 +397,19 @@ export interface PlanCliAncestorClosureRecord {
   readonly answer_id?: string;
 }
 
+/**
+ * 記録に入れる、系統の祖先で既定が閉じた観点を、答えの要件の上で聞き直さず既定で閉じた事項
+ * （事項 ID・観点 ID・既定で閉じた行の要件 ID・既にある決定の ID・洗い出しが重大と付けたか。
+ * **該当するときだけ欄を出す**。Issue #1051）。
+ */
+export interface PlanCliRootDefaultClosureRecord {
+  readonly issue_id: string;
+  readonly facet_id: string;
+  readonly default_requirement_id: string;
+  readonly decision_id: string;
+  readonly critical: boolean;
+}
+
 /** 記録に入れる答え（選択肢 ID か自由入力のちょうど一方） */
 export interface PlanCliAnswerRecord {
   readonly id: string;
@@ -965,6 +978,12 @@ export interface PlanCliRecord {
    * **該当するときだけ欄を出す**（Issue #1032）。
    */
   readonly closed_by_ancestor?: readonly PlanCliAncestorClosureRecord[];
+  /**
+   * 系統の祖先で既定が閉じた観点を、答えの要件の上で聞き直さず既定で閉じた事項（事項 ID・観点 ID・
+   * 既定で閉じた行の要件 ID・既にある決定の ID・洗い出しが重大と付けたか。**該当するときだけ欄を出す**。
+   * Issue #1051）。`closed_by_ancestor` の直後に置く。
+   */
+  readonly closed_by_root_default?: readonly PlanCliRootDefaultClosureRecord[];
   /** P1/P2 の往復ごとの逆照合の落ちの内訳（種類ごと・出どころごと。値は件数だけ。Issue #430） */
   readonly requirements_diagnosis: PlanCliRequirementsDiagnosisRecord;
   /** P3 の「書けない」の申告の点検（件数と判定の記録。値は件数と記録だけ。Issue #432） */
@@ -1374,6 +1393,8 @@ export interface PlanCliSurfaceRelationTraceRow {
   readonly revision: number;
   readonly issue_id: string;
   readonly requirement_id: string;
+  /** 観点の ID（無ければ `null`。Issue #1051） */
+  readonly facet_id: string | null;
   readonly relation: string;
   readonly answer_id: string | null;
   /** 系統の照合の結果（`passed`・`failed`・`not-applicable`） */
@@ -1405,6 +1426,7 @@ export function buildSurfaceRelationTraceDiagnostic(input: {
       revision: row.revision,
       issue_id: row.issueId,
       requirement_id: row.requirementId,
+      facet_id: row.facetId,
       relation: row.relation,
       answer_id: row.answerId,
       check: row.check,
@@ -1569,6 +1591,18 @@ export function buildPlanCliRecord(input: {
             facet_id: closure.facetId,
             ancestor_requirement_id: closure.ancestorRequirementId,
             ...(closure.answerId === undefined ? {} : { answer_id: closure.answerId }),
+          })),
+        }),
+    // 系統の祖先で既定が閉じた観点を、聞き直さず既定で閉じた事項は、該当するときだけ出す（Issue #1051）
+    ...((input.result.closedByRootDefault ?? []).length === 0
+      ? {}
+      : {
+          closed_by_root_default: (input.result.closedByRootDefault ?? []).map((closure) => ({
+            issue_id: closure.issueId,
+            facet_id: closure.facetId,
+            default_requirement_id: closure.defaultRequirementId,
+            decision_id: closure.decisionId,
+            critical: closure.critical,
           })),
         }),
     requirements_diagnosis: toRequirementsDiagnosisRecord(input.result.requirementsDiagnosis),

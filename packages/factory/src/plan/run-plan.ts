@@ -78,6 +78,8 @@ import {
   catalogOpenIssue,
   inheritFacetsForAnswer,
   inheritedFacetAnswerOf,
+  rootDefaultClosureOutcome,
+  rootDefaultRowKindOf,
   runCatalog,
   type AncestorAnsweredRow,
   type CatalogRequirement,
@@ -90,6 +92,9 @@ import {
   type InheritFacetMissKind,
   type InheritFacetPrevious,
   type InheritedFacet,
+  type RootDefaultAnswerClosedRow,
+  type RootDefaultClosureOutcome,
+  type RootDefaultClosureRow,
   type UnspecifiedFacet,
 } from "./catalog.js";
 import {
@@ -508,6 +513,24 @@ export interface PlanAncestorClosure {
 }
 
 /**
+ * 系統の祖先で既定が閉じた観点を、答えの要件の上で聞き直さず既定で閉じた事項 1 つ（Issue #1051）。
+ * 事項 ID・観点 ID・既定で閉じた行の要件 ID・既にある決定の ID・洗い出しが重大と付けたかを持つ。
+ * **値（文）は持たない**——新しい決定も値も作らない。
+ */
+export interface PlanRootDefaultClosure {
+  /** この規則で閉じた事項の ID */
+  readonly issueId: string;
+  /** 観点の ID */
+  readonly facetId: string;
+  /** 既定で閉じた行の要件 ID */
+  readonly defaultRequirementId: string;
+  /** 既にある既定の決定の ID */
+  readonly decisionId: string;
+  /** 洗い出しが重大と付けたか */
+  readonly critical: boolean;
+}
+
+/**
  * 点検 1 回ぶんの判定の記録（Issue #432・#434）。**点検の番号**（1 始まり。初回が 1）を添える——同じ問いの
  * 名前（`plan-triage:0` など）が点検ごとに繰り返すので、どの点検の判定かを一意に引けるようにする。
  */
@@ -804,6 +827,8 @@ export interface PlanSurfaceRelationTrace {
   readonly issueId: string;
   /** 対象の要件の ID */
   readonly requirementId: string;
+  /** 観点の ID（無ければ `null`。Issue #1051） */
+  readonly facetId: string | null;
   /** 前の答えとの関係（4 値） */
   readonly relation: SurfaceRelation;
   /** 関係の相手にした答えの ID（無ければ `null`） */
@@ -976,6 +1001,12 @@ export interface PlanResultBase {
    * 持たない**——事項 ID・観点 ID・根拠の祖先の要件 ID だけである。
    */
   readonly closedByAncestor?: readonly PlanAncestorClosure[];
+  /**
+   * 系統の祖先で既定が閉じた観点を、答えの要件の上で聞き直さず既定で閉じた事項（1 以上のときだけ欄を
+   * 出す。Issue #1051）。`closedByAncestor` の直後に置く。**値（文）は持たない**——新しい決定も値も
+   * 作らず、既にある既定の決定の ID を持つ。
+   */
+  readonly closedByRootDefault?: readonly PlanRootDefaultClosure[];
   /**
    * P1/P2 の往復ごとの逆照合の落ちの内訳（種類ごと・出どころごと。Issue #430）。確定・確定できない・
    * 止まったの 3 つの結果に共通で、P1/P2 で止まったときは、止まるまでに得た往復の分だけを持つ。
@@ -2370,6 +2401,10 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
   const closedByDefaults: PlanDefaultClosure[] = [];
   // 系統の祖先の文で決まっていると判定して閉じた事項（Issue #1032）
   const closedByAncestors: PlanAncestorClosure[] = [];
+  // 系統の祖先で既定が閉じた観点を、答えの要件の上で聞き直さず既定で閉じた事項（Issue #1051）
+  const closedByRootDefaults: PlanRootDefaultClosure[] = [];
+  // この規則で閉じた行の ID（系統の行の分け方で 1 つ上へ進むのに使う。Issue #1051）
+  const rootDefaultClosedIssueIds = new Set<string>();
   // P1/P2 の往復ごとの逆照合の落ちの内訳（Issue #430）。止まったときは、止まるまでに得た分だけになる。
   let requirementsDiagnosis: ReverseCheckDiagnosis = emptyReverseCheckDiagnosis();
   // P1/P2 の逆照合の往復ごとの診断（Issue #919）。止まったときも、止まるまでに終えた往復の分を持つ。
@@ -2415,6 +2450,10 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
   // P3 の洗い出しの事項の対応（事項 ID → 生成時の要件 ID。Issue #444）。P3 の事項は観点を持たず、
   // 開いている事項に写すときに要件 ID が落ちるので、**runPlan が別に対応を保持**して答える役へ渡す。
   const surfaceIssueRequirements = new Map<string, string>();
+  // 洗い出しの行の観点の ID（事項 ID → 観点 ID、無ければ `null`。Issue #1051）。**新しい対応にだけ
+  // 控える**——`catalogIssueFacets`・`inheritedFacetTable`・#1021 の行の集合・B-1 の材料・答える役の
+  // 文脈には入れない。
+  const surfaceIssueFacets = new Map<string, string | null>();
   // 差分点検で点検済みの**変更の鍵**（要件 ID だけでなく、変更の種類・答えの ID・元の要件 ID も含む。
   // 同じ ID の後の変更・削除を取りこぼさない。Issue #434）
   const reviewedDiffKeys = new Set<string>();
@@ -3070,6 +3109,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       closedByDefault: closedByDefaults.slice(),
       // 系統の祖先の文で閉じた事項は、該当するときだけ欄を出す（Issue #1032）
       ...(closedByAncestors.length === 0 ? {} : { closedByAncestor: closedByAncestors.slice() }),
+      // 系統の祖先で既定が閉じた観点を、聞き直さず既定で閉じた事項は、該当するときだけ欄を出す（Issue #1051）
+      ...(closedByRootDefaults.length === 0 ? {} : { closedByRootDefault: closedByRootDefaults.slice() }),
       requirementsDiagnosis,
       ...(reverseCheckTrace === undefined ? {} : { reverseCheckTrace }),
       surfaceCheck: aggregateSurfaceCheck(),
@@ -3338,6 +3379,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       );
       // 生成時の要件 ID を、答える役へ渡すために対応を残す（Issue #444）
       surfaceIssueRequirements.set(ambiguity.id, ambiguity.requirementId);
+      // 洗い出しの行の観点の ID は、新しい対応にだけ控える（Issue #1051）
+      surfaceIssueFacets.set(ambiguity.id, ambiguity.facetId ?? null);
       // 前の答えとの関係を、入口の判定に使うため控える（Issue #1016）
       if (ambiguity.relation !== undefined) surfaceIssueRelations.set(ambiguity.id, ambiguity.relation);
     }
@@ -4405,6 +4448,7 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           revision: currentIssueFlow?.revision ?? revision,
           issueId: ambiguity.id,
           requirementId: ambiguity.requirementId,
+          facetId: ambiguity.facetId ?? null,
           relation,
           answerId,
           check: checkSurfaceAnswerLineage({
@@ -4424,15 +4468,174 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           if (row.check === "failed") currentIssueFlow.relationCheckFailed += 1;
         }
       }
-      reviewRecord.openIssues = diffSurface.ambiguities.length + effectiveUnspecified.length;
+      // ── 系統の祖先で既定が閉じた観点を、答えの要件の上で聞き直さず既定で閉じる（Issue #1051）──────
+      // 行の種類はコードが持つ対応だけから決める。**どの行も、応答を受け取った時点の状態で判定する**——
+      // 同じ応答のほかの洗い出しの行は数えず、並び順で結果を変えない。
+      const closedBySourceIds = new Set(closedBySource.map((closure) => closure.issueId));
+      const closedByDefaultIds = new Set(closedByDefaults.map((closure) => closure.issueId));
+      const defaultValueByIssue = new Map(
+        closedByDefaults.map((closure) => [closure.issueId, closure.value] as const),
+      );
+      const closedByAncestorIds = new Set(closedByAncestors.map((closure) => closure.issueId));
+      /** 答えが閉じた行の観点 ID（コードが持つ対応から引く。持たない行は `null`。Issue #1051） */
+      const closedRowFacetOf = (issueId: string): string | null => {
+        const catalogFacet = catalogIssueFacets.get(issueId);
+        if (catalogFacet !== undefined) return catalogFacet.facetId;
+        if (surfaceIssueFacets.has(issueId)) return surfaceIssueFacets.get(issueId) ?? null;
+        const inherited = inheritedFacetTable.get(issueId);
+        if (inherited !== undefined) return inherited.facetId;
+        return null;
+      };
+      // いまの openIssues の行を、系統の行の種類に分ける（深い対応は持たない。Issue #1051）
+      const rootDefaultBaseRows: RootDefaultClosureRow[] = [];
+      for (const issue of openIssues) {
+        const catalogFacet = catalogIssueFacets.get(issue.id);
+        const inheritedEntry = inheritedFacetTable.get(issue.id);
+        let requirementId: string | undefined;
+        let facetId: string | null = null;
+        if (catalogFacet !== undefined) {
+          requirementId = catalogFacet.requirementId;
+          facetId = catalogFacet.facetId;
+        } else if (surfaceIssueFacets.has(issue.id)) {
+          requirementId = surfaceIssueRequirements.get(issue.id);
+          facetId = surfaceIssueFacets.get(issue.id) ?? null;
+        } else if (inheritedEntry !== undefined) {
+          requirementId = inheritedEntry.requirementId;
+          facetId = inheritedEntry.facetId;
+        }
+        if (requirementId === undefined || facetId === null) continue;
+        const inheritedAnswerId = inheritedEntry?.answerId ?? null;
+        const kind = rootDefaultRowKindOf({
+          closedByAncestor: closedByAncestorIds.has(issue.id),
+          closedBySource: closedBySourceIds.has(issue.id),
+          closedByAnswer: issue.resolution?.answer_id !== undefined || inheritedAnswerId !== null,
+          closedByDefault: closedByDefaultIds.has(issue.id),
+          inherited: inheritedEntry !== undefined,
+          closedByRootDefault: rootDefaultClosedIssueIds.has(issue.id),
+        });
+        rootDefaultBaseRows.push({
+          requirementId,
+          facetId,
+          kind,
+          ...(kind === "closed-by-default" && closureDecisionIds.has(issue.id)
+            ? { decisionId: closureDecisionIds.get(issue.id) as string }
+            : {}),
+          ...(kind === "closed-by-default" && defaultValueByIssue.has(issue.id)
+            ? { value: defaultValueByIssue.get(issue.id) as string }
+            : {}),
+        });
+      }
+      /** 対象の要件そのものの行（この往復の目録の開いた行・仮の既定・#1043 の行・B-1 の行。Issue #1051） */
+      const targetRootDefaultRows = (requirementId: string, facetId: string): RootDefaultClosureRow[] => {
+        const rows: RootDefaultClosureRow[] = [];
+        const opened = effectiveUnspecified.some(
+          (facet) => facet.requirementId === requirementId && facet.facetId === facetId,
+        );
+        if (opened) rows.push({ requirementId, facetId, kind: "open" });
+        if (!opened && defaultSuppressedByTarget.has(catalogTargetKey(requirementId, facetId))) {
+          rows.push({ requirementId, facetId, kind: "open" });
+        }
+        if (
+          ancestorAnsweredClosures.some(
+            (closure) => closure.facet.requirementId === requirementId && closure.facet.facetId === facetId,
+          )
+        ) {
+          rows.push({ requirementId, facetId, kind: "closed-by-ancestor" });
+        }
+        for (const entry of inheritDecisions) {
+          if (entry.diffFacet.requirementId !== requirementId || entry.diffFacet.facetId !== facetId) continue;
+          const kind = rootDefaultRowKindOf({
+            closedByAncestor: false,
+            closedBySource: false,
+            closedByAnswer: entry.answerId !== null,
+            closedByDefault: false,
+            inherited: true,
+            closedByRootDefault: false,
+          });
+          rows.push({
+            requirementId,
+            facetId,
+            kind,
+            inheritedThisRound: true,
+            inheritedAnswerId: entry.answerId,
+            rowValue: entry.facet.value,
+          });
+        }
+        return rows;
+      };
+      const rootDefaultOutcomes: readonly (RootDefaultClosureOutcome | undefined)[] = diffSurface.ambiguities.map(
+        (ambiguity, index) => {
+          const facetId = ambiguity.facetId ?? null;
+          if (facetId === null) return undefined;
+          const lineageEntry = answerRequirementLineage.get(ambiguity.requirementId);
+          if (lineageEntry === undefined) return undefined;
+          const relation = ambiguity.relation ?? "unclear";
+          const answerClosedRows: readonly RootDefaultAnswerClosedRow[] =
+            relation === "same-as-answer" && ambiguity.answerId !== null && ambiguity.answerId !== undefined
+              ? answerClosures
+                  .find((closure) => closure.answerId === ambiguity.answerId)
+                  ?.closed.map((row) => ({
+                    requirementId: row.requirementId,
+                    facetId: closedRowFacetOf(row.issueId),
+                  })) ?? []
+              : [];
+          const outcome = rootDefaultClosureOutcome({
+            requirementId: ambiguity.requirementId,
+            facetId,
+            relation,
+            answerId: lineageEntry.answerId,
+            closedRequirementIds: lineageEntry.closedRequirementIds,
+            lineage: lineageEntry.lineage,
+            statuses: defaultStatuses,
+            rows: [...rootDefaultBaseRows, ...targetRootDefaultRows(ambiguity.requirementId, facetId)],
+            answerClosedRows,
+            relationCheckFailed: relationTrace[index]?.check === "failed",
+          });
+          if (outcome === undefined) return undefined;
+          // 既にある既定の決定のときだけ閉じる（新しい決定も値も作らない）
+          if (!decisions.some((decision) => decision.id === outcome.decisionId)) return undefined;
+          return outcome;
+        },
+      );
+      const rootDefaultClosedCount = rootDefaultOutcomes.filter((outcome) => outcome !== undefined).length;
+      reviewRecord.openIssues =
+        diffSurface.ambiguities.length - rootDefaultClosedCount + effectiveUnspecified.length;
       reviewRecord.openBySource.set("catalog", effectiveUnspecified.length);
-      reviewRecord.openBySource.set("surface", diffSurface.ambiguities.length);
-      for (const ambiguity of diffSurface.ambiguities) {
-        addOpenIssue({ id: ambiguity.id, text: ambiguity.text, critical: ambiguity.critical, status: "open" }, "surface");
+      reviewRecord.openBySource.set("surface", diffSurface.ambiguities.length - rootDefaultClosedCount);
+      for (const [index, ambiguity] of diffSurface.ambiguities.entries()) {
+        const outcome = rootDefaultOutcomes[index];
         // 生成時の要件 ID を、答える役へ渡すために対応を残す（Issue #444）
         surfaceIssueRequirements.set(ambiguity.id, ambiguity.requirementId);
+        // 洗い出しの行の観点の ID は、新しい対応にだけ控える（Issue #1051）
+        surfaceIssueFacets.set(ambiguity.id, ambiguity.facetId ?? null);
         // 前の答えとの関係を、入口の判定に使うため控える（Issue #1016）
         if (ambiguity.relation !== undefined) surfaceIssueRelations.set(ambiguity.id, ambiguity.relation);
+        if (outcome !== undefined) {
+          const decision = decisions.find((candidate) => candidate.id === outcome.decisionId);
+          if (decision !== undefined) {
+            // 最初から閉じた行として足す。根拠は既にある既定の決定の ID、理由はその決定の reason を写す
+            addOpenIssue(
+              {
+                id: ambiguity.id,
+                text: ambiguity.text,
+                critical: ambiguity.critical,
+                status: "resolved",
+                resolution: { decision_id: outcome.decisionId, reason: decision.reason },
+              },
+              "surface",
+            );
+            rootDefaultClosedIssueIds.add(ambiguity.id);
+            closedByRootDefaults.push({
+              issueId: ambiguity.id,
+              facetId: ambiguity.facetId as string,
+              defaultRequirementId: outcome.requirementId,
+              decisionId: outcome.decisionId,
+              critical: ambiguity.critical,
+            });
+            continue;
+          }
+        }
+        addOpenIssue({ id: ambiguity.id, text: ambiguity.text, critical: ambiguity.critical, status: "open" }, "surface");
       }
       // コードが目録から作った事項を、開いている事項に足す（`catalogIssueFacets` にも入れて既定の対象にする）。
       // **引き継いだ観点はここに入れない**——開いた事項として足さず、既定の対応にも入れない（Issue #461）。

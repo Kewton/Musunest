@@ -19,6 +19,7 @@ import {
   createRecordingClient,
   makeGateway,
 } from "../stages/__tests__/prompt.js";
+import { CATALOG_FACETS } from "./catalog.js";
 import { SURFACE_DIFF_SCHEMA_NAME, SURFACE_RELATIONS, SURFACE_RULES, SURFACE_SCHEMA, SURFACE_SCHEMA_NAME, SURFACE_SHOWN_ID_SOURCES, buildSurfaceDiffSchema, checkSurfaceOutput, checkSurfaceTargets, runSurface, surfaceDuplicatedAmbiguityIdsOf, surfaceIdReuseOf, surfaceReusedAmbiguityIdsOf, type PlanSurface, type SurfaceCatalogData, type SurfaceContext, type SurfaceIdReuseRejection, type SurfaceInput, type SurfaceShownIdSource, type SurfaceShownIssueIds, type SurfaceTargetAttempt } from "./surface.js";
 
 /** 正しい応答（未解決の事項 1 件・書けないこと 1 件） */
@@ -836,7 +837,7 @@ describe("差分の洗い出しの schema（enum）を、その往復の差分�
 
   /**
    * 差分専用の契約（`requirementId` の `enum`・`description` と、`ambiguities[]` の `relation`・
-   * `answerId`）を落とした写し（形の比較に使う。Issue #483・#938）
+   * `answerId`・`facetId`）を落とした写し（形の比較に使う。Issue #483・#938・#1051）
    */
   function withoutDiffContract(schema: unknown): unknown {
     const copy = JSON.parse(JSON.stringify(schema)) as {
@@ -861,9 +862,10 @@ describe("差分の洗い出しの schema（enum）を、その往復の差分�
     if (ambiguity !== undefined) {
       delete ambiguity.properties.relation;
       delete ambiguity.properties.answerId;
+      delete ambiguity.properties.facetId;
       if (ambiguity.required !== undefined) {
         ambiguity.required = ambiguity.required.filter(
-          (name) => name !== "relation" && name !== "answerId",
+          (name) => name !== "relation" && name !== "answerId" && name !== "facetId",
         );
       }
     }
@@ -1337,7 +1339,7 @@ describe("差分の洗い出しに、前の答えとの関係と答えの ID を
 
   it("(a) ambiguities[] の行に relation（4 値）と answerId（string|null）が必須で入り、unwritable[] と初回の schema は変わらない", () => {
     const contract = ambiguityContract(buildSurfaceDiffSchema(DIFF_IDS, ["A:Q1-1", "A:Q1-2"]));
-    expect(contract.required).toEqual(["id", "requirementId", "text", "critical", "relation", "answerId"]);
+    expect(contract.required).toEqual(["id", "requirementId", "text", "critical", "relation", "answerId", "facetId"]);
     expect(contract.properties.relation).toEqual({
       type: "string",
       enum: [...SURFACE_RELATIONS],
@@ -1609,12 +1611,42 @@ describe("聞き直しが働かない走りは、要求の列・結果・記録�
       shownIssueIds: SHOWN,
     });
     expect(measured).toEqual({
-      requests: "5b24503c833963d7d0d4f2440f60aad1f851d883c912c011d0ee9d68117483ee",
+      // 要求は差分の洗い出しの schema に facetId の欄と必須の 1 語が入る分だけ変わる（Issue #1051）
+      requests: "3fe9ab0bcfc229fa7e98d0a587454fc9b417995466e0a2f4e0d314fde9d7c651",
       outcome: "2a67d14ca1a7eaf53760af2bd393c67fdd7f057ad822fce8026ac5ba9a186e61",
       shapeRejections: "fc5b1ace153c21345b33833e7146c7b9751d9897d6aaec6e6cf428e089198e9f",
       idReuse: "c21e50332242d49ab7fcd4a3898d013679dbab75d75bdeabb1478f42844421b1",
       targetAttempts: "5cb41cf8f03278aceb7c9b51192a8004b8e76e74cfad5cfbbc0dbad4179a5264",
     });
+  });
+
+  it("差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しの SHA-256 が、元の固定値と同じ（Issue #1051）", async () => {
+    const recording = createRecordingClient(
+      [REUSE_DIFF, IN_SCOPE_DIFF].map((output) => ({ kind: "structured" as const, output, usage: undefined })),
+    );
+    const outcome = await runSurface({
+      list: REQUIREMENT_LIST,
+      documents: SAMPLE_DOCUMENTS,
+      gateway: makeGateway(recording.client, { maxAttempts: 1 }),
+      targetRequirementIds: DIFF_IDS,
+      dropClaim: () => false,
+      shownIssueIds: SHOWN,
+    });
+    expect(outcome.ok).toBe(true);
+    const withoutFacetId = recording.structured.map((request) => {
+      const copy = JSON.parse(JSON.stringify(request)) as {
+        schema?: {
+          properties?: {
+            ambiguities?: { items?: { required?: string[]; properties?: Record<string, unknown> } };
+          };
+        };
+      };
+      const items = copy.schema?.properties?.ambiguities?.items;
+      if (items?.properties !== undefined) delete items.properties["facetId"];
+      if (items?.required !== undefined) items.required = items.required.filter((name) => name !== "facetId");
+      return copy;
+    });
+    expect(sha256OfJson(withoutFacetId)).toBe("5b24503c833963d7d0d4f2440f60aad1f851d883c912c011d0ee9d68117483ee");
   });
 });
 
@@ -1821,5 +1853,114 @@ describe("洗い出しの段で、構造化出力が読めないときに 1 回�
     expect(outcome.failure.attempts).toBe(1);
     expect(outcome.failure.problems.map((problem) => problem.code)).toEqual(["constraint-id-unknown"]);
     expect(scripted.requests).toHaveLength(2);
+  });
+});
+
+// ── Issue #1051：差分の洗い出しに観点の ID を足す ───────────────────────────────
+
+describe("差分の洗い出しに観点の ID を足す（Issue #1051）", () => {
+  const DIFF_IDS = ["R:A:Q1-1"] as const;
+  const FACET_IDS = CATALOG_FACETS.map((facet) => facet.id);
+  const FACET_DESCRIPTION =
+    "この事項の決めどころと同じ観点の ID。別のことも聞くとき・どれとも決められないときは null。観点は " +
+    CATALOG_FACETS.map((facet) => `${facet.id}：${facet.question}`).join("／");
+
+  it("差分だけに facetId が最後の必須欄として入り、値は目録の 6 つと null。初回の schema と規則の文は変わらない", () => {
+    const contract = ambiguityContract(buildSurfaceDiffSchema(DIFF_IDS));
+    expect(contract.required).toEqual([
+      "id",
+      "requirementId",
+      "text",
+      "critical",
+      "relation",
+      "answerId",
+      "facetId",
+    ]);
+    expect(Object.keys(contract.properties)).toEqual([
+      "id",
+      "requirementId",
+      "text",
+      "critical",
+      "relation",
+      "answerId",
+      "facetId",
+    ]);
+    expect(contract.properties["facetId"]).toEqual({
+      type: ["string", "null"],
+      enum: [...FACET_IDS, null],
+      description: FACET_DESCRIPTION,
+    });
+    // 初回の schema は facetId を持たず、規則の文も変わらない
+    expect(SURFACE_SCHEMA.properties.ambiguities.items.required).toEqual([
+      "id",
+      "requirementId",
+      "text",
+      "critical",
+    ]);
+    expect(Object.keys(SURFACE_SCHEMA.properties.ambiguities.items.properties)).toEqual([
+      "id",
+      "requirementId",
+      "text",
+      "critical",
+    ]);
+    expect("facetId" in SURFACE_SCHEMA.properties.ambiguities.items.properties).toBe(false);
+    expect(SURFACE_RULES).toHaveLength(8);
+    expect(SURFACE_RULES.join("\n")).not.toContain("facetId");
+    expect(SURFACE_RULES.join("\n")).not.toContain("観点の ID");
+  });
+
+  it("欄が無い・知らない値・null は、どれも null として通り、要求は増えない", async () => {
+    const rows = [
+      { id: "OI-missing", requirementId: "R:A:Q1-1", text: "欄が無い", critical: true, relation: "new", answerId: null },
+      {
+        id: "OI-unknown",
+        requirementId: "R:A:Q1-1",
+        text: "知らない値",
+        critical: true,
+        relation: "new",
+        answerId: null,
+        facetId: "unknown-facet",
+      },
+      {
+        id: "OI-null",
+        requirementId: "R:A:Q1-1",
+        text: "null",
+        critical: true,
+        relation: "new",
+        answerId: null,
+        facetId: null,
+      },
+      {
+        id: "OI-known",
+        requirementId: "R:A:Q1-1",
+        text: "知っている値",
+        critical: true,
+        relation: "new",
+        answerId: null,
+        facetId: "include-zero",
+      },
+    ];
+    for (const row of rows) {
+      const recording = createRecordingClient([
+        { kind: "structured" as const, output: { ambiguities: [row], unwritable: [] }, usage: undefined },
+      ]);
+      const outcome = await runSurface({
+        list: REQUIREMENT_LIST,
+        documents: SAMPLE_DOCUMENTS,
+        gateway: makeGateway(recording.client, { maxAttempts: 1 }),
+        targetRequirementIds: DIFF_IDS,
+      });
+      expect(outcome.ok, row.id).toBe(true);
+      // 形のやり直しを増やさない（要求は 1 本）
+      expect(recording.structured, row.id).toHaveLength(1);
+      if (!outcome.ok) continue;
+      const parsedAmbiguity = outcome.value.ambiguities[0];
+      if (row.id === "OI-known") {
+        expect(parsedAmbiguity?.facetId).toBe("include-zero");
+      } else {
+        // 欄が無いときは持たせない（扱いは null）。知らない値・null は null にする
+        expect(parsedAmbiguity?.facetId ?? null, row.id).toBeNull();
+      }
+    }
   });
 });

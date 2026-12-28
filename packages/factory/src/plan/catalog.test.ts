@@ -19,6 +19,8 @@ import {
   CATALOG_TARGET_STATUSES,
   INHERIT_FACET_KINDS,
   INHERIT_FACET_MISSES,
+  ROOT_DEFAULT_CLOSURE_FACET_IDS,
+  ROOT_DEFAULT_ROW_KINDS,
   ancestorAnsweredOutcome,
   ancestorDefaultOutcome,
   catalogAppliesQuestionName,
@@ -28,6 +30,8 @@ import {
   catalogQuestionName,
   inheritFacetsForAnswer,
   inheritedFacetAnswerOf,
+  rootDefaultClosureOutcome,
+  rootDefaultRowKindOf,
   runCatalog,
   type CatalogFacet,
   type FacetDefaultMatch,
@@ -37,6 +41,9 @@ import {
   type InheritFacetKind,
   type InheritFacetPrevious,
   type InheritedFacet,
+  type RootDefaultClosureInput,
+  type RootDefaultClosureRow,
+  type RootDefaultRowFacts,
 } from "./catalog.js";
 import { ancestorRequirementIdsOf, catalogTargetKey } from "./catalog-trace.js";
 import type { PlanAnswerClosure } from "./run-plan.js";
@@ -2522,6 +2529,362 @@ describe("系統の答えで重大な観点を閉じるかの判定（Issue #104
         lineage: ["R:A:Q2-1", "R:A:Q1-2", "R:A:Q2-1", "R-8"],
       }),
     ).toEqual({ verdict: "none" });
+  });
+});
+
+// ── Issue #1051：祖先で既定が閉じた観点は、答えの要件の上で聞き直さず既定で閉じる ────────────
+
+/** 全部そろう入力で返る、見つけた既定の決定の結果（Issue #1051） */
+function expectedRootDefaultFor(facetId: string) {
+  return {
+    decisionId: `D:default:OI:catalog:R-1:${facetId}`,
+    requirementId: "R-1",
+    value: `既定の値:${facetId}`,
+  };
+}
+
+describe("祖先で既定が閉じた観点を、答えの要件の上で聞き直さず既定で閉じるかの判定（Issue #1051）", () => {
+  const REQUIREMENT_ID = "R:A:Q1-1";
+  const ANSWER_ID = "A:Q1-1";
+
+  /** 対象の要件 × 観点と、系統の親 × 観点の既定で閉じた行を持つ、全部そろう入力を作る */
+  function inputFor(
+    facetId: string,
+    overrides: Partial<RootDefaultClosureInput> = {},
+  ): RootDefaultClosureInput {
+    return {
+      requirementId: REQUIREMENT_ID,
+      facetId,
+      relation: "new",
+      answerId: ANSWER_ID,
+      closedRequirementIds: ["R-1"],
+      lineage: ["R-1"],
+      statuses: [{ requirementId: REQUIREMENT_ID, facetId, status: "当てはまらない" }],
+      rows: [
+        {
+          requirementId: "R-1",
+          facetId,
+          kind: "closed-by-default",
+          decisionId: `D:default:OI:catalog:R-1:${facetId}`,
+          value: `既定の値:${facetId}`,
+        },
+      ],
+      answerClosedRows: [],
+      relationCheckFailed: false,
+      ...overrides,
+    };
+  }
+
+  it("条件 1：3 つの観点（期間・今の期間・0 件）は、目録の一覧の「既定があり、重大でない」と一致する", () => {
+    expect([...ROOT_DEFAULT_CLOSURE_FACET_IDS]).toEqual([
+      "period",
+      "current-period",
+      "include-zero",
+    ]);
+    const defaultNonCritical = CATALOG_FACETS.filter(
+      (facet) => facet.default !== undefined && !facet.critical,
+    ).map((facet) => facet.id);
+    expect(defaultNonCritical).toEqual([...ROOT_DEFAULT_CLOSURE_FACET_IDS]);
+    for (const facetId of ROOT_DEFAULT_CLOSURE_FACET_IDS) {
+      expect(rootDefaultClosureOutcome(inputFor(facetId))).toEqual(expectedRootDefaultFor(facetId));
+    }
+    for (const facetId of ["aggregation", "counted-state", "editable-by"]) {
+      expect(rootDefaultClosureOutcome(inputFor(facetId))).toBeUndefined();
+    }
+  });
+
+  it("全部そろうと、見つけた既定の決定の ID を返す（親が既定）", () => {
+    expect(rootDefaultClosureOutcome(inputFor("period"))).toEqual(expectedRootDefaultFor("period"));
+  });
+
+  it("間に「当てはまらない」・未点検があると 1 つ上へ進み、親の既定の決定を返す", () => {
+    const withNoApply = inputFor("period", {
+      lineage: ["R:A:Q1-2", "R-1"],
+      statuses: [
+        { requirementId: REQUIREMENT_ID, facetId: "period", status: "当てはまらない" },
+        { requirementId: "R:A:Q1-2", facetId: "period", status: "当てはまらない" },
+      ],
+    });
+    expect(rootDefaultClosureOutcome(withNoApply)).toEqual(expectedRootDefaultFor("period"));
+    const withUnchecked = inputFor("period", { lineage: ["R:A:Q1-2", "R-1"], statuses: [] });
+    expect(rootDefaultClosureOutcome(withUnchecked)).toEqual(expectedRootDefaultFor("period"));
+  });
+
+  it("間に引き継いだ行・この規則で閉じた行があると 1 つ上へ進み、親の既定の決定を返す", () => {
+    for (const kind of ["inherit", "closed-by-root-default"] as const) {
+      const withAdvance = inputFor("period", {
+        lineage: ["R:A:Q1-2", "R-1"],
+        rows: [
+          { requirementId: "R:A:Q1-2", facetId: "period", kind },
+          ...inputFor("period").rows,
+        ],
+      });
+      expect(rootDefaultClosureOutcome(withAdvance)).toEqual(expectedRootDefaultFor("period"));
+    }
+  });
+
+  it("条件 2：contradicts-answer・unclear は閉じない", () => {
+    for (const relation of ["contradicts-answer", "unclear"] as const) {
+      expect(rootDefaultClosureOutcome(inputFor("period", { relation }))).toBeUndefined();
+    }
+  });
+
+  it("条件 3：答えの要件でない・その答えが閉じた要件が 2 つ以上なら閉じない", () => {
+    expect(rootDefaultClosureOutcome(inputFor("period", { answerId: null }))).toBeUndefined();
+    expect(
+      rootDefaultClosureOutcome(inputFor("period", { closedRequirementIds: ["R-1", "R-2"] })),
+    ).toBeUndefined();
+  });
+
+  it("条件 4：最初に見つかる行が既定でない・行が無く判定が止めるなら閉じない", () => {
+    for (const kind of [
+      "closed-by-ancestor",
+      "closed-by-source",
+      "closed-by-answer",
+      "open",
+    ] as const) {
+      const stopped = inputFor("period");
+      expect(
+        rootDefaultClosureOutcome({
+          ...stopped,
+          rows: [{ requirementId: "R-1", facetId: "period", kind }],
+        }),
+      ).toBeUndefined();
+    }
+    for (const status of ["決まっている", "判定不明", "開いている"] as const) {
+      const noRow = inputFor("period", {
+        rows: [],
+        statuses: [
+          { requirementId: REQUIREMENT_ID, facetId: "period", status: "当てはまらない" },
+          { requirementId: "R-1", facetId: "period", status },
+        ],
+      });
+      expect(rootDefaultClosureOutcome(noRow)).toBeUndefined();
+    }
+  });
+
+  it("間の「決まっている」「判定不明」・答えで閉じた行・祖先/依頼文/開いた行で止まる（段の途中）", () => {
+    for (const status of ["決まっている", "判定不明", "開いている"] as const) {
+      const stopped = inputFor("period", {
+        lineage: ["R:A:Q1-2", "R-1"],
+        statuses: [
+          { requirementId: REQUIREMENT_ID, facetId: "period", status: "当てはまらない" },
+          { requirementId: "R:A:Q1-2", facetId: "period", status },
+        ],
+      });
+      expect(rootDefaultClosureOutcome(stopped)).toBeUndefined();
+    }
+    for (const kind of [
+      "closed-by-ancestor",
+      "closed-by-source",
+      "closed-by-answer",
+      "open",
+    ] as const) {
+      const stopped = inputFor("period", {
+        lineage: ["R:A:Q1-2", "R-1"],
+        rows: [
+          { requirementId: "R:A:Q1-2", facetId: "period", kind },
+          ...inputFor("period").rows,
+        ],
+      });
+      expect(rootDefaultClosureOutcome(stopped)).toBeUndefined();
+    }
+  });
+
+  it("同じ要件 × 観点に行が 2 つ以上あれば止まる（ID を問わない）", () => {
+    const duplicated = inputFor("period", {
+      rows: [...inputFor("period").rows, ...inputFor("period").rows],
+    });
+    expect(rootDefaultClosureOutcome(duplicated)).toBeUndefined();
+    const duplicatedIntermediate = inputFor("period", {
+      lineage: ["R:A:Q1-2", "R-1"],
+      rows: [
+        { requirementId: "R:A:Q1-2", facetId: "period", kind: "inherit" },
+        { requirementId: "R:A:Q1-2", facetId: "period", kind: "closed-by-root-default" },
+        ...inputFor("period").rows,
+      ],
+    });
+    expect(rootDefaultClosureOutcome(duplicatedIntermediate)).toBeUndefined();
+  });
+
+  it("条件 5：same-as-answer で系統の照合が failed なら閉じない", () => {
+    expect(
+      rootDefaultClosureOutcome(inputFor("period", { relation: "same-as-answer" })),
+    ).toEqual(expectedRootDefaultFor("period"));
+    expect(
+      rootDefaultClosureOutcome(
+        inputFor("period", { relation: "same-as-answer", relationCheckFailed: true }),
+      ),
+    ).toBeUndefined();
+  });
+
+  it("条件 5：same-as-answer で答えが閉じた行に観点なし・同じ観点があれば閉じない", () => {
+    const same = inputFor("period", { relation: "same-as-answer" });
+    expect(
+      rootDefaultClosureOutcome({
+        ...same,
+        answerClosedRows: [{ requirementId: "R:A:Q1-2", facetId: null }],
+      }),
+    ).toBeUndefined();
+    expect(
+      rootDefaultClosureOutcome({
+        ...same,
+        answerClosedRows: [{ requirementId: "R:A:Q1-2", facetId: "period" }],
+      }),
+    ).toBeUndefined();
+    expect(
+      rootDefaultClosureOutcome({
+        ...same,
+        answerClosedRows: [{ requirementId: "R:A:Q1-2", facetId: "include-zero" }],
+      }),
+    ).toEqual(expectedRootDefaultFor("period"));
+  });
+
+  it("条件 6：対象の要件そのものの判定が「決まっている」「判定不明」なら閉じない", () => {
+    for (const status of ["決まっている", "判定不明"] as const) {
+      expect(
+        rootDefaultClosureOutcome(
+          inputFor("period", {
+            statuses: [{ requirementId: REQUIREMENT_ID, facetId: "period", status }],
+          }),
+        ),
+      ).toBeUndefined();
+    }
+    expect(
+      rootDefaultClosureOutcome(
+        inputFor("period", {
+          statuses: [{ requirementId: REQUIREMENT_ID, facetId: "period", status: "開いている" }],
+        }),
+      ),
+    ).toEqual(expectedRootDefaultFor("period"));
+  });
+
+  it("対象の要件そのものの行：この往復の B-1 が引き継いだ値が既定と同じなら閉じる", () => {
+    const withSameInherit = inputFor("period");
+    expect(
+      rootDefaultClosureOutcome({
+        ...withSameInherit,
+        rows: [
+          ...withSameInherit.rows,
+          {
+            requirementId: REQUIREMENT_ID,
+            facetId: "period",
+            kind: "inherit",
+            inheritedThisRound: true,
+            inheritedAnswerId: null,
+            rowValue: "既定の値:period",
+          },
+        ],
+      }),
+    ).toEqual(expectedRootDefaultFor("period"));
+  });
+
+  it("対象の要件そのものの行：値が違う・答えの引き継ぎ・この往復でない・ほかの種類なら閉じない", () => {
+    const base = inputFor("period");
+    const targetRow = (row: Partial<RootDefaultClosureRow>): RootDefaultClosureRow => ({
+      requirementId: REQUIREMENT_ID,
+      facetId: "period",
+      kind: "inherit",
+      inheritedThisRound: true,
+      inheritedAnswerId: null,
+      rowValue: "既定の値:period",
+      ...row,
+    });
+    const cases: readonly RootDefaultClosureRow[][] = [
+      [targetRow({ rowValue: "違う値" })],
+      [targetRow({ inheritedAnswerId: "A:Q1-1" })],
+      [targetRow({ kind: "closed-by-answer" })],
+      [targetRow({ inheritedThisRound: false })],
+      [
+        {
+          requirementId: REQUIREMENT_ID,
+          facetId: "period",
+          kind: "inherit",
+          inheritedAnswerId: null,
+          rowValue: "既定の値:period",
+        },
+      ],
+      [{ requirementId: REQUIREMENT_ID, facetId: "period", kind: "open" }],
+      [targetRow({ kind: "closed-by-ancestor" })],
+      [targetRow({ kind: "closed-by-source" })],
+      [
+        {
+          requirementId: REQUIREMENT_ID,
+          facetId: "period",
+          kind: "closed-by-default",
+          decisionId: "D:default:OI:catalog:R:A:Q1-1:period",
+          value: "既定の値:period",
+        },
+      ],
+      [targetRow({}), targetRow({})],
+    ];
+    for (const targetRows of cases) {
+      expect(
+        rootDefaultClosureOutcome({ ...base, rows: [...base.rows, ...targetRows] }),
+      ).toBeUndefined();
+    }
+  });
+
+  it("系統が循環・対象の要件自身を系統に含むなら閉じない", () => {
+    expect(
+      rootDefaultClosureOutcome(inputFor("period", { lineage: [REQUIREMENT_ID, "R-1"] })),
+    ).toBeUndefined();
+    expect(
+      rootDefaultClosureOutcome(
+        inputFor("period", {
+          lineage: ["R:A:Q1-2", "R:A:Q1-2", "R-1"],
+          rows: [
+            { requirementId: "R-1", facetId: "period", kind: "closed-by-default", decisionId: "D-1", value: "v" },
+          ],
+        }),
+      ),
+    ).toBeUndefined();
+  });
+
+  it("行の分け方：6 つの種類の順で 1 つに分ける（ID の字面・文は読まない）", () => {
+    const allFalse: RootDefaultRowFacts = {
+      closedByAncestor: false,
+      closedBySource: false,
+      closedByAnswer: false,
+      closedByDefault: false,
+      inherited: false,
+      closedByRootDefault: false,
+    };
+    expect(rootDefaultRowKindOf(allFalse)).toBe("open");
+    expect(rootDefaultRowKindOf({ ...allFalse, closedByRootDefault: true })).toBe("closed-by-root-default");
+    expect(rootDefaultRowKindOf({ ...allFalse, inherited: true, closedByRootDefault: true })).toBe("inherit");
+    expect(rootDefaultRowKindOf({ ...allFalse, closedByDefault: true, inherited: true })).toBe("closed-by-default");
+    expect(
+      rootDefaultRowKindOf({
+        ...allFalse,
+        closedByAnswer: true,
+        closedByDefault: true,
+      }),
+    ).toBe("closed-by-answer");
+    expect(
+      rootDefaultRowKindOf({
+        ...allFalse,
+        closedBySource: true,
+        closedByAnswer: true,
+      }),
+    ).toBe("closed-by-source");
+    expect(
+      rootDefaultRowKindOf({
+        ...allFalse,
+        closedByAncestor: true,
+        closedBySource: true,
+        closedByDefault: true,
+      }),
+    ).toBe("closed-by-ancestor");
+    expect(ROOT_DEFAULT_ROW_KINDS).toEqual([
+      "closed-by-ancestor",
+      "closed-by-source",
+      "closed-by-answer",
+      "closed-by-default",
+      "inherit",
+      "closed-by-root-default",
+      "open",
+    ]);
   });
 });
 
