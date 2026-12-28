@@ -135,6 +135,27 @@ function structured(output: unknown, usage: LlmUsage | undefined = RECORDED_USAG
   return rawStructured(withSurfaceRelations(output), usage);
 }
 
+/**
+ * 差分の洗い出しの要求から `facetId` の欄と必須の 1 語を除いた写し（Issue #1051）。
+ * 変更前に採った固定値と照らすために使う。
+ */
+function stripDiffFacetId(request: unknown): unknown {
+  const copy = JSON.parse(JSON.stringify(request)) as {
+    schema?: {
+      properties?: {
+        ambiguities?: {
+          items?: { required?: string[]; properties?: Record<string, unknown> };
+        };
+      };
+    };
+  };
+  const items = copy.schema?.properties?.ambiguities?.items;
+  if (items?.properties === undefined || !("facetId" in items.properties)) return request;
+  delete items.properties["facetId"];
+  if (items.required !== undefined) items.required = items.required.filter((name) => name !== "facetId");
+  return copy;
+}
+
 /** 確かめ役の「missing」の答え（指摘を保つ。Issue #967 の試験で使う） */
 const FINDING_MISSING = { verdict: "missing", requirement_ids: [], reason: "条件の欠落として保つ" };
 
@@ -5254,6 +5275,7 @@ function relationResult(): PlanResult {
         revision: 2,
         issueId: "OI:relation:1",
         requirementId: "R:A:Q1-1",
+        facetId: null,
         relation: "same-as-answer",
         answerId: "A:Q1-1",
         check: "passed",
@@ -5264,6 +5286,7 @@ function relationResult(): PlanResult {
         revision: 2,
         issueId: "OI:relation:2",
         requirementId: "R:A:Q1-1",
+        facetId: null,
         relation: "new",
         answerId: null,
         check: "not-applicable",
@@ -5294,6 +5317,7 @@ describe("差分の洗い出しの関係を、別ファイルの trace と plan-
         revision: 2,
         issue_id: "OI:relation:1",
         requirement_id: "R:A:Q1-1",
+        facet_id: null,
         relation: "same-as-answer",
         answer_id: "A:Q1-1",
         check: "passed",
@@ -5304,6 +5328,7 @@ describe("差分の洗い出しの関係を、別ファイルの trace と plan-
         revision: 2,
         issue_id: "OI:relation:2",
         requirement_id: "R:A:Q1-1",
+        facet_id: null,
         relation: "new",
         answer_id: null,
         check: "not-applicable",
@@ -6619,6 +6644,12 @@ describe("既定を当てなかった件数と根拠の祖先を、該当する�
   it("規則が働いた走りの要求・記録・trace・確認の本文のバイト列を固定する（Issue #1036）", async () => {
     const { recording, dir, logLines } = await runDefaultAncestor();
     const requests = await sha256Hex(JSON.stringify({ structured: recording.structured, tools: recording.tools }));
+    const requestsWithoutFacetId = await sha256Hex(
+      JSON.stringify({
+        structured: recording.structured.map((request) => stripDiffFacetId(request)),
+        tools: recording.tools,
+      }),
+    );
     const planRecord = await sha256Hex(await fs.readFile(`${dir}/${PLAN_CLI_RECORD_FILE}`, "utf8"));
     const trace = await sha256Hex(await fs.readFile(`${dir}/${PLAN_CATALOG_TRACE_FILE}`, "utf8"));
     const start = logLines.indexOf("この仕様で作ります。");
@@ -6626,11 +6657,14 @@ describe("既定を当てなかった件数と根拠の祖先を、該当する�
     const bodyLines = start < 0 ? [] : logLines.slice(start, end < 0 ? undefined : end);
     const confirmationBody = await sha256Hex(bodyLines.join("\n"));
     expect({ requests, planRecord, trace, confirmationBody }).toEqual({
-      requests: "74b94d6ee95e8591f4561be36773baebb7fd817766d64c4dd1bf1445a2448b83",
+      // 要求は差分の洗い出しの schema に facetId の欄と必須の 1 語が入る分だけ変わる（Issue #1051）
+      requests: "8d8debb75df25f552a27f1783ae38d671a47ee0359b5db11a2931234a679c154",
       planRecord: "8626a4aee7947c5953e3b364684256eb3e1ef47957a7a1678991402628e469cf",
       trace: "50e50b0570f89c4ab624181614e2ff89920a3b1dd8e0bd7ae7a79cb2028891dd",
       confirmationBody: "14fa15dc7604d0b7ab633508ccc968c38ee835fbce7c2b0df1bb655d2471fc3e",
     });
+    // 差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しは、変更前の固定値と同じ（Issue #1051）
+    expect(requestsWithoutFacetId).toBe("74b94d6ee95e8591f4561be36773baebb7fd817766d64c4dd1bf1445a2448b83");
   });
 });
 
@@ -6707,6 +6741,58 @@ describe("切り替えがあった CLI の記録に欄が出て、無ければ�
     expect(plain).not.toHaveProperty("judge_attempts_by_adapter");
     expect(withoutFallback.text).not.toContain("judge_primary_fallbacks");
     expect(withoutFallback.text).not.toContain("judge_attempts_by_adapter");
+  });
+});
+
+// ── Issue #1051：系統の祖先で既定が閉じた観点を、聞き直さず既定で閉じた記録 ────────────
+
+describe("系統の祖先で既定が閉じた観点を既定で閉じた記録（Issue #1051）", () => {
+  it("closed_by_root_default は closed_by_ancestor の直後、該当するときだけ出る", () => {
+    const base = relationResult();
+    const plain = buildPlanCliRecord({
+      result: { ...base, closedByAncestor: [] } as unknown as PlanResult,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(plain).not.toHaveProperty("closed_by_root_default");
+
+    const withBoth = buildPlanCliRecord({
+      result: {
+        ...base,
+        closedByAncestor: [
+          { issueId: "OI-ancestor", facetId: "aggregation", ancestorRequirementId: "R-1" },
+        ],
+        closedByRootDefault: [
+          {
+            issueId: "OI-root-default",
+            facetId: "period",
+            defaultRequirementId: "R-1",
+            decisionId: "D:default:OI:catalog:R-1:period",
+            critical: true,
+          },
+        ],
+      } as unknown as PlanResult,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    const keys = Object.keys(withBoth);
+    const ancestorIndex = keys.indexOf("closed_by_ancestor");
+    expect(ancestorIndex).toBeGreaterThanOrEqual(0);
+    expect(keys.indexOf("closed_by_root_default")).toBe(ancestorIndex + 1);
+    expect(withBoth.closed_by_ancestor).toEqual([
+      { issue_id: "OI-ancestor", facet_id: "aggregation", ancestor_requirement_id: "R-1" },
+    ]);
+    expect(withBoth.closed_by_root_default).toEqual([
+      {
+        issue_id: "OI-root-default",
+        facet_id: "period",
+        default_requirement_id: "R-1",
+        decision_id: "D:default:OI:catalog:R-1:period",
+        critical: true,
+      },
+    ]);
   });
 });
 

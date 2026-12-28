@@ -9,6 +9,7 @@
 import type { PlanAcceptedUnwritable, PlanDecision } from "@musunest/appspec-schema";
 import type { CallGateway } from "../call.js";
 import type { RequirementList } from "../pipeline.js";
+import { CATALOG_FACETS } from "./catalog.js";
 import {
   buildStructuredRequest,
   callStructuredChecked,
@@ -63,6 +64,20 @@ const SURFACE_RELATION_DESCRIPTION =
 /** 答えの ID の説明（schema の `description` にそのまま届ける。Issue #938） */
 const SURFACE_ANSWER_ID_DESCRIPTION =
   "関係の相手にした答えの ID（同じ往復の関係する問いと答えの答えの ID のどれか）。new で生んだ答えが無ければ null。same-as-answer・contradicts-answer では相手の答えの ID を書く";
+
+/** 差分の洗い出しが返す観点の ID として許す値（目録の一覧の ID と `null`。Issue #1051） */
+const SURFACE_FACET_IDS: readonly string[] = CATALOG_FACETS.map((facet) => facet.id);
+
+/**
+ * 観点の ID の説明（schema の `description` にそのまま届ける。Issue #1051）。並びは目録の一覧の ID と
+ * `question` から `ID：question` を「／」でつないで組む。
+ */
+const SURFACE_FACET_ID_DESCRIPTION =
+  "この事項の決めどころと同じ観点の ID。別のことも聞くとき・どれとも決められないときは null。観点は " +
+  CATALOG_FACETS.map((facet) => `${facet.id}：${facet.question}`).join("／");
+
+/** 観点の ID として知っている値の集合（差分の形の検査で、知らない値を `null` にする。Issue #1051） */
+const SURFACE_FACET_ID_SET: ReadonlySet<string> = new Set(SURFACE_FACET_IDS);
 
 /** P3 の洗い出しの JSON Schema（構造化出力） */
 export const SURFACE_SCHEMA = {
@@ -127,6 +142,10 @@ export const SURFACE_SCHEMA = {
  * （Issue #938）。`answerId` の `enum` は、その往復の「関係する問いと答え」の答えの ID と `null` である
  * （答えが 0 件なら `[null]`。重複は最初の出現の順で一意にする）。**`unwritable[]` と初回の
  * `SURFACE_SCHEMA` は変えない**。
+ *
+ * **`ambiguities[]` の行の最後に、観点の ID（`facetId`）を必須で足す**（Issue #1051）。値は目録の一覧の
+ * 6 つの観点の ID と `null` で、`enum` も目録の一覧の順に並べる。**必須の並びと欄の並びの、どちらも
+ * 最後に足す**。
  */
 export function buildSurfaceDiffSchema(
   requirementIds: readonly [string, ...string[]],
@@ -147,6 +166,11 @@ export function buildSurfaceDiffSchema(
     enum: [...new Set(answerIds), null],
     description: SURFACE_ANSWER_ID_DESCRIPTION,
   };
+  const facetId = {
+    type: ["string", "null"],
+    enum: [...SURFACE_FACET_IDS, null],
+    description: SURFACE_FACET_ID_DESCRIPTION,
+  };
   return {
     ...SURFACE_SCHEMA,
     properties: {
@@ -155,12 +179,18 @@ export function buildSurfaceDiffSchema(
         ...SURFACE_SCHEMA.properties.ambiguities,
         items: {
           ...SURFACE_SCHEMA.properties.ambiguities.items,
-          required: [...SURFACE_SCHEMA.properties.ambiguities.items.required, "relation", "answerId"],
+          required: [
+            ...SURFACE_SCHEMA.properties.ambiguities.items.required,
+            "relation",
+            "answerId",
+            "facetId",
+          ],
           properties: {
             ...SURFACE_SCHEMA.properties.ambiguities.items.properties,
             requirementId,
             relation,
             answerId,
+            facetId,
           },
         },
       },
@@ -192,6 +222,11 @@ export interface PlanAmbiguity {
   readonly relation?: SurfaceRelation;
   /** 関係の相手にした答えの ID（無ければ `null`。差分の洗い出しだけが持つ。Issue #938） */
   readonly answerId?: string | null;
+  /**
+   * この事項の決めどころと同じ観点の ID（無ければ `null`。差分の洗い出しだけが持つ。Issue #1051）。
+   * 欄が無い・知らない値は `null` として扱う（形の誤りにしない）。
+   */
+  readonly facetId?: string | null;
 }
 
 /** 書けない部分 1 つ（04 §4 `accepted_unwritable` の候補。U-P2 の代わりの案つき） */
@@ -396,6 +431,8 @@ export interface SurfaceInput {
 /**
  * 未解決の事項 1 行を確かめる。`requireRelation` のとき（差分の洗い出し）だけ、前の答えとの関係と
  * 答えの ID を必須にする（Issue #938）。初回の洗い出しでは今までどおり読まない。
+ * `facetId`（Issue #1051）は差分の洗い出しだけで読み、**欄が無い・知らない値は `null` として扱う**
+ * （形の誤りにしない。やり直しを増やさない）。
  */
 function checkAmbiguity(
   value: unknown,
@@ -414,6 +451,7 @@ function checkAmbiguity(
   const critical = value["critical"];
   let relation: SurfaceRelation | undefined;
   let answerId: string | null | undefined;
+  let facetId: string | null | undefined;
   if (typeof id !== "string" || id === "") {
     problems.push({ field: `${field}.id`, message: "識別子は空でない文字列であること" });
     good = false;
@@ -448,6 +486,14 @@ function checkAmbiguity(
     } else {
       answerId = rawAnswerId;
     }
+    const rawFacetId = value["facetId"];
+    // 欄が無ければ持たせない（扱いは `null`。既存の走りの結果を変えない。Issue #1051）。
+    // 知らない値は `null` にする（形の誤りにしない）。
+    facetId = Object.prototype.hasOwnProperty.call(value, "facetId")
+      ? typeof rawFacetId === "string" && SURFACE_FACET_ID_SET.has(rawFacetId)
+        ? rawFacetId
+        : null
+      : undefined;
   }
   if (!good) return undefined;
   return {
@@ -455,7 +501,13 @@ function checkAmbiguity(
     requirementId: requirementId as string,
     text: text as string,
     critical: critical as boolean,
-    ...(requireRelation ? { relation: relation as SurfaceRelation, answerId: answerId as string | null } : {}),
+    ...(requireRelation
+      ? {
+          relation: relation as SurfaceRelation,
+          answerId: answerId as string | null,
+          ...(facetId === undefined ? {} : { facetId: facetId as string | null }),
+        }
+      : {}),
   };
 }
 
