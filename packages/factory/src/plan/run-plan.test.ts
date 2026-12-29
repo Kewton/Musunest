@@ -88,6 +88,7 @@ import {
   surfaceSupportQuestionName,
   surfaceTriageQuestionName,
 } from "./surface-check.js";
+import * as surfaceCheckModule from "./surface-check.js";
 import {
   createRecordingClient,
   REQUIREMENT_LIST_OUTPUT,
@@ -137,6 +138,11 @@ function withSurfaceRelations(output: unknown): unknown {
 
 function structured(output: unknown, usage: LlmUsage | undefined = USAGE): RecordedCall {
   return rawStructured(withSurfaceRelations(output), usage);
+}
+
+/** 初回の洗い出しの要求だけを抜き出す（schema の名前で見分ける。Issue #1058） */
+function initialSurfaceRequests(recording: ReturnType<typeof createRecordingClient>) {
+  return recording.structured.filter((request) => request.schemaName === SURFACE_SCHEMA_NAME);
 }
 
 /** 条件を本文へ残す原則の 4 文（Issue #964。順序も見る） */
@@ -14997,6 +15003,274 @@ describe("祖先で既定が閉じた観点を、答えの要件の上で聞き�
     expect(relationTrace.rows.map((row) => [row.issue_id, row.facet_id])).toEqual([
       [askedIssue, "period"],
     ]);
+  });
+});
+
+// ── Issue #1058：初回の洗い出しでも、応答が指す要件 ID を要件の一覧へ照合する ──────────
+
+describe("初回の洗い出しでも、応答が指す要件 ID を要件の一覧へ照合する（Issue #1058）", () => {
+  /** 要件の一覧に無い要件 ID を指す「書けない」の申告 */
+  const UNKNOWN_CLAIM = {
+    id: "U-1",
+    requirementId: "R-11",
+    part: "部分 1",
+    constraintIds: ["記録"],
+    reason: "理由 1",
+    alternative: "代案 1",
+  };
+  /** 要件の一覧に在る要件 ID を指す「書けない」の申告 */
+  const KNOWN_CLAIM = { ...UNKNOWN_CLAIM, requirementId: "R-1" };
+  /** 要件の一覧に無い要件 ID を指す未解決の事項 */
+  const UNKNOWN_AMBIGUITY = { id: "OI-1", requirementId: "R-11", text: "未解決", critical: true };
+  /** 要件の一覧に在る要件 ID を指す未解決の事項 */
+  const KNOWN_AMBIGUITY = { ...UNKNOWN_AMBIGUITY, requirementId: "R-1" };
+  const LIST_MESSAGE = "要件の一覧に無い要件を指している";
+
+  it("1. 初回の 1 回目が一覧に無い ID の申告、2 回目が正しい ID：呼び出し 2 回で進み、申告が点検に届く", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [], unwritable: [UNKNOWN_CLAIM] }),
+      structured({ ambiguities: [], unwritable: [KNOWN_CLAIM] }),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...coverAnswersFor([]),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+    });
+    const spy = vi.spyOn(surfaceCheckModule, "runSurfaceCheck");
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE));
+    const reviewedSurfaces = spy.mock.calls.map((call) => call[0].surface);
+    spy.mockRestore();
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 初回の洗い出しの要求は 2 回（1 回目のやり直し）
+    expect(initialSurfaceRequests(recording)).toHaveLength(2);
+    // 2 回目の申告が点検に届いた
+    expect(reviewedSurfaces).toHaveLength(1);
+    expect(reviewedSurfaces[0]?.unwritable.map((claim) => claim.requirementId)).toEqual(["R-1"]);
+    // 受理した申告が了承除外になる
+    expect(result.plan.accepted_unwritable.map((entry) => entry.part_id)).toEqual(["P:U-1"]);
+    // 断った試行は shape_retries に残り、surface_target_attempts には足さない
+    expect(result.shapeRetries).toEqual([
+      {
+        stage: "surface",
+        check: 1,
+        round: 1,
+        attempt: 1,
+        problems: [{ field: "unwritable[0].requirementId", code: "requirement-id-unknown" }],
+      },
+    ]);
+    expect(result.surfaceTargetAttempts).toEqual([]);
+  });
+
+  it("2. 2 回とも一覧に無い：unmet・requirement-id-unknown で止まり、申告の点検を呼ばない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [], unwritable: [UNKNOWN_CLAIM] }),
+      structured({ ambiguities: [], unwritable: [UNKNOWN_CLAIM] }),
+    ]);
+    let answerCalls = 0;
+    let confirmCalls = 0;
+    const responder: PlanResponder = {
+      async answer() {
+        answerCalls += 1;
+        return { kind: "answers", answers: [] };
+      },
+      async confirm() {
+        confirmCalls += 1;
+        return "build";
+      },
+    };
+    const judge = createFakeJudge({ ...catalogAnswers() });
+    const spy = vi.spyOn(surfaceCheckModule, "runSurfaceCheck");
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    const reviewCalls = spy.mock.calls.length;
+    spy.mockRestore();
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.failure?.stage).toBe("surface");
+    expect(result.failure?.kind).toBe("unmet");
+    expect(result.failure?.problems).toContainEqual({
+      field: "unwritable[0].requirementId",
+      code: "requirement-id-unknown",
+    });
+    expect(initialSurfaceRequests(recording)).toHaveLength(2);
+    expect(reviewCalls).toBe(0);
+    expect(answerCalls).toBe(0);
+    expect(confirmCalls).toBe(0);
+    expect(result.shapeRetries.map((row) => [row.check, row.attempt])).toEqual([
+      [1, 1],
+      [1, 2],
+    ]);
+    expect(result.surfaceTargetAttempts).toEqual([]);
+    // 聞き直しの文は初回のもの（ID の値を入れない）
+    const secondInput = initialSurfaceRequests(recording)[1]?.input ?? "";
+    const problemsBlock = secondInput.split('<data name="前回の形の問題">')[1]?.split("</data>")[0] ?? "";
+    expect(problemsBlock).toContain(LIST_MESSAGE);
+    expect(problemsBlock).not.toContain("R-11");
+  });
+
+  it("3. 未解決の事項の要件 ID でも、1 回目が一覧に無く 2 回目が正しい ID：呼び出し 2 回で進み点検に届く", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [UNKNOWN_AMBIGUITY], unwritable: [] }),
+      structured({ ambiguities: [KNOWN_AMBIGUITY], unwritable: [] }),
+      structured(questionsFor("OI-1")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    expect(initialSurfaceRequests(recording)).toHaveLength(2);
+    expect(result.plan.open_issues.find((issue) => issue.id === "OI-1")?.status).toBe("resolved");
+    // 断った試行は shape_retries に残り、surface_target_attempts には初回の分を足さない
+    expect(result.shapeRetries.map((row) => [row.stage, row.check, row.attempt])).toEqual([["surface", 1, 1]]);
+    expect(result.surfaceTargetAttempts.map((row) => row.check)).not.toContain(1);
+    expect(result.surfaceTargetAttempts.every((row) => row.check === 2)).toBe(true);
+  });
+
+  it("3. 未解決の事項の要件 ID でも、2 回とも一覧に無い：unmet・requirement-id-unknown で止まる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [UNKNOWN_AMBIGUITY], unwritable: [] }),
+      structured({ ambiguities: [UNKNOWN_AMBIGUITY], unwritable: [] }),
+    ]);
+    const judge = createFakeJudge({ ...catalogAnswers() });
+    const spy = vi.spyOn(surfaceCheckModule, "runSurfaceCheck");
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE));
+    const reviewCalls = spy.mock.calls.length;
+    spy.mockRestore();
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.failure?.stage).toBe("surface");
+    expect(result.failure?.kind).toBe("unmet");
+    expect(result.failure?.problems).toContainEqual({
+      field: "ambiguities[0].requirementId",
+      code: "requirement-id-unknown",
+    });
+    expect(initialSurfaceRequests(recording)).toHaveLength(2);
+    expect(reviewCalls).toBe(0);
+  });
+
+  it("4. 制約 ID の誤りと同時なら、呼び出し 1 回で、制約の誤りで止まる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({
+        ambiguities: [],
+        unwritable: [
+          {
+            id: "U-1",
+            requirementId: "R-11",
+            part: "部分 1",
+            constraintIds: [],
+            reason: "理由 1",
+            alternative: "代案 1",
+          },
+        ],
+      }),
+    ]);
+    const judge = createFakeJudge({ ...catalogAnswers() });
+    const spy = vi.spyOn(surfaceCheckModule, "runSurfaceCheck");
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE));
+    const reviewCalls = spy.mock.calls.length;
+    spy.mockRestore();
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.failure?.stage).toBe("surface");
+    expect(result.failure?.kind).toBe("unmet");
+    expect(result.failure?.problems).toContainEqual({
+      field: "unwritable[0].constraintIds",
+      code: "constraint-id-missing",
+    });
+    expect(result.failure?.problems?.some((problem) => problem.code === "requirement-id-unknown")).toBe(false);
+    expect(initialSurfaceRequests(recording)).toHaveLength(1);
+    expect(reviewCalls).toBe(0);
+    expect(result.shapeRetries).toEqual([]);
+    expect(result.surfaceTargetAttempts).toEqual([]);
+  });
+
+  it("5. 写す関数：初回で一覧に無い ID の受理済みの申告が届いたら、1 件も写さず cannot-confirm（plan-check・unknown_reference）", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    const accepted = [
+      { id: "U-1", requirementId: "R-1", part: "部分 1", constraintIds: ["記録"], reason: "理由 1", alternative: "代案 1" },
+      { id: "U-2", requirementId: "R-404", part: "部分 2", constraintIds: ["記録"], reason: "理由 2", alternative: "代案 2" },
+    ];
+    const spy = vi.spyOn(surfaceCheckModule, "runSurfaceCheck").mockResolvedValue({
+      accepted,
+      dropped: [],
+      ambiguities: [],
+      unchecked: [],
+      judgments: [],
+      diagnostics: [],
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE));
+    spy.mockRestore();
+    expect(result.kind).toBe("cannot-confirm");
+    if (result.kind !== "cannot-confirm") return;
+    expect(result.reasons).toEqual([{ source: "plan-check", code: "unknown_reference", path: "requirements" }]);
+    // 1 件目（R-1）も含めて、1 件も写さない
+    const unfinished = result.unfinished;
+    expect(unfinished?.requirements.map((requirement) => requirement.id)).toEqual(["R-1", "R-2"]);
+    expect(unfinished?.requirements.every((requirement) => (requirement.parts ?? []).length === 0)).toBe(true);
+    expect(unfinished?.acceptedUnwritable).toEqual([]);
+  });
+
+  it("5. 写す関数：差分でも一覧に無い ID の受理済みの申告が届いたら、1 件も写さず cannot-confirm", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(questionsFor("OI-extra")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+    });
+    const accepted = [
+      { id: "U-1", requirementId: "R-1", part: "部分 1", constraintIds: ["記録"], reason: "理由 1", alternative: "代案 1" },
+      { id: "U-2", requirementId: "R-404", part: "部分 2", constraintIds: ["記録"], reason: "理由 2", alternative: "代案 2" },
+    ];
+    let calls = 0;
+    const spy = vi.spyOn(surfaceCheckModule, "runSurfaceCheck").mockImplementation(async () => {
+      calls += 1;
+      return {
+        accepted: calls === 2 ? accepted : [],
+        dropped: [],
+        ambiguities: [],
+        unchecked: [],
+        judgments: [],
+        diagnostics: [],
+      };
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    spy.mockRestore();
+    expect(result.kind).toBe("cannot-confirm");
+    if (result.kind !== "cannot-confirm") return;
+    expect(result.reasons).toEqual([{ source: "plan-check", code: "unknown_reference", path: "requirements" }]);
+    expect(result.diffReviews[0]?.acceptedUnwritable).toBe(0);
+    // 差分で増えた R:A:Q1-1 も含め、1 件も写さない（1 件目の R-1 の申告も写さない）
+    const unfinished = result.unfinished;
+    expect(unfinished?.requirements.every((requirement) => (requirement.parts ?? []).length === 0)).toBe(true);
+    expect(unfinished?.requirements.some((requirement) => requirement.id.startsWith("R:alt:"))).toBe(false);
+    expect(unfinished?.acceptedUnwritable).toEqual([]);
   });
 });
 
