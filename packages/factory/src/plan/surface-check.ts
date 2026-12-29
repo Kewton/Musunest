@@ -29,6 +29,13 @@
 //      ID（節）から選ばせ、本文はコードが取り出す**（閉じた判定と証跡）。生成役の会話・代わりの案の
 //      採否・Build の合否は引き継がない（state は空）。
 //
+// **仕分けと裏付けを飛ばす指定（`skipTriage`。Issue #1050）**：Plan はこの指定を渡し、1. と 2. を
+// 飛ばして**独立の再点検 1 回**で決める。理由は、#910 のあと仕分けの Jev が 1 件も答えず、落とし先の
+// LLM は確信度を返さないため、仕分けの答えが使われないことである（所有者の決定 2026-12-26。この点検
+// では「書けるかの判定は Jev で行う」の決定を外す。目録・確認の判定は Jev のまま）。指定は**再点検の口が
+// あるときだけ**効き、口が無ければ今の動き（仕分け・裏付け）のままである。指定があるときの再点検の要求
+// （材料・問い・並び・材料の版）は、仕分けが確信度なしで全部返ったときとバイト列で同じである。
+//
 // **判定は助言であって門ではない**（05 §4）。点検は申告を**減らす・止める方向にだけ**効く——答えで
 // 了承除外を増やさない。受理するのは、仕分けと裏付け（再点検なら分類と根拠）の両方が取れたときだけ
 // である。未確定の申告が残れば、呼ぶ側（`runPlan`）が Plan を確定させない（決定⑤）。
@@ -547,6 +554,12 @@ export interface SurfaceCheckInput {
    * 申告は未点検に残す——合成した口をもう一度呼ぶと主（Jev）が答え直すだけなので、主を再点検には使わない。
    */
   readonly recheckJudge?: Judge;
+  /**
+   * 仕分けと裏付けを飛ばす指定（Issue #1050）。既定（省略・偽）は今のまま。**真で、かつ `recheckJudge`
+   * があるときだけ**効き、全部の申告を番号の順でそのまま再点検へ渡す。`recheckJudge` が無ければ、指定が
+   * あっても今の動き（仕分け・裏付けを `judge` で行い、未確定は未点検に残す）にする。
+   */
+  readonly skipTriage?: boolean;
   /** 確信度の閾値（これ**未満**は未確定） */
   readonly threshold: number;
   /** 対象の要件の文（要件 ID → 文）。問いの対象の要件に使う（Issue #432・#910） */
@@ -581,15 +594,10 @@ function confidenceOf(answer: JudgeAnswer | undefined): number | undefined {
   return answer !== undefined && answer.kind === "choice" ? answer.confidence : undefined;
 }
 
-/** まだ確定していない申告（再点検へ回す。Issue #432） */
+/** 再点検へ回す申告（仕分け・裏付けで未確定になったもの、または仕分けを飛ばしたときの全部） */
 interface PendingClaim {
   readonly claim: PlanUnwritable;
   readonly index: number;
-  readonly stage: SurfaceCheckStage;
-  /** 未確定だといった理由の分類（`low-confidence`・`unknown-confidence`・`not-stated`） */
-  readonly classification: string;
-  readonly adapter: string;
-  readonly confidence: number | null;
 }
 
 /**
@@ -695,179 +703,188 @@ export async function runSurfaceCheck(input: SurfaceCheckInput): Promise<Surface
   claims.forEach((claim, index) => setDiagnostic(claim, index, "unexecuted", "unexecuted", "none", null, null));
   report();
 
-  // ── 1. 仕分け（曖昧さ／語彙の穴／問題ではない）──────────────────────
-  // 問いの組み立ては**道具と共有する 1 つの関数**（`surfaceTriageQuestion`。Issue #459）。束と、申告ごとの
-  // 聞き直しは、**同じ関数から同じ問い**を取る（Issue #1006）。
-  const triageQuestionFor = (claim: PlanUnwritable): JudgeQuestion =>
-    version === "v1" ? surfaceTriageQuestion(claim) : surfaceTriageQuestionV2(claim, requirementOf(claim));
-  const triageQuestions: Record<string, JudgeQuestion> = {};
-  claims.forEach((claim, index) => {
-    triageQuestions[surfaceTriageQuestionName(index)] = triageQuestionFor(claim);
-  });
-  const classify = await safeJudge(input.judge, { state, questions: triageQuestions });
-  // 束が例外で返ったときの分類（出どころと種類）。返ったときは `undefined`（Issue #957・#1006）
-  const classifyException = classify.ok ? undefined : classifyJudgeException(classify.error);
-
-  const holes: { readonly claim: PlanUnwritable; readonly index: number }[] = [];
+  // 仕分けと裏付けを飛ばす指定（Issue #1050）。**再点検の口（`recheckJudge`）があるときだけ**効く——口が
+  // 無ければ、指定があっても今の動き（仕分け・裏付けを主の口で行い、未確定は未点検に残す）にする。
+  const skipTriage = input.skipTriage === true && input.recheckJudge !== undefined;
   const pending: PendingClaim[] = [];
-  for (let index = 0; index < claims.length; index += 1) {
-    const claim = claims[index] as PlanUnwritable;
-    let response: JudgeResponse | undefined;
-    let exception: SurfaceCheckException | undefined;
-    try {
-      if (classify.ok) {
-        response = classify.response;
-      } else {
-        // **束の呼び出しが例外で返ったら、申告 1 件ずつに分けて 1 回だけ聞き直す**（Issue #1006）。束で聞くので、
-        // 1 回の失敗が束の全部の申告を未点検にしていた——機械の側の一時的な失敗を、依頼や言葉の不足と
-        // 混ぜないためである（#995 の再点検と同じ形）。聞き直しの問いは、束と同じ関数から取った 1 問だけ。
-        const retry = await safeJudge(input.judge, {
-          state,
-          questions: { [surfaceTriageQuestionName(index)]: triageQuestionFor(claim) },
-        });
-        if (retry.ok) response = retry.response;
-        else exception = classifyJudgeException(retry.error);
-      }
-      if (response === undefined) {
-        // 束も、申告 1 件ずつの聞き直しも例外で返った。未点検の符号は**呼び出しの失敗**
-        // （`judge-call-failed`）で、判定が答えた「不明」（`unknown`）と分ける（Issue #1006）。診断には
-        // 聞き直しの例外（`uncheckedOrigin`）と、束が失敗した段（`bundleFailures`）の両方を残す。
-        unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "judge-call-failed" });
-        setDiagnostic(claim, index, "triage", "judge-call-failed", "none", null, null, exception, classifyException);
-        continue;
-      }
-      const name = surfaceTriageQuestionName(index);
-      const answer = response.answers[name];
-      const label = choiceOf(answer);
-      const confidence = confidenceOf(answer);
-      judgments.push({
-        questionId: name,
-        answer: label ?? "unknown",
-        confidence,
-        model: response.model,
-        answeredBy: response.answeredBy,
-      });
-      if (label === undefined || !TRIAGE_LABELS.has(label)) {
-        // **未知の答えは、確信度にかかわらず**未点検として残す（拒否が確信度で変わらないように。Issue #432）
-        unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "unknown" });
-        setDiagnostic(claim, index, "triage", "unknown", response.answeredBy, confidence ?? null, null, undefined, classifyException);
-      } else if (confidence === undefined || confidence < input.threshold) {
-        // **独立の仕分けが成立していない**（確信度が閾値未満・不明）。分類先へ流す前に、再点検へ回す印にする
-        // （E：不明を低い確信度と同じにせず、別の印にする。Issue #432）。
-        const mark = confidence === undefined ? "unknown-confidence" : "low-confidence";
-        pending.push({ claim, index, stage: "triage", classification: mark, adapter: response.answeredBy, confidence: confidence ?? null });
-        setDiagnostic(claim, index, "triage", mark, response.answeredBy, confidence ?? null, null, undefined, classifyException);
-      } else if (label === "ambiguity") {
-        ambiguities.push({ index, requirementId: claim.requirementId, part: claim.part, reason: claim.reason });
-        setDiagnostic(claim, index, "triage", "ambiguity", response.answeredBy, confidence, null, undefined, classifyException);
-      } else if (label === "not-a-problem") {
-        dropped.push({
-          index,
-          requirementId: claim.requirementId,
-          part: claim.part,
-          reason: claim.reason,
-          code: "not-a-problem",
-        });
-        setDiagnostic(claim, index, "triage", "not-a-problem", response.answeredBy, confidence, null, undefined, classifyException);
-      } else {
-        // vocabulary-hole（有限のラベルは上で確かめ済み）。裏付けはこれから。途中で止まっても診断に残るよう、
-        // 仕分けの結果を先に置く（Issue #432）
-        holes.push({ claim, index });
-        setDiagnostic(claim, index, "triage", "vocabulary-hole", response.answeredBy, confidence, null, undefined, classifyException);
-      }
-    } finally {
-      // 束が例外で返った（申告ごとに聞き直す）ときは、**1 件を処理するたびに進捗を渡す**（Issue #1006）。次の
-      // 申告の聞き直しが門（予算・締切・総呼び出し数）や `stop` の印で止まっても、そこまでに得た診断が最後の
-      // 進捗に残る。束が成功したときは今までどおり（報告はループの後で 1 回）。
-      if (!classify.ok) report();
-    }
-  }
-  report();
 
-  // ── 2. 語彙の穴の裏付け（制約 ID の節の抜粋と主張）──────────────────
-  if (holes.length > 0) {
-    // 問いの組み立ては**道具と共有する 1 つの関数**（`surfaceSupportQuestion`。Issue #459）。束と、申告ごとの
+  if (skipTriage) {
+    // 全部の申告を番号の順でそのまま再点検へ渡す（1. 仕分け・2. 裏付けは呼ばない）
+    claims.forEach((claim, index) => pending.push({ claim, index }));
+  } else {
+    // ── 1. 仕分け（曖昧さ／語彙の穴／問題ではない）──────────────────────
+    // 問いの組み立ては**道具と共有する 1 つの関数**（`surfaceTriageQuestion`。Issue #459）。束と、申告ごとの
     // 聞き直しは、**同じ関数から同じ問い**を取る（Issue #1006）。
-    const supportQuestionFor = (claim: PlanUnwritable): JudgeQuestion =>
-      version === "v1"
-        ? surfaceSupportQuestion(claim, input.documents)
-        : surfaceSupportQuestionV2(claim, requirementOf(claim), input.documents);
-    const supportQuestions: Record<string, JudgeQuestion> = {};
-    for (const { claim, index } of holes) {
-      supportQuestions[surfaceSupportQuestionName(index)] = supportQuestionFor(claim);
-    }
-    const support = await safeJudge(input.judge, { state, questions: supportQuestions });
-    // 束が例外で返ったときの分類（出どころと種類）。Issue #957・#1006
-    const supportException = support.ok ? undefined : classifyJudgeException(support.error);
+    const triageQuestionFor = (claim: PlanUnwritable): JudgeQuestion =>
+      version === "v1" ? surfaceTriageQuestion(claim) : surfaceTriageQuestionV2(claim, requirementOf(claim));
+    const triageQuestions: Record<string, JudgeQuestion> = {};
+    claims.forEach((claim, index) => {
+      triageQuestions[surfaceTriageQuestionName(index)] = triageQuestionFor(claim);
+    });
+    const classify = await safeJudge(input.judge, { state, questions: triageQuestions });
+    // 束が例外で返ったときの分類（出どころと種類）。返ったときは `undefined`（Issue #957・#1006）
+    const classifyException = classify.ok ? undefined : classifyJudgeException(classify.error);
 
-    for (const { claim, index } of holes) {
+    const holes: { readonly claim: PlanUnwritable; readonly index: number }[] = [];
+    for (let index = 0; index < claims.length; index += 1) {
+      const claim = claims[index] as PlanUnwritable;
       let response: JudgeResponse | undefined;
       let exception: SurfaceCheckException | undefined;
       try {
-        if (support.ok) {
-          response = support.response;
+        if (classify.ok) {
+          response = classify.response;
         } else {
-          // **裏付けの束も、例外で返ったら申告 1 件ずつに分けて 1 回だけ聞き直す**（Issue #1006）。聞き直しの
-          // 問いは、束と同じ関数から取った裏付けの問い 1 つだけである。
+          // **束の呼び出しが例外で返ったら、申告 1 件ずつに分けて 1 回だけ聞き直す**（Issue #1006）。束で聞くので、
+          // 1 回の失敗が束の全部の申告を未点検にしていた——機械の側の一時的な失敗を、依頼や言葉の不足と
+          // 混ぜないためである（#995 の再点検と同じ形）。聞き直しの問いは、束と同じ関数から取った 1 問だけ。
           const retry = await safeJudge(input.judge, {
             state,
-            questions: { [surfaceSupportQuestionName(index)]: supportQuestionFor(claim) },
+            questions: { [surfaceTriageQuestionName(index)]: triageQuestionFor(claim) },
           });
           if (retry.ok) response = retry.response;
           else exception = classifyJudgeException(retry.error);
         }
         if (response === undefined) {
-          // 束も聞き直しも例外で返った申告だけを `judge-call-failed` にする（stage は `support`）。診断には
-          // 聞き直しの例外（`uncheckedOrigin`）と、束が失敗した段（`bundleFailures`）の両方を残す（Issue #1006）。
+          // 束も、申告 1 件ずつの聞き直しも例外で返った。未点検の符号は**呼び出しの失敗**
+          // （`judge-call-failed`）で、判定が答えた「不明」（`unknown`）と分ける（Issue #1006）。診断には
+          // 聞き直しの例外（`uncheckedOrigin`）と、束が失敗した段（`bundleFailures`）の両方を残す。
           unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "judge-call-failed" });
-          setDiagnostic(claim, index, "support", "judge-call-failed", "none", null, null, exception, supportException);
+          setDiagnostic(claim, index, "triage", "judge-call-failed", "none", null, null, exception, classifyException);
           continue;
         }
-        const name = surfaceSupportQuestionName(index);
+        const name = surfaceTriageQuestionName(index);
         const answer = response.answers[name];
-        const verdict = choiceOf(answer);
+        const label = choiceOf(answer);
         const confidence = confidenceOf(answer);
         judgments.push({
           questionId: name,
-          answer: verdict ?? "unknown",
+          answer: label ?? "unknown",
           confidence,
           model: response.model,
           answeredBy: response.answeredBy,
         });
-        if (verdict === undefined || !SUPPORT_VERDICTS.has(verdict)) {
-          // **未知の答えは、確信度にかかわらず**未点検として残す（Issue #432）
+        if (label === undefined || !TRIAGE_LABELS.has(label)) {
+          // **未知の答えは、確信度にかかわらず**未点検として残す（拒否が確信度で変わらないように。Issue #432）
           unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "unknown" });
-          setDiagnostic(claim, index, "support", "unknown", response.answeredBy, confidence ?? null, null, undefined, supportException);
-        } else if (verdict === "not-stated") {
-          // 裏付けが「書いていない」→ 再点検へ（05 §3）
-          pending.push({ claim, index, stage: "support", classification: "not-stated", adapter: response.answeredBy, confidence: confidence ?? null });
-          setDiagnostic(claim, index, "support", "not-stated", response.answeredBy, confidence ?? null, null, undefined, supportException);
+          setDiagnostic(claim, index, "triage", "unknown", response.answeredBy, confidence ?? null, null, undefined, classifyException);
         } else if (confidence === undefined || confidence < input.threshold) {
-          // 確信度が閾値未満・不明 → 再点検へ（E）
+          // **独立の仕分けが成立していない**（確信度が閾値未満・不明）。分類先へ流す前に、再点検へ回す印にする
+          // （E：不明を低い確信度と同じにせず、別の印にする。Issue #432）。
           const mark = confidence === undefined ? "unknown-confidence" : "low-confidence";
-          pending.push({ claim, index, stage: "support", classification: mark, adapter: response.answeredBy, confidence: confidence ?? null });
-          setDiagnostic(claim, index, "support", mark, response.answeredBy, confidence ?? null, null, undefined, supportException);
-        } else if (verdict === "supports") {
-          accepted.push(claim);
-          setDiagnostic(claim, index, "support", "supports", response.answeredBy, confidence, null, undefined, supportException);
-        } else {
-          // contradicts（有限の判定は上で確かめ済み）
+          pending.push({ claim, index });
+          setDiagnostic(claim, index, "triage", mark, response.answeredBy, confidence ?? null, null, undefined, classifyException);
+        } else if (label === "ambiguity") {
+          ambiguities.push({ index, requirementId: claim.requirementId, part: claim.part, reason: claim.reason });
+          setDiagnostic(claim, index, "triage", "ambiguity", response.answeredBy, confidence, null, undefined, classifyException);
+        } else if (label === "not-a-problem") {
           dropped.push({
             index,
             requirementId: claim.requirementId,
             part: claim.part,
             reason: claim.reason,
-            code: "contradicts",
+            code: "not-a-problem",
           });
-          setDiagnostic(claim, index, "support", "contradicts", response.answeredBy, confidence, null, undefined, supportException);
+          setDiagnostic(claim, index, "triage", "not-a-problem", response.answeredBy, confidence, null, undefined, classifyException);
+        } else {
+          // vocabulary-hole（有限のラベルは上で確かめ済み）。裏付けはこれから。途中で止まっても診断に残るよう、
+          // 仕分けの結果を先に置く（Issue #432）
+          holes.push({ claim, index });
+          setDiagnostic(claim, index, "triage", "vocabulary-hole", response.answeredBy, confidence, null, undefined, classifyException);
         }
       } finally {
-        // 束が例外で返ったときは、1 件を処理するたびに進捗を渡す（Issue #1006）。聞き直しの途中で門が止まっても
-        // そこまでの診断が最後の進捗に残る。
-        if (!support.ok) report();
+        // 束が例外で返った（申告ごとに聞き直す）ときは、**1 件を処理するたびに進捗を渡す**（Issue #1006）。次の
+        // 申告の聞き直しが門（予算・締切・総呼び出し数）や `stop` の印で止まっても、そこまでに得た診断が最後の
+        // 進捗に残る。束が成功したときは今までどおり（報告はループの後で 1 回）。
+        if (!classify.ok) report();
       }
     }
     report();
+
+    // ── 2. 語彙の穴の裏付け（制約 ID の節の抜粋と主張）──────────────────
+    if (holes.length > 0) {
+      // 問いの組み立ては**道具と共有する 1 つの関数**（`surfaceSupportQuestion`。Issue #459）。束と、申告ごとの
+      // 聞き直しは、**同じ関数から同じ問い**を取る（Issue #1006）。
+      const supportQuestionFor = (claim: PlanUnwritable): JudgeQuestion =>
+        version === "v1"
+          ? surfaceSupportQuestion(claim, input.documents)
+          : surfaceSupportQuestionV2(claim, requirementOf(claim), input.documents);
+      const supportQuestions: Record<string, JudgeQuestion> = {};
+      for (const { claim, index } of holes) {
+        supportQuestions[surfaceSupportQuestionName(index)] = supportQuestionFor(claim);
+      }
+      const support = await safeJudge(input.judge, { state, questions: supportQuestions });
+      // 束が例外で返ったときの分類（出どころと種類）。Issue #957・#1006
+      const supportException = support.ok ? undefined : classifyJudgeException(support.error);
+
+      for (const { claim, index } of holes) {
+        let response: JudgeResponse | undefined;
+        let exception: SurfaceCheckException | undefined;
+        try {
+          if (support.ok) {
+            response = support.response;
+          } else {
+            // **裏付けの束も、例外で返ったら申告 1 件ずつに分けて 1 回だけ聞き直す**（Issue #1006）。聞き直しの
+            // 問いは、束と同じ関数から取った裏付けの問い 1 つだけである。
+            const retry = await safeJudge(input.judge, {
+              state,
+              questions: { [surfaceSupportQuestionName(index)]: supportQuestionFor(claim) },
+            });
+            if (retry.ok) response = retry.response;
+            else exception = classifyJudgeException(retry.error);
+          }
+          if (response === undefined) {
+            // 束も聞き直しも例外で返った申告だけを `judge-call-failed` にする（stage は `support`）。診断には
+            // 聞き直しの例外（`uncheckedOrigin`）と、束が失敗した段（`bundleFailures`）の両方を残す（Issue #1006）。
+            unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "judge-call-failed" });
+            setDiagnostic(claim, index, "support", "judge-call-failed", "none", null, null, exception, supportException);
+            continue;
+          }
+          const name = surfaceSupportQuestionName(index);
+          const answer = response.answers[name];
+          const verdict = choiceOf(answer);
+          const confidence = confidenceOf(answer);
+          judgments.push({
+            questionId: name,
+            answer: verdict ?? "unknown",
+            confidence,
+            model: response.model,
+            answeredBy: response.answeredBy,
+          });
+          if (verdict === undefined || !SUPPORT_VERDICTS.has(verdict)) {
+            // **未知の答えは、確信度にかかわらず**未点検として残す（Issue #432）
+            unchecked.push({ index, requirementId: claim.requirementId, part: claim.part, code: "unknown" });
+            setDiagnostic(claim, index, "support", "unknown", response.answeredBy, confidence ?? null, null, undefined, supportException);
+          } else if (verdict === "not-stated") {
+            // 裏付けが「書いていない」→ 再点検へ（05 §3）
+            pending.push({ claim, index });
+            setDiagnostic(claim, index, "support", "not-stated", response.answeredBy, confidence ?? null, null, undefined, supportException);
+          } else if (confidence === undefined || confidence < input.threshold) {
+            // 確信度が閾値未満・不明 → 再点検へ（E）
+            const mark = confidence === undefined ? "unknown-confidence" : "low-confidence";
+            pending.push({ claim, index });
+            setDiagnostic(claim, index, "support", mark, response.answeredBy, confidence ?? null, null, undefined, supportException);
+          } else if (verdict === "supports") {
+            accepted.push(claim);
+            setDiagnostic(claim, index, "support", "supports", response.answeredBy, confidence, null, undefined, supportException);
+          } else {
+            // contradicts（有限の判定は上で確かめ済み）
+            dropped.push({
+              index,
+              requirementId: claim.requirementId,
+              part: claim.part,
+              reason: claim.reason,
+              code: "contradicts",
+            });
+            setDiagnostic(claim, index, "support", "contradicts", response.answeredBy, confidence, null, undefined, supportException);
+          }
+        } finally {
+          // 束が例外で返ったときは、1 件を処理するたびに進捗を渡す（Issue #1006）。聞き直しの途中で門が止まっても
+          // そこまでの診断が最後の進捗に残る。
+          if (!support.ok) report();
+        }
+      }
+      report();
+    }
   }
 
   // ── 3. 再点検（Luna の別の会話。独立の点検。Issue #432）──────────────

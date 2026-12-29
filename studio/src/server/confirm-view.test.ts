@@ -272,4 +272,71 @@ describe("確認の表示の変換", () => {
   it("ancestorClosures が無ければ fromEarlier の欄を持たない（Issue #1036）", () => {
     expect(toRunnerConfirmation(view)).not.toHaveProperty("fromEarlier");
   });
+
+  it("前の答えの要件が X と違えば、X と前の答えの両方の文を出す（Issue #1043）", () => {
+    const confirmation = toRunnerConfirmation({
+      ...ancestorView,
+      ancestorClosures: [
+        {
+          decisionId: "D:ancestor:OI:catalog:R:A:Q1-1:period",
+          requirementId: "R:A:Q1-1",
+          facetId: "period",
+          ancestorRequirementId: "R-1",
+          answerRequirementId: "R:A:Q1-2",
+        },
+      ],
+    });
+    expect(confirmation.fromEarlier).toEqual([
+      "「件数を合計できる」の対象にする期間（いつからいつまでか）: 「タスクを記録できる」で決まっているとおり（前の答え: 「記録の数を数える」）",
+    ]);
+    // 表示用の欄に要件 ID を出さない
+    const text = JSON.stringify(confirmation.fromEarlier);
+    for (const marker of [...MARKERS, "R:A:Q1-2"]) expect(text).not.toContain(marker);
+    for (const line of confirmation.fromEarlier ?? []) {
+      expect(declarationTermsIn(line)).toEqual([]);
+    }
+  });
+
+  it("前の答えの要件が X と同じなら、欄が無い行と同じ文のまま（Issue #1043）", () => {
+    const confirmation = toRunnerConfirmation({
+      ...ancestorView,
+      ancestorClosures: [
+        {
+          decisionId: "D:ancestor:OI:catalog:R:A:Q1-1:period",
+          requirementId: "R:A:Q1-1",
+          facetId: "period",
+          ancestorRequirementId: "R-1",
+        },
+      ],
+    });
+    expect(confirmation.fromEarlier).toEqual([PERIOD_LINE]);
+  });
+
+  it("X の文が別の話でも、前の答えの文を出す（Issue #1043）", () => {
+    const otherAncestor: readonly PlanRequirement[] = [
+      {
+        id: "R-8",
+        text: "0 回と表示する",
+        kind: "existence",
+        origin: { input_id: "entity-source-1", quote: "0 回と表示する。" },
+        parts: [],
+      },
+    ];
+    const confirmation = toRunnerConfirmation({
+      ...ancestorView,
+      plan: { ...ancestorView.plan, requirements: [...ancestorView.plan.requirements, ...otherAncestor] },
+      ancestorClosures: [
+        {
+          decisionId: "D:ancestor:OI:catalog:R:A:Q1-1:period",
+          requirementId: "R:A:Q1-1",
+          facetId: "period",
+          ancestorRequirementId: "R-8",
+          answerRequirementId: "R:A:Q1-2",
+        },
+      ],
+    });
+    expect(confirmation.fromEarlier).toEqual([
+      "「件数を合計できる」の対象にする期間（いつからいつまでか）: 「0 回と表示する」で決まっているとおり（前の答え: 「記録の数を数える」）",
+    ]);
+  });
 });

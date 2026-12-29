@@ -11,10 +11,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { checkConfirmedPlan, HOST_CAPABILITIES, isConfirmationValid, planDigest, type ConfirmedPlan, type PlanAcceptedUnwritable, type PlanOpenIssue, type PlanPart, type PlanRequirement } from "@musunest/appspec-schema";
 import { sha256Hex } from "@musunest/spec-engine";
-import { buildCatalogTraceDiagnostic, buildPlanCliRecord, createPlanTranscript, planStopReasonLine } from "../cli-plan.js";
+import { buildCatalogTraceDiagnostic, buildDiffInputTraceDiagnostic, buildPlanCliRecord, buildPlanOnlyResult, buildSurfaceCheckDiagnostic, buildSurfaceRelationTraceDiagnostic, createPlanTranscript, planStopReasonLine, writeConfirmationBody } from "../cli-plan.js";
 import { createFakeJudge } from "../judge-fake.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "../judge.js";
-import { createJevJudge, type JevFetch } from "../judge-jev.js";
+import { createJevJudge, DEFAULT_JEV_MAX_ATTEMPTS, JevAdapterError, type JevFetch } from "../judge-jev.js";
 import { JudgeBudgetExceededError, JudgeCallLimitExceededError } from "../judge-budget.js";
 import { OpenAiAdapterError } from "../openai.js";
 import { AGENT_LIMITS } from "../limits.js";
@@ -29,6 +29,7 @@ import type {
 import type { RecordedCall } from "../llm-fake.js";
 import {
   DEFAULT_PLAN_JUDGE_THRESHOLD,
+  acceptedUnwritableIdsOf,
   ancestorDecisionReason,
   ancestorDecisionValue,
   buildPlanDiffInputTrace,
@@ -159,6 +160,28 @@ function isClaimCheckRequest(request: JudgeRequest): boolean {
   return Object.keys(request.questions).some(
     (name) => name.startsWith("plan-triage:") || name.startsWith("plan-support:") || name.startsWith("plan-recheck-"),
   );
+}
+
+/**
+ * 差分の洗い出しの要求から `facetId` の欄と必須の 1 語を除いた写し（Issue #1051）。
+ * 変更前に採った固定値と照らすために使う。差分の洗い出し以外の要求は、そのまま返す。
+ */
+function stripDiffFacetId(request: unknown): unknown {
+  if (typeof request !== "object" || request === null) return request;
+  if ((request as { schemaName?: unknown }).schemaName !== SURFACE_DIFF_SCHEMA_NAME) return request;
+  const copy = JSON.parse(JSON.stringify(request)) as {
+    schema?: {
+      properties?: {
+        ambiguities?: {
+          items?: { required?: string[]; properties?: Record<string, unknown> };
+        };
+      };
+    };
+  };
+  const items = copy.schema?.properties?.ambiguities?.items;
+  if (items?.properties !== undefined) delete items.properties["facetId"];
+  if (items?.required !== undefined) items.required = items.required.filter((name) => name !== "facetId");
+  return copy;
 }
 
 const RATES = { inputPerToken: 0.000001, cachedInputPerToken: 0.0000005, outputPerToken: 0.000002 };
@@ -3105,13 +3128,9 @@ describe("P3 の「書けない」の申告を判定の口で点検する（04 �
       // not-a-problem でも、仕分けの確信度が閾値未満 → 落とさず再点検へ回す
       [surfaceTriageQuestionName(0)]: choice("not-a-problem", 0.1),
     });
-    // 再点検も判定不能 → 未点検（確定させない）
-    const recheckJudge = createFakeJudge({
-      [surfaceRecheckKindQuestionName(0)]: choice("undecidable", 0.9),
-      [surfaceRecheckEvidenceQuestionName(0)]: choice(SURFACE_RECHECK_NO_EVIDENCE, 0.9),
-    });
 
-    const result = await runPlan(makePlanInput(recording.client, judge, responder, { recheckJudge }));
+    // 再点検の口を渡さない（仕分けの段の確かめを残す。再点検へ回った申告は未点検になる）
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
 
     expect(result.kind).toBe("cannot-confirm");
     if (result.kind !== "cannot-confirm") return;
@@ -3252,7 +3271,7 @@ describe("判定も、生成と共有する締切・総呼び出し数の門を�
 
     const result = await runPlan(
       makePlanInput(recording.client, judge, ANSWER_NONE, {
-        limits: { ...AGENT_LIMITS, callCount: 5 },
+        limits: { ...AGENT_LIMITS, callCount: 4 },
         recheckJudge,
       }),
     );
@@ -3262,10 +3281,15 @@ describe("判定も、生成と共有する締切・総呼び出し数の門を�
     expect(result.reason).toBe("call-limit");
     expect(result.failure?.stage).toBe("surface-check");
     expect(result.failure?.kind).toBe("call-limit");
-    // 仕分けは終わっている（その判定の記録が残る）が、再点検は開始していない
-    expect(result.surfaceCheck.judgments.map((judgment) => judgment.questionId)).toEqual(["plan-triage:0"]);
+    // 再点検の前に上限に達しているので、再点検は開始していない（判定の行も無い）
+    expect(result.surfaceCheck.judgments.map((judgment) => judgment.questionId)).toEqual([]);
     expect(recheckCalls).toBe(0);
     expect(result.surfaceCheck.accepted).toBe(0);
+    // 再点検の前に止まったので、申告は「未実行」で残り、完了の印は偽（Issue #1050）
+    expect(result.surfaceCheck.completed).toBe(false);
+    expect(result.surfaceCheckDiagnostics).toEqual([
+      expect.objectContaining({ index: 0, stage: "unexecuted", classification: "unexecuted" }),
+    ]);
   });
 
   it("生成の再試行も、判定と合算した上限に掛かる", async () => {
@@ -6020,6 +6044,8 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
   }): Promise<{
     readonly kind: PlanResult["kind"];
     readonly calls: readonly { readonly kind: "llm" | "judge"; readonly sha: string }[];
+    /** 差分の洗い出しの要求から `facetId` の欄と必須の 1 語を除いた写しの SHA-256 の列（Issue #1051） */
+    readonly callsWithoutFacetId: readonly { readonly kind: "llm" | "judge"; readonly sha: string }[];
     readonly record: string;
     readonly trace: string;
     readonly inherit: Record<string, unknown>;
@@ -6060,11 +6086,18 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     const ordered = await Promise.all(
       calls.map(async (call) => ({ kind: call.kind, sha: await sha256Hex(JSON.stringify([call.kind, call.request])) })),
     );
+    const orderedWithoutFacetId = await Promise.all(
+      calls.map(async (call) => ({
+        kind: call.kind,
+        sha: await sha256Hex(JSON.stringify([call.kind, stripDiffFacetId(call.request)])),
+      })),
+    );
     const record = buildPlanCliRecord({ result, transcript: createPlanTranscript(), budgetUsd: 10, planId: "plan-1" });
     const trace = buildCatalogTraceDiagnostic({ result, planId: "plan-1" });
     return {
       kind: result.kind,
       calls: ordered,
+      callsWithoutFacetId: orderedWithoutFacetId,
       record: await sha256Hex(JSON.stringify(record)),
       trace: await sha256Hex(JSON.stringify(trace)),
       inherit: (result.diffReviews[0]?.inherit ?? {}) as Record<string, unknown>,
@@ -6102,6 +6135,17 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     // 種別の並びもとこも base 9312a53 と一致する。型をまたぐ呼び出し順の入れ替わりもここで検出する。
     expect(measured.calls.map((call) => call.kind)).toEqual(["llm", "llm", "judge", "llm", "llm", "judge", "llm", "judge"]);
     expect(measured.calls.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "17e8410612bfd83040a6fb9089b9b1d539e480769f59ac7d53d42d68b2980216",
+      "e805a528d69fc078c0c01c9f99da7ade8f38e8a028f14f768bc07053d14c2e94",
+      "6eb8ee84faa665604e9aaee913ce01b4efa4e32104f6ef1cac549c66261b90a6",
+      "9911e328e1ec220842f2fd521b1a45ebaf13db17beb54e8f4a041bf7df18435f",
+      "36691ace06d26852b353af2656aaa1cf3b77c58e1c51ac8157c3291dec9e2133",
+    ]);
+    // 差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しは、変更前の固定値と同じ（Issue #1051）
+    expect(measured.callsWithoutFacetId.map((call) => call.sha)).toEqual([
       "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
       "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
       "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
@@ -6188,6 +6232,17 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     // **LLM と判定を合わせた呼び出し順**の列（種別つき。Issue #1016 の 8）。base 9312a53 と一致
     expect(measured.calls.map((call) => call.kind)).toEqual(["llm", "llm", "judge", "llm", "llm", "judge", "llm", "judge"]);
     expect(measured.calls.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
+      "5224f5d1e3622a7c9f8975904de3ac3dabdeae85b0834afb6b77cd6e217abfc2",
+      "27363dd87e4c3aebffd0b223436af193efda5c52d1f2bc1c2f7395408c3efbb1",
+      "e932a6d2ae36c45bb5698d9b3dd6d7f0e95598bc4d4fb20e4bdd6ecad9feffee",
+      "36691ace06d26852b353af2656aaa1cf3b77c58e1c51ac8157c3291dec9e2133",
+    ]);
+    // 差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しは、変更前の固定値と同じ（Issue #1051）
+    expect(measured.callsWithoutFacetId.map((call) => call.sha)).toEqual([
       "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
       "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
       "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
@@ -6308,6 +6363,7 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
   it("指摘 1（実経路）：前の往復の判定で孫が止まり、引き継がない（2 往復・値の注入でない）", async () => {
     // 1 往復目の差分の目録が中間 R:A:Q1-1 の aggregation を「決まっている」と判定する。2 往復目に
     // 孫 R:A:Q2-1 が aggregation を開くが、前の往復の判定で親（中間）で止まり、引き継がない。
+    // 新しい規則（Issue #1043）が働き、孫の aggregation は D:ancestor で閉じる（3 往復目に問わない）。
     const recording = createRecordingClient([
       structured(REQUIREMENT_LIST_OUTPUT),
       structured(REVERSE_CHECK_OUTPUT),
@@ -6317,17 +6373,13 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
       // 2 往復目：孫が開く counted-state に問いを出す
       structured(questionsFor("OI:catalog:R:A:Q1-1:counted-state")),
       structured(SURFACE_OUTPUT_CLEAR),
-      // 3 往復目：止まって開いたままの孫の aggregation に問いを出す
-      structured(questionsFor("OI:catalog:R:A:Q2-1:aggregation")),
-      structured(SURFACE_OUTPUT_CLEAR),
     ]);
     const judge = createFakeJudge({
       ...catalogUnspecifiedFor({ "R-1": ["aggregation"] }),
       // 中間 R:A:Q1-1 は counted-state だけ未指定（aggregation は「決まっている」）
       ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state"] }, ["R:A:Q1-1"]),
       ...catalogUnspecifiedFor({ "R:A:Q2-1": ["aggregation"] }, ["R:A:Q2-1"]),
-      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
-      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
     });
     const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
     expect(result.kind).toBe("confirmed");
@@ -6335,11 +6387,20 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     // 2 往復目の差分点検で、孫の aggregation を引き継がず止めた（前の往復の判定が届いている）
     expect(result.diffReviews[1]?.inherit.stoppedAtIntermediate).toBe(1);
     expect(result.diffReviews[1]?.inherit.ancestorInherited).toBeUndefined();
-    // 孫の aggregation は引き継がれていない（開いたまま → 3 往復目に問いで閉じる）
+    // 孫の aggregation は引き継がれていない（新しい規則で D:ancestor で閉じる）
     expect(result.plan.open_issues.some((issue) => issue.id === "OI:catalog:R:A:Q2-1:aggregation")).toBe(true);
     expect(
       result.plan.open_issues.find((issue) => issue.id === "OI:catalog:R:A:Q2-1:aggregation")?.status,
     ).toBe("resolved");
+    // 新しい規則（Issue #1043）：中間 R:A:Q1-1 を X、根 R-1 の答え A:Q1-1 を根拠にして D:ancestor で閉じる
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: "OI:catalog:R:A:Q2-1:aggregation",
+        facetId: "aggregation",
+        ancestorRequirementId: "R:A:Q1-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
   });
 
   /** 別々の要件の洗い出しの事項（R-1・R-2）を、1 問（alsoCloses）で閉じる偽応答 */
@@ -6401,6 +6462,17 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
     // LLM と判定を合わせた呼び出し順の列と記録が、base 9312a53 とバイト列で同じ
     expect(measured.calls.map((call) => call.kind)).toEqual(["llm", "llm", "judge", "llm", "llm", "judge", "llm", "judge"]);
     expect(measured.calls.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
+      "62dd8c08e0e8f282ac05cc0665ba313a514e3babc2786452a5f08e0bc5f60458",
+      "439570456120ecc18826e9ce22ce6af08d532cdf0916de0a4c06dda914e6a8a2",
+      "c0de892d356a4ec099d698bffdb96408f9bdf29b79f0e534511844808c14f4fc",
+      "b1fcf1eb848fb730d6df24ae71c2e6991d3fb6cc240f12e1bb307215c873c34b",
+    ]);
+    // 差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しは、変更前の固定値と同じ（Issue #1051）
+    expect(measured.callsWithoutFacetId.map((call) => call.sha)).toEqual([
       "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
       "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
       "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
@@ -6470,6 +6542,20 @@ describe("差分点検：答えから生まれた要件が、答えの解いた�
       "llm", "llm", "judge", "llm", "llm", "judge", "llm", "llm", "judge", "llm", "judge",
     ]);
     expect(measured.calls.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "8cbfcb1cc1ae935428602676fc816ed106a462afcd9a632c8c83f6d0b3d961f2",
+      "74181639df592661393705068dbfe3a5f78effa09f089f680ba2610b092a60f8",
+      "d19c9738885b7aca76127f0344785c2caa0fe083b37eed5c939985449c2a7370",
+      "5b4ed45caae25d9daa9d637c7eb70d852a5328e4af02a6f41148be361c668d37",
+      "55bc89f14fe998fc915071a02876dc1534fb4a128b4bb2e8c557bfc385c9c483",
+      "c77c16aeba74c6c25fe0b572b932bddfb904dc264e713fe3b362e3195c655a21",
+      "c0b8e5eac42ce53a8ecc5a38995733157adb7f7eed03292362ee7eab0b099529",
+      "63da05a98c4bac15ac3f3987306973f107d8705f36449816a39385cdb459184c",
+    ]);
+    // 差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しは、変更前の固定値と同じ（Issue #1051）
+    expect(measured.callsWithoutFacetId.map((call) => call.sha)).toEqual([
       "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
       "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
       "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
@@ -8580,9 +8666,9 @@ describe("申告の独立点検の材料（Issue #910）", () => {
       "7268b00da8ac7e18ebffe675491a91777c339958ff940cad84a431de024dcf65",
       "0d299f38666a704cc52837b487f24903f783a6cd593896fa4b2d29f025a0f5fe",
       "78670ff27a5ea04437f65452b148a79106455ed69625832c734beb914d282906",
-      "5596044f077180528319c6ce5b23978e018bce8ae37335043b2844603ba56bca",
+      "4e6497f6673d150d133d2ccae7bc0bc065e45d0942eb50c6f598f145c436d062",
       "996a02511bdce29ec82f95eddae789222dba99544516fa38f8ad3734feb6e7b1",
-      "d342964d46d3d1d50a78af0e4e9078b18618dcd5a2f716900da3d72f225a1231",
+      "1aabacb735b1a7b3818db0d32c05736f43fed69807710878461d6ba3b1e169dc",
     ];
     const OTHER_JUDGE_BASELINE_HASHES = [
       "4e1a5ac8cfe50393f710192670d8348fc452c86234ac12fbc41076b935ef8709",
@@ -8634,6 +8720,14 @@ describe("申告の独立点検の材料（Issue #910）", () => {
       recording.structured.map((request) => sha256Hex(JSON.stringify(withoutConditionRules(request)))),
     );
     expect(generationHashes).toEqual(GENERATION_BASELINE_HASHES);
+    // 差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しは、変更前の固定値と同じ（Issue #1051）
+    const generationHashesWithoutFacetId = await Promise.all(
+      recording.structured.map((request) =>
+        sha256Hex(JSON.stringify(withoutConditionRules(stripDiffFacetId(request) as LlmStructuredRequest))),
+      ),
+    );
+    expect(generationHashesWithoutFacetId[4]).toBe("5596044f077180528319c6ce5b23978e018bce8ae37335043b2844603ba56bca");
+    expect(generationHashesWithoutFacetId[6]).toBe("d342964d46d3d1d50a78af0e4e9078b18618dcd5a2f716900da3d72f225a1231");
 
     const checks = requests.filter(isClaimCheckRequest);
     // 初回の点検（仕分け・裏付け）と差分の点検（仕分け・裏付け）の 4 要求
@@ -9478,6 +9572,7 @@ describe("差分の洗い出しの関係を、件数と trace に残す（04 §3
         revision: 2,
         issueId: "OI-rel-new",
         requirementId: "R:A:Q1-1",
+        facetId: null,
         relation: "new",
         answerId: null,
         check: "not-applicable",
@@ -9488,6 +9583,7 @@ describe("差分の洗い出しの関係を、件数と trace に残す（04 §3
         revision: 2,
         issueId: "OI-rel-same",
         requirementId: "R:A:Q1-1",
+        facetId: null,
         relation: "same-as-answer",
         answerId: "A:Q1-1",
         check: "passed",
@@ -9498,6 +9594,7 @@ describe("差分の洗い出しの関係を、件数と trace に残す（04 §3
         revision: 2,
         issueId: "OI-rel-out",
         requirementId: "R:A:Q1-1",
+        facetId: null,
         relation: "contradicts-answer",
         answerId: "A:Q2-1",
         check: "failed",
@@ -9508,6 +9605,7 @@ describe("差分の洗い出しの関係を、件数と trace に残す（04 §3
         revision: 2,
         issueId: "OI-rel-unclear",
         requirementId: "R:A:Q1-1",
+        facetId: null,
         relation: "unclear",
         answerId: null,
         check: "not-applicable",
@@ -11367,6 +11465,8 @@ describe("差分点検：既定を当てる前に系統の祖先を見る（Issu
   }): Promise<{
     readonly kind: PlanResult["kind"];
     readonly calls: readonly { readonly kind: "llm" | "judge"; readonly sha: string }[];
+    /** 差分の洗い出しの要求から `facetId` の欄と必須の 1 語を除いた写しの SHA-256 の列（Issue #1051） */
+    readonly callsWithoutFacetId: readonly { readonly kind: "llm" | "judge"; readonly sha: string }[];
     readonly record: string;
     readonly trace: string;
     readonly inherit: Record<string, unknown>;
@@ -11394,11 +11494,18 @@ describe("差分点検：既定を当てる前に系統の祖先を見る（Issu
     const ordered = await Promise.all(
       calls.map(async (call) => ({ kind: call.kind, sha: await sha256Hex(JSON.stringify([call.kind, call.request])) })),
     );
+    const orderedWithoutFacetId = await Promise.all(
+      calls.map(async (call) => ({
+        kind: call.kind,
+        sha: await sha256Hex(JSON.stringify([call.kind, stripDiffFacetId(call.request)])),
+      })),
+    );
     const record = buildPlanCliRecord({ result, transcript: createPlanTranscript(), budgetUsd: 10, planId: "plan-1" });
     const trace = buildCatalogTraceDiagnostic({ result, planId: "plan-1" });
     return {
       kind: result.kind,
       calls: ordered,
+      callsWithoutFacetId: orderedWithoutFacetId,
       record: await sha256Hex(JSON.stringify(record)),
       trace: await sha256Hex(JSON.stringify(trace)),
       inherit: (result.diffReviews[0]?.inherit ?? {}) as Record<string, unknown>,
@@ -11647,6 +11754,17 @@ describe("差分点検：既定を当てる前に系統の祖先を見る（Issu
       "98838a1148e5a7c458ac87c77f97ed7c354665de0a43666c31c8dfa6fddaddd4",
       "5224f5d1e3622a7c9f8975904de3ac3dabdeae85b0834afb6b77cd6e217abfc2",
       "28f4f0ced04922ca130b7e9843b1a7ab7f9a6d82bfb160e40e38e63eff171e74",
+      "a15ab02d816fbe4d9f1b154b8200e008e1070d14714c1ec9bb03700d9b738a62",
+      "fc13d8d4968cad30e103ae1be8266830059c50771299873a21637467ad754f6e",
+    ]);
+    // 差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しは、変更前の固定値と同じ（Issue #1051）
+    expect(measured.callsWithoutFacetId.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "98838a1148e5a7c458ac87c77f97ed7c354665de0a43666c31c8dfa6fddaddd4",
+      "5224f5d1e3622a7c9f8975904de3ac3dabdeae85b0834afb6b77cd6e217abfc2",
+      "28f4f0ced04922ca130b7e9843b1a7ab7f9a6d82bfb160e40e38e63eff171e74",
       "2900acd88e34d4d11655f86f08f6b5606aaae12816e7dc4fe8b6bbfb6a0b9666",
       "fc13d8d4968cad30e103ae1be8266830059c50771299873a21637467ad754f6e",
     ]);
@@ -11866,6 +11984,8 @@ describe("主の事項に要件が無いとき、alsoCloses の要件が 1 つ�
   }): Promise<{
     readonly kind: PlanResult["kind"];
     readonly calls: readonly { readonly kind: "llm" | "judge"; readonly sha: string }[];
+    /** 差分の洗い出しの要求から `facetId` の欄と必須の 1 語を除いた写しの SHA-256 の列（Issue #1051） */
+    readonly callsWithoutFacetId: readonly { readonly kind: "llm" | "judge"; readonly sha: string }[];
     readonly record: string;
     readonly trace: string;
     readonly lineage: readonly { readonly answerId: string; readonly parent: string | null }[];
@@ -11893,11 +12013,18 @@ describe("主の事項に要件が無いとき、alsoCloses の要件が 1 つ�
     const ordered = await Promise.all(
       calls.map(async (call) => ({ kind: call.kind, sha: await sha256Hex(JSON.stringify([call.kind, call.request])) })),
     );
+    const orderedWithoutFacetId = await Promise.all(
+      calls.map(async (call) => ({
+        kind: call.kind,
+        sha: await sha256Hex(JSON.stringify([call.kind, stripDiffFacetId(call.request)])),
+      })),
+    );
     const record = buildPlanCliRecord({ result, transcript: createPlanTranscript(), budgetUsd: 10, planId: "plan-1" });
     const trace = buildCatalogTraceDiagnostic({ result, planId: "plan-1" });
     return {
       kind: result.kind,
       calls: ordered,
+      callsWithoutFacetId: orderedWithoutFacetId,
       record: await sha256Hex(JSON.stringify(record)),
       trace: await sha256Hex(JSON.stringify(trace)),
       lineage:
@@ -12066,11 +12193,2810 @@ describe("主の事項に要件が無いとき、alsoCloses の要件が 1 つ�
       "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
       "8902a064e45f9b22f7270b2cbb7383c7e648ede17c9244bbb612907a656d372c",
       "89db1ea8fd787847bbd71f2537d90442729de0b6cb37e414a2dfe1fc6044477b",
+      "3c971b1473a34d19cd3c9f15998396191b51d9e9859b605b5dc0515b435c8a95",
+      "36691ace06d26852b353af2656aaa1cf3b77c58e1c51ac8157c3291dec9e2133",
+    ]);
+    // 差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しは、変更前の固定値と同じ（Issue #1051）
+    expect(measured.callsWithoutFacetId.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
+      "8902a064e45f9b22f7270b2cbb7383c7e648ede17c9244bbb612907a656d372c",
+      "89db1ea8fd787847bbd71f2537d90442729de0b6cb37e414a2dfe1fc6044477b",
       "801926bf5df95e25200022b4a3ede8e99394533df515d75b90aa27c29b2e9988",
       "36691ace06d26852b353af2656aaa1cf3b77c58e1c51ac8157c3291dec9e2133",
     ]);
     expect(measured.record).toBe("0b684a3a78fc8b5e3b67c653227fc3bbd9cedd6cd104037eaf033181dc23babb");
     expect(measured.trace).toBe("74f92f99e38ce276bf8b8bf70d4ac67c109dc034cb79f8dd3e4d46d7e16bfd9b");
+  });
+});
+
+// ── Issue #1043：系統の答えで重大な観点を閉じる ─────────────────────────────────
+describe("系統の答えで重大な観点を閉じる（Issue #1043）", () => {
+  const ROOT_COUNTED_ISSUE = "OI:catalog:R-1:counted-state";
+  const CHILD_AGGREGATION_ISSUE = "OI:catalog:R:A:Q1-1:aggregation";
+  const COUNTED_ISSUE = "OI:catalog:R:A:Q2-1:counted-state";
+  const SURFACE_CHILD2 = {
+    ambiguities: [{ id: "OI-child2", requirementId: "R:A:Q2-1", text: "孫の別の曖昧さ", critical: true }],
+    unwritable: [],
+  };
+  const TWO_QUESTIONS = {
+    questions: [
+      {
+        id: "Q-1",
+        openIssueId: ROOT_COUNTED_ISSUE,
+        text: "どの状態を数えますか",
+        choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+        recommended: { choiceId: "c1", reason: "依頼に沿う" },
+        allowFreeText: true,
+      },
+      {
+        id: "Q-2",
+        openIssueId: "OI-extra",
+        text: "どうしますか",
+        choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+        recommended: { choiceId: "c1", reason: "依頼に沿う" },
+        allowFreeText: true,
+      },
+    ],
+  };
+
+  it("根の観点に答え、中間が「決まっている」、次の答えの要件で目録が開くなら、問いを増やさず D:ancestor で閉じる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 1 往復目：R-1 の counted-state に答える
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const views: PlanConfirmationView[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm(view) {
+        views.push(view);
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 問いは 2 往復・2 問（counted-state は 3 往復目に聞かない）
+    expect(asked).toHaveLength(2);
+    expect(asked.flatMap((round) => round.questions.map((question) => question.openIssueId))).toEqual([
+      ROOT_COUNTED_ISSUE,
+      CHILD_AGGREGATION_ISSUE,
+    ]);
+    // 決定・resolved の行
+    expect(result.plan.decisions.find((decision) => decision.id === `D:ancestor:${COUNTED_ISSUE}`)).toEqual({
+      id: `D:ancestor:${COUNTED_ISSUE}`,
+      subject: expect.any(String),
+      value: ancestorDecisionValue("R:A:Q1-1"),
+      reason: ancestorDecisionReason("R:A:Q1-1", "counted-state"),
+    });
+    expect(result.plan.open_issues.find((issue) => issue.id === COUNTED_ISSUE)?.resolution).toEqual({
+      decision_id: `D:ancestor:${COUNTED_ISSUE}`,
+      reason: ancestorDecisionReason("R:A:Q1-1", "counted-state"),
+    });
+    // closedByAncestor に answer_id が出る
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: COUNTED_ISSUE,
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q1-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+    // 洗い出しの文脈に決定が載る
+    expect(
+      result.diffInputTrace?.[1]?.surface?.context?.decisions.some(
+        (decision) => decision.id === `D:ancestor:${COUNTED_ISSUE}`,
+      ) ?? false,
+    ).toBe(true);
+    // 確認の view に祖先の閉鎖が載る（X と答えの要件が同じなので answerRequirementId は無い）
+    expect(views[0]?.ancestorClosures).toEqual([
+      {
+        decisionId: `D:ancestor:${COUNTED_ISSUE}`,
+        requirementId: "R:A:Q2-1",
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q1-1",
+      },
+    ]);
+    // CLI の確認の本文に D:ancestor の決定の値が出る
+    const lines: string[] = [];
+    writeConfirmationBody((line) => lines.push(line), views[0] as PlanConfirmationView);
+    expect(lines.some((line) => line.includes(ancestorDecisionValue("R:A:Q1-1")))).toBe(true);
+    // CLI の記録に closed_by_ancestor の answer_id が出る
+    const record = buildPlanCliRecord({
+      result,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(record.closed_by_ancestor).toEqual([
+      {
+        issue_id: COUNTED_ISSUE,
+        facet_id: "counted-state",
+        ancestor_requirement_id: "R:A:Q1-1",
+        answer_id: "A:Q1-1",
+      },
+    ]);
+    // 事項の流れの収支が合う（inherited_resolved に数え、closed.ancestor には数えない）
+    const flowRow = result.issueFlow.find((row) => row.revision === 3);
+    expect(flowRow).toBeDefined();
+    expect(flowRow!.startOpen + flowRow!.opened.total - flowRow!.closed.total).toBe(
+      flowRow!.endOpen.critical + flowRow!.endOpen.nonCritical,
+    );
+    expect(flowRow!.closed.ancestor).toBeUndefined();
+    expect(flowRow!.inheritedResolved).toBe(1);
+    // 目録の trace では、この規則で閉じた観点の扱いは `not-open` のまま（`inherited` にしない。Issue #1043）
+    const traceRow = result.catalogTrace?.catalog.find(
+      (row) => row.requirementId === "R:A:Q2-1" && row.facetId === "counted-state",
+    );
+    expect(traceRow).toBeDefined();
+    expect(traceRow?.disposition).toBe("not-open");
+    // trace の `inherited` の行数との差は、`answer_id` のある行の数と等しい（本文やること 3）
+    const inheritedTraceRows =
+      result.catalogTrace?.catalog.filter((row) => row.disposition === "inherited").length ?? 0;
+    const answerIdRows = (record.closed_by_ancestor ?? []).filter((row) => row.answer_id !== undefined).length;
+    expect(flowRow!.inheritedResolved - inheritedTraceRows).toBe(answerIdRows);
+  });
+
+  it("3 往復目の答えの後に開く形（m202g P9-r3）でも、問いを増やさず D:ancestor で閉じる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 1 往復目：R-1 の counted-state に答える
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      // 2 往復目の差分の洗い出し：R:A:Q2-1 に別の曖昧さを開く
+      structured(SURFACE_CHILD2),
+      // 3 往復目：R:A:Q2-1 の別の曖昧さに答える
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["counted-state"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const views: PlanConfirmationView[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm(view) {
+        views.push(view);
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 3 往復・3 問（counted-state は 4 往復目に聞かない）
+    expect(asked).toHaveLength(3);
+    expect(asked.flatMap((round) => round.questions.map((question) => question.openIssueId))).toEqual([
+      ROOT_COUNTED_ISSUE,
+      CHILD_AGGREGATION_ISSUE,
+      "OI-child2",
+    ]);
+    // X は R:A:Q2-1、答えの要件は R:A:Q1-1（違うので answerRequirementId を持つ）
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: "OI:catalog:R:A:Q3-1:counted-state",
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q2-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+    expect(views[0]?.ancestorClosures).toEqual([
+      {
+        decisionId: "D:ancestor:OI:catalog:R:A:Q3-1:counted-state",
+        requirementId: "R:A:Q3-1",
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q2-1",
+        answerRequirementId: "R:A:Q1-1",
+      },
+    ]);
+  });
+
+  it("根を alsoCloses で閉じた形でも、孫の重大な観点を D:ancestor で閉じる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      // 1 往復目：主 OI-extra、alsoCloses で R-1 の counted-state を閉じる
+      structured({
+        questions: [
+          {
+            id: "Q-1",
+            openIssueId: "OI-extra",
+            alsoCloses: [ROOT_COUNTED_ISSUE],
+            text: "どうしますか",
+            choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+            recommended: { choiceId: "c1", reason: "依頼に沿う" },
+            allowFreeText: true,
+          },
+        ],
+      }),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: COUNTED_ISSUE,
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q1-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+  });
+
+  it("(a) で引き継いだ行の上でも、孫の重大な観点を D:ancestor で閉じる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 1 往復目：R-1 の counted-state に答える
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_CHILD2),
+      // 3 往復目：R:A:Q2-1 の別の曖昧さに答える
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      // R:A:Q1-1 は counted-state を開き、B-1 が (a) で R-1 から引き継ぐ。aggregation は開く
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state", "aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["counted-state"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // R:A:Q1-1 の counted-state は (a) で引き継いでいる
+    expect(result.diffReviews[0]?.inherit.facets).toContainEqual({ kind: "a", facetId: "counted-state", count: 1 });
+    // 孫 R:A:Q3-1 の counted-state は、R:A:Q1-1 の (a) の行（答え A:Q1-1）を根拠に D:ancestor で閉じる
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: "OI:catalog:R:A:Q3-1:counted-state",
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q2-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+  });
+
+  it("答えの (b) で引き継いだ行の上でも、孫の重大な観点を D:ancestor で閉じる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      // 1 往復目：R-1 の counted-state と OI-extra に答える（A:Q1-1・A:Q1-2）
+      structured(TWO_QUESTIONS),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-2 の aggregation に答える
+      structured(questionsFor("OI:catalog:R:A:Q1-2:aggregation")),
+      structured(SURFACE_CHILD2),
+      // 3 往復目：R:A:Q2-1 の別の曖昧さに答える
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      // R:A:Q1-1 はすべて「決まっている」
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      // R:A:Q1-2 は counted-state（B-1 が (b) で R-1 から引き継ぐ）と aggregation（開く）
+      ...catalogUnspecifiedFor({ "R:A:Q1-2": ["counted-state", "aggregation"] }, ["R:A:Q1-2"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["counted-state"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q1-2", "A:Q2-1", "A:Q3-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // R:A:Q1-2 の counted-state は (b) で引き継いでいる
+    expect(result.diffReviews[0]?.inherit.facets).toContainEqual({ kind: "b", facetId: "counted-state", count: 1 });
+    // 孫 R:A:Q3-1 の counted-state は、R:A:Q1-2 の (b) の行（答え A:Q1-1）を根拠に D:ancestor で閉じる
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: "OI:catalog:R:A:Q3-1:counted-state",
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q2-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+  });
+
+  it("依頼文の (b) で引き継いだ行の上では閉じない（今までどおり開く）", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      // 1 往復目：R-1 の counted-state を依頼文で閉じ、OI-extra に答える
+      structured({
+        questions: [
+          {
+            id: "Q-1",
+            openIssueId: "OI-extra",
+            text: "どうしますか",
+            choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+            recommended: { choiceId: "c1", reason: "依頼に沿う" },
+            allowFreeText: true,
+          },
+        ],
+        closedBySource: [{ issueId: ROOT_COUNTED_ISSUE, quote: "タスクを記録する", value: "記録する内容を 1 行にする" }],
+      }),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_CHILD2),
+      // 3 往復目：R:A:Q2-1 の別の曖昧さに答える
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      // R:A:Q1-1 は counted-state（B-1 が依頼文の (b) で R-1 から引き継ぐ）と aggregation（開く）
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state", "aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["counted-state"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    // 閉じないので、3 往復目の後に counted-state が開いたまま残り、往復の上限で確定できない
+    expect(result.kind).toBe("cannot-confirm");
+    if (result.kind !== "cannot-confirm") return;
+    expect(result.closedByAncestor).toBeUndefined();
+    expect(
+      result.unfinished?.decisions.some((decision) => decision.id === "D:ancestor:OI:catalog:R:A:Q3-1:counted-state") ??
+        false,
+    ).toBe(false);
+    expect(result.openIssues.some((issue) => issue.id === "OI:catalog:R:A:Q3-1:counted-state")).toBe(true);
+  });
+
+  it("閉じた要件の子で同じ観点が開いたら、(d) で引き継ぎ、unresolved を増やさない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 1 往復目：R-1 の counted-state に答える
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      // 2 往復目の差分の洗い出し：R:A:Q2-1 に別の曖昧さを開く
+      structured(SURFACE_CHILD2),
+      // 3 往復目：R:A:Q2-1 の別の曖昧さに答える
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      // 2 往復目：R:A:Q2-1 の counted-state は新しい規則で D:ancestor で閉じる
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      // 3 往復目：子 R:A:Q3-1 が同じ counted-state を開く → B-1 が (d) で引き継ぐ
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["counted-state"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 2 往復目で R:A:Q2-1 の counted-state を D:ancestor で閉じる
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: COUNTED_ISSUE,
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q1-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+    // 3 往復目：子 R:A:Q3-1 の counted-state は (d) で引き継ぐ（新しい規則は働かない）
+    expect(result.diffReviews[2]?.inherit.facets).toContainEqual({ kind: "d", facetId: "counted-state", count: 1 });
+    for (const count of result.diffReviews[2]?.inherit.unresolved ?? []) expect(count.count).toBe(0);
+    expect(result.closedByAncestor).toHaveLength(1);
+  });
+
+  it("この規則で閉じた行は「答えではない」を持ち、孫の (d) に写る", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_CHILD2),
+      structured(questionsFor("OI-child2")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q3-1": ["counted-state"] }, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const spy = vi.spyOn(catalogModule, "inheritedFacetAnswerOf");
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    const calls = spy.mock.calls.map((call) => call[0] as Parameters<typeof catalogModule.inheritedFacetAnswerOf>[0]);
+    spy.mockRestore();
+    expect(result.kind).toBe("confirmed");
+    // 孫の (d) の引き継ぎの入力（それまでの表）で、この規則で閉じた行の answerId が null（答えではない）
+    const grandchild = calls.find((input) => input.facet.sourceIssueId === COUNTED_ISSUE);
+    expect(grandchild).toBeDefined();
+    expect(grandchild?.previous.find((row) => row.issueId === COUNTED_ISSUE)?.answerId).toBeNull();
+  });
+
+  it("閉じた往復の見せた ID では、その事項が decisions だけに入る", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    const shown = result.diffInputTrace?.[1]?.surface?.shownIssueIds;
+    expect(shown?.decisions).toContain(COUNTED_ISSUE);
+    expect(shown?.catalog).not.toContain(COUNTED_ISSUE);
+    expect(shown?.defaults).not.toContain(COUNTED_ISSUE);
+    expect(shown?.inherited).not.toContain(COUNTED_ISSUE);
+    expect(shown?.existing ?? []).not.toContain(COUNTED_ISSUE);
+  });
+
+  it("閉じるはずの往復で洗い出しが止まった走りでは、closed_by_ancestor に answer_id の行が出ない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      // 2 往復目の差分の洗い出しが形で止まる（2 回とも形に落ちる）
+      structured({}),
+      structured({}),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("stopped");
+    expect(result.closedByAncestor).toBeUndefined();
+    const record = buildPlanCliRecord({
+      result,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(record.closed_by_ancestor).toBeUndefined();
+  });
+
+  it("閉じた往復で洗い出しが contradicts-answer を返したら、その事項が開いて問いになる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      // 2 往復目の差分の洗い出し：閉じた要件に contradicts-answer の曖昧さを返す
+      structured({
+        ambiguities: [
+          {
+            id: "OI-contra",
+            requirementId: "R:A:Q2-1",
+            text: "前の答えと食い違う",
+            critical: true,
+            relation: "contradicts-answer",
+            answerId: "A:Q1-1",
+          },
+        ],
+        unwritable: [],
+      }),
+      // 3 往復目：その事項に答える
+      structured(questionsFor("OI-contra")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 閉じた要件の counted-state は D:ancestor で閉じ、contradicts-answer の事項は開いて問いになる
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: COUNTED_ISSUE,
+        facetId: "counted-state",
+        ancestorRequirementId: "R:A:Q1-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+    expect(asked[2]?.questions.map((question) => question.openIssueId)).toEqual(["OI-contra"]);
+    expect(result.plan.open_issues.find((issue) => issue.id === "OI-contra")?.status).toBe("resolved");
+  });
+
+  it("祖先が依頼文の要件だけ（m202d P1-r1・d2 P4-r3 の形）なら閉じない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 が開いた aggregation に答える
+      structured(questionsFor("OI:catalog:R:A:Q1-1:aggregation")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 祖先が依頼文の要件 R-1 だけなので、R:A:Q1-1 の aggregation は閉じずに問いになる
+    expect(asked[1]?.questions.map((question) => question.openIssueId)).toEqual([
+      "OI:catalog:R:A:Q1-1:aggregation",
+    ]);
+    expect(result.closedByAncestor).toBeUndefined();
+  });
+
+  it("間が「判定不明」なら閉じない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 3 往復目：判定不明で閉じなかった counted-state に答える
+      structured(questionsFor(COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      // 中間 R:A:Q1-1 の counted-state を「判定不明」にする（applies が 0〜1 の外）
+      [catalogAppliesQuestionName("R:A:Q1-1", "counted-state")]: noul(2),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 判定不明で止まるので、counted-state は閉じずに 3 往復目に問いになる
+    expect(asked[2]?.questions.map((question) => question.openIssueId)).toEqual([COUNTED_ISSUE]);
+    expect(result.closedByAncestor).toBeUndefined();
+  });
+
+  it("答えが 2 つの要件を閉じたら閉じない", async () => {
+    const surfaceTwo = {
+      ambiguities: [
+        { id: "OI-a", requirementId: "R-1", text: "数をどう出すか", critical: true },
+        { id: "OI-b", requirementId: "R-2", text: "丸め方をどうするか", critical: true },
+      ],
+      unwritable: [],
+    };
+    const oneQuestionTwo = {
+      questions: [
+        {
+          id: "Q-1",
+          openIssueId: "OI-a",
+          alsoCloses: ["OI-b"],
+          text: "まとめて数えますか",
+          choices: [{ id: "c1", text: "件数" }, { id: "c2", text: "合計" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+      ],
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(surfaceTwo),
+      structured(oneQuestionTwo),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 が開いた counted-state に答える
+      structured(questionsFor("OI:catalog:R:A:Q1-1:counted-state")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 2 つの要件を閉じたので、新しい規則は働かず、counted-state は問いになる
+    expect(asked[1]?.questions.map((question) => question.openIssueId)).toEqual([
+      "OI:catalog:R:A:Q1-1:counted-state",
+    ]);
+    expect(result.closedByAncestor).toBeUndefined();
+  });
+
+  it("主の事項が contradicts-answer なら閉じない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_COUNTED_ISSUE)),
+      // 1 往復目の差分の洗い出し：R:A:Q1-1 に contradicts-answer の曖昧さを開く
+      structured({
+        ambiguities: [
+          {
+            id: "OI-contra",
+            requirementId: "R:A:Q1-1",
+            text: "前の答えと食い違う",
+            critical: true,
+            relation: "contradicts-answer",
+            answerId: "A:Q1-1",
+          },
+        ],
+        unwritable: [],
+      }),
+      // 2 往復目：その事項に答える
+      structured(questionsFor("OI-contra")),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 3 往復目：閉じなかった counted-state に答える
+      structured(questionsFor(COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 主の事項が contradicts-answer なので、counted-state は閉じずに 3 往復目に問いになる
+    expect(asked[2]?.questions.map((question) => question.openIssueId)).toEqual([COUNTED_ISSUE]);
+    expect(result.closedByAncestor).toBeUndefined();
+  });
+
+  it("上の行が依頼文で閉じたなら閉じない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      // 1 往復目：R-1 の counted-state を依頼文で閉じ、OI-extra に答える
+      structured({
+        questions: [
+          {
+            id: "Q-1",
+            openIssueId: "OI-extra",
+            text: "どうしますか",
+            choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+            recommended: { choiceId: "c1", reason: "依頼に沿う" },
+            allowFreeText: true,
+          },
+        ],
+        closedBySource: [{ issueId: ROOT_COUNTED_ISSUE, quote: "タスクを記録する", value: "記録する内容を 1 行にする" }],
+      }),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 2 往復目：R:A:Q1-1 の aggregation に答える
+      structured(questionsFor(CHILD_AGGREGATION_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 3 往復目：閉じなかった counted-state に答える
+      structured(questionsFor(COUNTED_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-1": ["aggregation"] }, ["R:A:Q1-1"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["counted-state"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const responder: PlanResponder = {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 上の行が依頼文で閉じているので、counted-state は閉じずに 3 往復目に問いになる
+    expect(asked[2]?.questions.map((question) => question.openIssueId)).toEqual([COUNTED_ISSUE]);
+    expect(result.closedByAncestor).toBeUndefined();
+  });
+
+  it("上の行が開いているなら閉じない", async () => {
+    const twoQuestions = {
+      questions: [
+        {
+          id: "Q-1",
+          openIssueId: ROOT_COUNTED_ISSUE,
+          text: "どの状態を数えますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+        {
+          id: "Q-2",
+          openIssueId: "OI-extra",
+          text: "どうしますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+      ],
+    };
+    const round2Questions = {
+      questions: [
+        {
+          id: "Q-1",
+          openIssueId: ROOT_COUNTED_ISSUE,
+          text: "どの状態を数えますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+        {
+          id: "Q-2",
+          openIssueId: "OI:catalog:R:A:Q1-2:aggregation",
+          text: "どう数えますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+      ],
+    };
+    const round3Questions = {
+      questions: [
+        {
+          id: "Q-1",
+          openIssueId: ROOT_COUNTED_ISSUE,
+          text: "どの状態を数えますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+        {
+          id: "Q-2",
+          openIssueId: "OI:catalog:R:A:Q2-2:counted-state",
+          text: "どの状態を数えますか",
+          choices: [{ id: "c1", text: "こちら" }, { id: "c2", text: "あちら" }],
+          recommended: { choiceId: "c1", reason: "依頼に沿う" },
+          allowFreeText: true,
+        },
+      ],
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(twoQuestions),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(round2Questions),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(round3Questions),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["counted-state"] }),
+      ...catalogUnspecifiedFor({ "R:A:Q1-2": ["aggregation"] }, ["R:A:Q1-2"]),
+      ...catalogUnspecifiedFor({ "R:A:Q2-2": ["counted-state"] }, ["R:A:Q2-2"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1", "R:A:Q3-2"]),
+      ...coverAnswersFor(["A:Q1-2", "A:Q2-2", "A:Q3-1", "A:Q3-2"]),
+    });
+    let round = 0;
+    const responder: PlanResponder = {
+      async answer(request) {
+        round += 1;
+        if (round === 1 || round === 2) {
+          // 1 問目（ROOT_COUNTED_ISSUE）は断られる選択肢、2 問目は c1
+          return {
+            kind: "answers",
+            answers: [
+              {
+                id: "A-1",
+                questionId: request.questions[0]?.id ?? "",
+                revision: request.questions[0]?.revision ?? 1,
+                choiceId: "cX",
+              },
+              answerTo(request.questions[1]),
+            ],
+          };
+        }
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 上の行（R-1 の counted-state）が開いたままなので、counted-state は閉じない
+    expect(result.closedByAncestor).toBeUndefined();
+    expect(result.plan.decisions.some((decision) => decision.id === "D:ancestor:OI:catalog:R:A:Q2-2:counted-state")).toBe(
+      false,
+    );
+  });
+});
+
+// ── Issue #1047：受理した「書けない」の申告の部分 ID と代わりの案の ID を、コードで一意にする ──────────
+
+/** 受理した申告の 1 対 1 の対応（部分・代わりの案・了承除外・受理した控え）を確かめる（Issue #1047） */
+function expectAcceptedUnwritableOneToOne(
+  result: PlanResult,
+  expected: readonly { readonly partId: string; readonly alternativeId: string }[],
+): void {
+  expect(result.kind).toBe("confirmed");
+  if (result.kind !== "confirmed") return;
+  expect(
+    result.plan.accepted_unwritable.map((entry) => ({
+      partId: entry.part_id,
+      alternativeId: entry.alternative_id,
+    })),
+  ).toEqual(expected);
+  const parts = result.plan.requirements.flatMap((requirement) =>
+    requirement.parts
+      .filter((part) => part.disposition === "accepted_removal")
+      .map((part) => part.id),
+  );
+  expect(parts).toEqual(expected.map((entry) => entry.partId));
+  const requirementIds = result.plan.requirements.map((requirement) => requirement.id);
+  expect(requirementIds.filter((id) => expected.some((entry) => entry.alternativeId === id))).toEqual(
+    expected.map((entry) => entry.alternativeId),
+  );
+  const traceRows = result.diffInputTrace ?? [];
+  const last = traceRows[traceRows.length - 1];
+  expect(last).toBeDefined();
+  const snapshots = last?.recheck.snapshots ?? [];
+  expect(
+    snapshots.map((snapshot) => ({
+      partId: snapshot.partId,
+      alternativeId: snapshot.alternativeId,
+    })),
+  ).toEqual(expected);
+}
+
+describe("受理した「書けない」の申告の部分 ID と代わりの案の ID を、コードで一意にする（Issue #1047）", () => {
+  it("ID が重ならない走り（初回と差分の双方で申告が 1 件ずつ受理される）は、要求の列・結果・記録・CLI の書き出し・確定した仕様の SHA-256 が 35fedb2 とバイト列で同じ", async () => {
+    const initialClaim = {
+      id: "U-0",
+      requirementId: "R-1",
+      part: "初回の部分",
+      constraintIds: ["記録"],
+      reason: "理由",
+      alternative: "代案",
+    };
+    const diffClaim = {
+      id: "U-9",
+      requirementId: "R:A:Q1-1",
+      part: "差分の部分",
+      constraintIds: ["記録"],
+      reason: "理由",
+      alternative: "代案",
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "曖昧", critical: true }], unwritable: [initialClaim] }),
+      structured(questionsFor("OI-1")),
+      structured({ ambiguities: [], unwritable: [diffClaim] }),
+    ]);
+    const innerJudge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+    });
+    // 生成（llm）と判定（judge）の要求を、種別付きで 1 つの列に呼び出し順で積む（Issue #1016 の 8 と同じ）
+    const calls: { kind: "llm" | "judge"; request: unknown }[] = [];
+    const innerClient = recording.client;
+    const client: LlmClient = {
+      async callStructured<T>(request: LlmStructuredRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callStructured<T>(request);
+      },
+      async callWithTools(request: LlmToolRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callWithTools(request);
+      },
+    };
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        calls.push({ kind: "judge", request });
+        return innerJudge.judge(request);
+      },
+    };
+
+    const result = await runPlan(makePlanInput(client, judge, ANSWER_FIRST));
+
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 初回と差分で、それぞれ別の ID の申告が 1 件ずつ受理された（規則が 1 度も働かない走り）
+    expect(
+      result.plan.accepted_unwritable.map((entry) => ({ partId: entry.part_id, alternativeId: entry.alternative_id })),
+    ).toEqual([
+      { partId: "P:U-0", alternativeId: "R:alt:U-0" },
+      { partId: "P:U-9", alternativeId: "R:alt:U-9" },
+    ]);
+    const ordered = await Promise.all(
+      calls.map(async (call) => ({ kind: call.kind, sha: await sha256Hex(JSON.stringify([call.kind, call.request])) })),
+    );
+    const orderedWithoutFacetId = await Promise.all(
+      calls.map(async (call) => ({
+        kind: call.kind,
+        sha: await sha256Hex(JSON.stringify([call.kind, stripDiffFacetId(call.request)])),
+      })),
+    );
+    const record = buildPlanCliRecord({ result, transcript: createPlanTranscript(), budgetUsd: 10, planId: "plan-1" });
+    const surfaceCheckRecord = buildSurfaceCheckDiagnostic({ result, planId: "plan-1" });
+    const diffInputTrace = buildDiffInputTraceDiagnostic({ result, planId: "plan-1" });
+    const catalogTrace = buildCatalogTraceDiagnostic({ result, planId: "plan-1" });
+    expect(ordered.map((call) => call.kind)).toEqual([
+      "llm",
+      "llm",
+      "judge",
+      "llm",
+      "judge",
+      "judge",
+      "llm",
+      "judge",
+      "llm",
+      "judge",
+      "judge",
+      "judge",
+    ]);
+    expect(ordered.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
+      "4eae7a58cb906d2aaf796c5fcc439052a1fc903359dbec772777b2715018dcfc",
+      "3a83ee3a5e089f5700ee0dcfbcd3d7f414389267f89441581c6ced9976bafa10",
+      "ee06509d7ea099d80f83221cc0aa252df01279cfb1e4a15bdae68356a9622dc1",
+      "7547d5bb6cf12e1dc9733aeb99dbb27abbc90337a03a9ccbd4d37cbec8041224",
+      "8075f055409f7f328d051aea48a2c25f736a3b27cf662d49fe8892292998dbf4",
+      "5bf4a6fb75a5709c4035f9ffe644f1ca4816a79bf336db61c002026890d89886",
+      "2a1d6d62a9783703597bf02f406b8014e4a0a9c163d0e694c39907d862403002",
+      "e5d257b815c07fe70af8cf944a8f3f9476e7f2ac1f4429c55acd67cda64a4ea1",
+    ]);
+    // 差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しは、変更前の固定値と同じ（Issue #1051）
+    expect(orderedWithoutFacetId.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
+      "4eae7a58cb906d2aaf796c5fcc439052a1fc903359dbec772777b2715018dcfc",
+      "3a83ee3a5e089f5700ee0dcfbcd3d7f414389267f89441581c6ced9976bafa10",
+      "ee06509d7ea099d80f83221cc0aa252df01279cfb1e4a15bdae68356a9622dc1",
+      "7547d5bb6cf12e1dc9733aeb99dbb27abbc90337a03a9ccbd4d37cbec8041224",
+      "7e4398269b69ef2ee5386068971d654bc1c039f9286468e3296318ee8b6febdd",
+      "5bf4a6fb75a5709c4035f9ffe644f1ca4816a79bf336db61c002026890d89886",
+      "2a1d6d62a9783703597bf02f406b8014e4a0a9c163d0e694c39907d862403002",
+      "e5d257b815c07fe70af8cf944a8f3f9476e7f2ac1f4429c55acd67cda64a4ea1",
+    ]);
+    expect(await sha256Hex(JSON.stringify(result))).toBe("82648dc701c1527ef69af35c348dfbb79b44b9c31b4bb8ef6e428e59ead4d22d");
+    expect(await sha256Hex(JSON.stringify(record))).toBe("c8a6e655c653add1d9bd6743a72e45be5bd722dfd42cc96234a8bb91058d0b24");
+    expect(await sha256Hex(JSON.stringify(surfaceCheckRecord))).toBe(
+      "ec20c7b972a55796ce4e844e0e36c0c2f8f60254c29773fdefe8937039dec9d3",
+    );
+    expect(await sha256Hex(JSON.stringify(diffInputTrace))).toBe("a76d494330bd186ddaddee489e779bc55d2e468b126a7f961fda743583c663aa");
+    expect(await sha256Hex(JSON.stringify(catalogTrace))).toBe("e23853e00937c809c4d9e69ddec4041dac02c767790711cd9ea232db27d03a49");
+    expect(result.plan.confirmation.sha256).toBe("ea5ff2c1b3edb9b0f92bdea18fb2d881d32ca05427e2cf67dfffec09630fb696");
+    expect(result.plan.confirmation.sha256).toBe(await planDigest(result.plan));
+  });
+
+  /** 初回と差分で申告が 1 件ずつ受理される走り（ID は同じ）の台本 */
+  function recordingSameIdAcrossRounds(): ReturnType<typeof createRecordingClient> {
+    const initialClaim = {
+      id: "U-2",
+      requirementId: "R-1",
+      part: "初回の部分",
+      constraintIds: ["記録"],
+      reason: "理由",
+      alternative: "代案",
+    };
+    const diffClaim = {
+      id: "U-2",
+      requirementId: "R:A:Q1-1",
+      part: "差分の部分",
+      constraintIds: ["記録"],
+      reason: "理由",
+      alternative: "代案",
+    };
+    return createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "曖昧", critical: true }], unwritable: [initialClaim] }),
+      structured(questionsFor("OI-1")),
+      structured({ ambiguities: [{ id: "OI-diff", requirementId: "R:A:Q1-1", text: "差分の曖昧", critical: true }], unwritable: [diffClaim] }),
+      structured(questionsFor("OI-diff")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+  }
+
+  it("ID の組を決める純粋な関数：未使用ならそのまま・片方でも使用済みなら両方に #2・#2 の片方だけが使用済みでも #3 へ進む", () => {
+    const empty = { claimId: "U-2", usedPartIds: new Set<string>(), usedRequirementIds: new Set<string>() };
+    expect(acceptedUnwritableIdsOf(empty)).toEqual({ partId: "P:U-2", alternativeId: "R:alt:U-2" });
+    // 関係の無い使用済みの ID は影響しない
+    expect(
+      acceptedUnwritableIdsOf({
+        ...empty,
+        usedPartIds: new Set(["P:U-3"]),
+        usedRequirementIds: new Set(["R:alt:U-3"]),
+      }),
+    ).toEqual({ partId: "P:U-2", alternativeId: "R:alt:U-2" });
+    // 部分だけ・要件だけ・両方が使用済みの 3 つの形でも、両方に #2 が付く
+    for (const used of [
+      { usedPartIds: new Set(["P:U-2"]), usedRequirementIds: new Set<string>() },
+      { usedPartIds: new Set<string>(), usedRequirementIds: new Set(["R:alt:U-2"]) },
+      { usedPartIds: new Set(["P:U-2"]), usedRequirementIds: new Set(["R:alt:U-2"]) },
+    ]) {
+      expect(acceptedUnwritableIdsOf({ claimId: "U-2", ...used })).toEqual({
+        partId: "P:U-2#2",
+        alternativeId: "R:alt:U-2#2",
+      });
+    }
+    // #2 の片方だけが使用済みでも、両方が未使用になる最小の番号（#3）へ進む
+    expect(
+      acceptedUnwritableIdsOf({
+        claimId: "U-2",
+        usedPartIds: new Set(["P:U-2", "P:U-2#2"]),
+        usedRequirementIds: new Set(["R:alt:U-2"]),
+      }),
+    ).toEqual({ partId: "P:U-2#3", alternativeId: "R:alt:U-2#3" });
+    expect(
+      acceptedUnwritableIdsOf({
+        claimId: "U-2",
+        usedPartIds: new Set(["P:U-2"]),
+        usedRequirementIds: new Set(["R:alt:U-2", "R:alt:U-2#2"]),
+      }),
+    ).toEqual({ partId: "P:U-2#3", alternativeId: "R:alt:U-2#3" });
+    // コードが付けた番号つきの ID と同じ字面を、後の往復の申告が返しても重ならない
+    expect(
+      acceptedUnwritableIdsOf({
+        claimId: "U-2#2",
+        usedPartIds: new Set(["P:U-2", "P:U-2#2"]),
+        usedRequirementIds: new Set(["R:alt:U-2", "R:alt:U-2#2"]),
+      }),
+    ).toEqual({ partId: "P:U-2#2#2", alternativeId: "R:alt:U-2#2#2" });
+  });
+
+  it("初回と差分の申告が同じ ID でも、コードが決めた別の ID で確定し、部分・代わりの案・了承除外・控えが 1 対 1 で対応する", async () => {
+    const recording = recordingSameIdAcrossRounds();
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1", "R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+
+    expectAcceptedUnwritableOneToOne(result, [
+      { partId: "P:U-2", alternativeId: "R:alt:U-2" },
+      { partId: "P:U-2#2", alternativeId: "R:alt:U-2#2" },
+    ]);
+    if (result.kind !== "confirmed") return;
+    expect(await checkConfirmedPlan(result.plan)).toEqual([]);
+  });
+
+  it("1 つの応答の中で 2 件が同じ ID（別々の要件）でも、コードが決めた別の ID で確定し、4 か所が 1 対 1 で対応する", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({
+        ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "曖昧", critical: true }],
+        unwritable: [
+          { id: "U-2", requirementId: "R-1", part: "部分 A", constraintIds: ["記録"], reason: "理由 A", alternative: "代案 A" },
+          { id: "U-2", requirementId: "R-2", part: "部分 B", constraintIds: ["記録"], reason: "理由 B", alternative: "代案 B" },
+        ],
+      }),
+      structured(questionsFor("OI-1")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceTriageQuestionName(1)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      [surfaceSupportQuestionName(1)]: choice("supports", 0.95),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+
+    expectAcceptedUnwritableOneToOne(result, [
+      { partId: "P:U-2", alternativeId: "R:alt:U-2" },
+      { partId: "P:U-2#2", alternativeId: "R:alt:U-2#2" },
+    ]);
+    if (result.kind !== "confirmed") return;
+    expect(await checkConfirmedPlan(result.plan)).toEqual([]);
+  });
+
+  it("1 つの応答の中で 2 件が同じ ID（同じ要件の別の部分）でも、コードが決めた別の ID で確定し、4 か所が 1 対 1 で対応する", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({
+        ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "曖昧", critical: true }],
+        unwritable: [
+          { id: "U-2", requirementId: "R-1", part: "部分 A", constraintIds: ["記録"], reason: "理由 A", alternative: "代案 A" },
+          { id: "U-2", requirementId: "R-1", part: "部分 B", constraintIds: ["記録"], reason: "理由 B", alternative: "代案 B" },
+        ],
+      }),
+      structured(questionsFor("OI-1")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceTriageQuestionName(1)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      [surfaceSupportQuestionName(1)]: choice("supports", 0.95),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+
+    expectAcceptedUnwritableOneToOne(result, [
+      { partId: "P:U-2", alternativeId: "R:alt:U-2" },
+      { partId: "P:U-2#2", alternativeId: "R:alt:U-2#2" },
+    ]);
+    if (result.kind !== "confirmed") return;
+    expect(await checkConfirmedPlan(result.plan)).toEqual([]);
+  });
+
+  it("ID が重なった走りで、さらに後の往復に受理した 2 件を字句どおり出し直すと、2 件とも重複として除かれ、件数は増えず confirmed", async () => {
+    const initialClaim = {
+      id: "U-2",
+      requirementId: "R-1",
+      part: "初回の部分",
+      constraintIds: ["記録"],
+      reason: "理由",
+      alternative: "代案",
+    };
+    const diffClaim = {
+      id: "U-2",
+      requirementId: "R:A:Q1-1",
+      part: "差分の部分",
+      constraintIds: ["記録"],
+      reason: "理由",
+      alternative: "代案",
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "曖昧", critical: true }], unwritable: [initialClaim] }),
+      structured(questionsFor("OI-1")),
+      structured({ ambiguities: [{ id: "OI-diff", requirementId: "R:A:Q1-1", text: "差分の曖昧", critical: true }], unwritable: [diffClaim] }),
+      structured(questionsFor("OI-diff")),
+      // 2 往復目の差分の対象は R:A:Q2-1。2 件とも対象外の要件を指すまま、字句どおり出し直す
+      structured({ ambiguities: [], unwritable: [initialClaim, diffClaim] }),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1", "R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+
+    expectAcceptedUnwritableOneToOne(result, [
+      { partId: "P:U-2", alternativeId: "R:alt:U-2" },
+      { partId: "P:U-2#2", alternativeId: "R:alt:U-2#2" },
+    ]);
+    if (result.kind !== "confirmed") return;
+    expect(result.diffReviews).toHaveLength(2);
+    expect(result.diffReviews[1]?.outOfScope).toEqual(
+      diffOutOfScope({
+        claims: 2,
+        deduped: 2,
+        kinds: { source: { claims: 1 }, "previous-answer": { claims: 1 } },
+        dedupedIndexes: [0, 1],
+      }),
+    );
+    expect(result.plan.accepted_unwritable).toHaveLength(2);
+    expect(await checkConfirmedPlan(result.plan)).toEqual([]);
+  });
+});
+
+// ── Issue #1049：判定の主が落ちて切り替わった理由と、読めない応答の種類を残す ────────────────
+
+/** 申告（書けない）1 件を持つ P3 の応答（制約 ID は文書に実在する） */
+const SURFACE_ONE_UNWRITABLE_1049 = {
+  ambiguities: [],
+  unwritable: [
+    { id: "U-0", requirementId: "R-1", part: "部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+  ],
+};
+
+/** P1/P2 と表面の応答を組んだ台本（表面の応答を差し替えて使う） */
+function recordingOfRequirementsAndSurface(surface: unknown): ReturnType<typeof createRecordingClient> {
+  return createRecordingClient([
+    structured(REQUIREMENT_LIST_OUTPUT),
+    structured(REVERSE_CHECK_OUTPUT),
+    structured(surface),
+  ]);
+}
+
+/** 偽の LLM の判定（名乗りは llm。答えた adapter も llm にする） */
+function fakeLlmJudge(answers: Readonly<Record<string, JudgeAnswer>>): Judge {
+  const inner = createFakeJudge(answers, { model: "fake-llm" });
+  return {
+    source: "llm",
+    async judge(request: JudgeRequest): Promise<JudgeResponse> {
+      const response = await inner.judge(request);
+      return { ...response, answeredBy: "llm" };
+    },
+  };
+}
+
+/** 主（偽の Jev）と落とし先（偽の LLM）を合成した判定の口 */
+function judgeWithFallback(primary: Judge, fallback: Judge): Judge {
+  return { judge: primary.judge, primary, fallback };
+}
+
+/**
+ * 決めた条件の問いでだけ例外を返す主（偽の Jev）。ほかの問いは `base` が答える（答えた adapter は jev にする）。
+ * 例外を投げた回数も数える。
+ */
+function throwingPrimary(
+  shouldThrow: (request: JudgeRequest) => boolean,
+  makeError: () => Error,
+  base: Judge,
+): { readonly judge: Judge; readonly thrown: () => number } {
+  let thrown = 0;
+  return {
+    thrown: () => thrown,
+    judge: {
+      source: "jev",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (shouldThrow(request)) {
+          thrown += 1;
+          throw makeError();
+        }
+        const response = await base.judge(request);
+        return { ...response, answeredBy: "jev" };
+      },
+    },
+  };
+}
+
+/** 目録の問いか（問いの名前の頭が `catalog`） */
+function isCatalogRequest(request: JudgeRequest): boolean {
+  return Object.keys(request.questions).some((name) => name.startsWith("catalog"));
+}
+
+/** 確認（P6 の覆い）の問いか（問いの名前の頭が `cover:`） */
+function isConfirmCoverRequest(request: JudgeRequest): boolean {
+  return Object.keys(request.questions).some((name) => name.startsWith("cover:"));
+}
+
+/** 切り替えも読めない応答も無い走りの CLIO の条件（指紋の材料。Issue #1049） */
+const FINGERPRINT_1049_CONDITIONS = {
+  model: "gpt-6-luna",
+  effort: "high",
+  budget_usd: 10,
+  deadline_ms: 60_000,
+  timeout_ms: null,
+  vocabulary_version: "v1",
+  prompt_version: "p1",
+  contract_version: "c1",
+  factory_version: "f1",
+  spec_engine_version: "s1",
+};
+
+describe("判定の主が落ちて切り替わった理由と、読めない応答の種類を残す（Issue #1049）", () => {
+  it("目録でだけ主が 422 で落ちると、catalog の 1 行だけが出て、件数が主の呼ばれた回数に等しい", async () => {
+    const MARK = "MARK_JEV_FALLBACK_422";
+    const recording = recordingOfRequirementsAndSurface(SURFACE_OUTPUT_CLEAR);
+    const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    const primary = throwingPrimary(
+      isCatalogRequest,
+      () => new JevAdapterError("invalidRequest", MARK, 422),
+      base,
+    );
+    const fallback = fakeLlmJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+
+    const result = await runPlan(
+      makePlanInput(recording.client, judgeWithFallback(primary.judge, fallback), ANSWER_NONE),
+    );
+
+    expect(result.kind).toBe("confirmed");
+    // 偽の Jev は目録の問いで呼ばれた回数だけ落ちた
+    expect(primary.thrown()).toBeGreaterThan(0);
+    expect(result.judgePrimaryFallbacks).toEqual([
+      { stage: "catalog", origin: "jev", kind: "invalidRequest", status: 422, count: primary.thrown() },
+    ]);
+    // 申告の点検の行は出ない（Plan は再点検の口へ直接行き、主の Jev を呼ばない。Issue #1050）
+    expect(result.judgePrimaryFallbacks?.some((row) => row.stage === "surface-check")).toBe(false);
+    // 台帳をそのまま写す（4 欄、この順）
+    expect(Object.keys(result.judgeAttemptsByAdapter ?? {})).toEqual(["jev", "llm", "fake", "unknown"]);
+    expect(result.judgeAttemptsByAdapter?.llm).toBe(primary.thrown());
+    // 例外の文に入れた目印は、結果にも記録にも出ない
+    expect(JSON.stringify(result)).not.toContain(MARK);
+    const record = buildPlanCliRecord({
+      result,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(record.judge_primary_fallbacks).toEqual([
+      { stage: "catalog", origin: "jev", kind: "invalidRequest", status: 422, count: primary.thrown() },
+    ]);
+    expect(record.judge_attempts_by_adapter).toEqual(result.judgeAttemptsByAdapter);
+    expect(JSON.stringify(record)).not.toContain(MARK);
+  });
+
+  it("目録と確認で主が落ちると、段ごとに別の行になる", async () => {
+    const recording = recordingOfRequirementsAndSurface(SURFACE_ONE_UNWRITABLE_1049);
+    const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    let catalogThrown = 0;
+    let confirmThrown = 0;
+    const primary: Judge = {
+      source: "jev",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (isCatalogRequest(request)) {
+          catalogThrown += 1;
+          throw new JevAdapterError("invalidRequest", "目録で落ちた", 422);
+        }
+        if (isConfirmCoverRequest(request)) {
+          confirmThrown += 1;
+          throw new JevAdapterError("invalidRequest", "確認で落ちた", 422);
+        }
+        const response = await base.judge(request);
+        return { ...response, answeredBy: "jev" };
+      },
+    };
+    const fallback = fakeLlmJudge({
+      ...catalogAnswers(),
+      ...coverAnswersFor([]),
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
+    });
+
+    const result = await runPlan(makePlanInput(recording.client, judgeWithFallback(primary, fallback), ANSWER_NONE));
+
+    expect(result.kind).toBe("confirmed");
+    expect(catalogThrown).toBeGreaterThan(0);
+    expect(confirmThrown).toBeGreaterThan(0);
+    expect(result.judgePrimaryFallbacks).toEqual([
+      { stage: "catalog", origin: "jev", kind: "invalidRequest", status: 422, count: catalogThrown },
+      { stage: "confirm", origin: "jev", kind: "invalidRequest", status: 422, count: confirmThrown },
+    ]);
+  });
+
+  it("確定できない走りにも行が出る", async () => {
+    const recording = recordingOfRequirementsAndSurface(SURFACE_ONE_UNWRITABLE_1049);
+    const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    const primary = throwingPrimary(
+      isCatalogRequest,
+      () => new JevAdapterError("invalidRequest", "要求が不正です", 422),
+      base,
+    );
+    const fallback = fakeLlmJudge({
+      ...catalogAnswers(),
+      ...coverAnswersFor([]),
+      // 再点検が根拠を取れない答えを返す → 未点検で確定できない
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice(SURFACE_RECHECK_NO_EVIDENCE, 0.9),
+    });
+
+    const result = await runPlan(
+      makePlanInput(recording.client, judgeWithFallback(primary.judge, fallback), ANSWER_NONE),
+    );
+
+    expect(result.kind).toBe("cannot-confirm");
+    expect(result.judgePrimaryFallbacks).toEqual([
+      { stage: "catalog", origin: "jev", kind: "invalidRequest", status: 422, count: primary.thrown() },
+    ]);
+  });
+
+  it("状態コードは出どころに応じて読み、整えられない値と分類できない例外は null にする", async () => {
+    const variants: readonly {
+      readonly name: string;
+      readonly makeError: () => Error;
+      readonly origin: string;
+      readonly kind: string;
+      readonly status: number | null;
+    }[] = [
+      { name: "Jev の通信", makeError: () => new JevAdapterError("network", "通信"), origin: "jev", kind: "network", status: null },
+      { name: "Jev の打ち切り", makeError: () => new JevAdapterError("timeout", "打ち切り"), origin: "jev", kind: "timeout", status: null },
+      { name: "Jev の形の誤り", makeError: () => new JevAdapterError("malformed", "形"), origin: "jev", kind: "malformed", status: null },
+      { name: "Jev の 0 の状態コード", makeError: () => new JevAdapterError("http", "HTTP", 0), origin: "jev", kind: "http", status: null },
+      { name: "Jev の整数でない状態コード", makeError: () => new JevAdapterError("http", "HTTP", 422.5), origin: "jev", kind: "http", status: null },
+      { name: "LLM の通信", makeError: () => new OpenAiAdapterError("network", "通信"), origin: "llm", kind: "network", status: null },
+      { name: "LLM の打ち切り", makeError: () => new OpenAiAdapterError("timeout", "打ち切り"), origin: "llm", kind: "timeout", status: null },
+      { name: "LLM の形の誤り", makeError: () => new OpenAiAdapterError("malformed", "形"), origin: "llm", kind: "malformed", status: null },
+      { name: "LLM の HTTP", makeError: () => new OpenAiAdapterError("http", "HTTP", 503), origin: "llm", kind: "http", status: 503 },
+      {
+        name: "数の status を持つ普通の Error",
+        makeError: () => Object.assign(new Error("分類できない"), { status: 422 }),
+        origin: "other",
+        kind: "other",
+        status: null,
+      },
+    ];
+    for (const variant of variants) {
+      const recording = recordingOfRequirementsAndSurface(SURFACE_OUTPUT_CLEAR);
+      const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+      const primary = throwingPrimary(isCatalogRequest, variant.makeError, base);
+      const fallback = fakeLlmJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+
+      const result = await runPlan(
+        makePlanInput(recording.client, judgeWithFallback(primary.judge, fallback), ANSWER_NONE),
+      );
+
+      expect(result.kind, variant.name).toBe("confirmed");
+      expect(result.judgePrimaryFallbacks, variant.name).toEqual([
+        { stage: "catalog", origin: variant.origin, kind: variant.kind, status: variant.status, count: 1 },
+      ]);
+    }
+  });
+
+  it("混み合い（429）が Jev の試行の上限 4 回続くと、unavailable・429・件数 1 の行と jev の実試行 4 になる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+    ]);
+    let calls = 0;
+    const client: LlmClient = {
+      async callStructured<T>(request: LlmStructuredRequest): Promise<LlmStructuredResponse<T>> {
+        calls += 1;
+        // 洗い出し（3 回目の生成）で止まる。目録の判定（Jev）のあと、後段へ進まない
+        if (calls >= 3) throw new OpenAiAdapterError("malformed", "形の誤り", undefined, undefined, "schema");
+        return recording.client.callStructured<T>(request);
+      },
+      callWithTools: (request: LlmToolRequest): Promise<LlmToolResponse> => recording.client.callWithTools(request),
+    };
+    let fetchCalls = 0;
+    const fetchImpl: JevFetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ error: "busy" }), {
+        status: 429,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const jev = createJevJudge({ apiKey: "k", fetch: fetchImpl, sleep: async () => {} });
+    const fallback = fakeLlmJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+
+    const result = await runPlan(makePlanInput(client, judgeWithFallback(jev, fallback), ANSWER_NONE));
+
+    expect(DEFAULT_JEV_MAX_ATTEMPTS).toBe(4);
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.failure?.stage).toBe("surface");
+    expect(result.failure?.kind).toBe("malformed");
+    expect(fetchCalls).toBe(DEFAULT_JEV_MAX_ATTEMPTS);
+    expect(result.judgePrimaryFallbacks).toEqual([
+      { stage: "catalog", origin: "jev", kind: "unavailable", status: 429, count: 1 },
+    ]);
+    expect(result.judgeAttemptsByAdapter?.jev).toBe(DEFAULT_JEV_MAX_ATTEMPTS);
+  });
+
+  it("形の誤りの印を返すと、要件の一覧の段の記録に種類と数が出る。印の無い形の誤りは other", async () => {
+    const zero = { "no-body": 0, "not-json": 0, envelope: 0, "wrong-stage": 0, schema: 0, other: 0 };
+    for (const mark of ["schema", undefined] as const) {
+      const client: LlmClient = {
+        async callStructured<T>(): Promise<LlmStructuredResponse<T>> {
+          throw new OpenAiAdapterError("malformed", "形の誤り", undefined, undefined, mark);
+        },
+        async callWithTools(): Promise<LlmToolResponse> {
+          throw new Error("道具の呼び出しは使わない");
+        },
+      };
+      const result = await runPlan(makePlanInput(client, createFakeJudge({}), ANSWER_NONE));
+
+      expect(result.kind).toBe("stopped");
+      if (result.kind !== "stopped") continue;
+      expect(result.failure?.stage).toBe("requirements");
+      expect(result.failure?.kind).toBe("malformed");
+      const requirements = result.stages.find((stage) => stage.stage === "requirements");
+      expect(requirements?.attempts.malformed).toEqual({
+        ...zero,
+        ...(mark === undefined ? { other: 1 } : { schema: 1 }),
+      });
+    }
+  });
+
+  it("切り替えも読めない応答も無い走りは、要求の列・結果・記録・CLI の書き出しが f301d10 とバイト列で同じで、新しい欄の名前が出ない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const innerJudge = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    const calls: { kind: "llm" | "judge"; request: unknown }[] = [];
+    const innerClient = recording.client;
+    const client: LlmClient = {
+      async callStructured<T>(request: LlmStructuredRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callStructured<T>(request);
+      },
+      async callWithTools(request: LlmToolRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callWithTools(request);
+      },
+    };
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        calls.push({ kind: "judge", request });
+        return innerJudge.judge(request);
+      },
+    };
+
+    const result = await runPlan(makePlanInput(client, judge, ANSWER_NONE));
+
+    expect(result.kind).toBe("confirmed");
+    // 新しい欄は 0 件なので名前も出ない（結果）
+    expect(result).not.toHaveProperty("judgePrimaryFallbacks");
+    expect(result).not.toHaveProperty("judgeAttemptsByAdapter");
+    expect(JSON.stringify(result)).not.toContain("judgePrimaryFallbacks");
+    expect(JSON.stringify(result)).not.toContain("judgeAttemptsByAdapter");
+    // 段の attempts にも malformed の欄が無い
+    for (const stage of result.stages) expect(stage.attempts).not.toHaveProperty("malformed");
+    const record = buildPlanCliRecord({
+      result,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(record).not.toHaveProperty("judge_primary_fallbacks");
+    expect(record).not.toHaveProperty("judge_attempts_by_adapter");
+    expect(JSON.stringify(record)).not.toContain("judge_primary_fallbacks");
+    expect(JSON.stringify(record)).not.toContain("judge_attempts_by_adapter");
+    const planOnly = buildPlanOnlyResult({
+      result,
+      planSha256: result.kind === "confirmed" ? await planDigest(result.plan) : null,
+      sourceSha256: await sha256Hex(SOURCE_TEXT),
+      conditions: FINGERPRINT_1049_CONDITIONS,
+    });
+    const ordered = await Promise.all(
+      calls.map(async (call) => ({ kind: call.kind, sha: await sha256Hex(JSON.stringify([call.kind, call.request])) })),
+    );
+    // 指紋は f301d10 で採った値（Issue #1049）
+    expect(ordered.map((call) => call.kind)).toEqual(["llm", "llm", "judge", "llm", "judge"]);
+    expect(ordered.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
+      "63a82148a8cec9a15d15201f7012d806e753412d4aa109240cc6c35648c3abb1",
+    ]);
+    expect(await sha256Hex(JSON.stringify(result))).toBe(
+      "a4eaf485205ae0030d6e1c7c5d977049fe8c105ef0519fb7b74b69b8ec40f054",
+    );
+    expect(await sha256Hex(JSON.stringify(record))).toBe(
+      "3a483f92aa3384d303eb460644cbedbec8c8a6263b7d5940eeb78666f7f4f5cf",
+    );
+    expect(await sha256Hex(JSON.stringify(planOnly))).toBe(
+      "21ca83f46d3d6a9c3945e2415cb3cf81d5ac9378b48b29569231b1d39b833d15",
+    );
+  });
+
+  it("呼び出しの上限で止まった走りにも行が出て、生成の開始数と実試行の合計が 24 になる", async () => {
+    const claims = Array.from({ length: 4 }, (_value, index) => ({
+      id: `U-${index}`,
+      requirementId: index < 2 ? "R-1" : "R-2",
+      part: `部分 ${index}`,
+      constraintIds: ["記録"],
+      reason: `理由 ${index}`,
+      alternative: `代案 ${index}`,
+    }));
+    const questionOf = (issueId: string, id: string) => questionsFor(issueId, id).questions[0];
+    const recorded = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({
+        ambiguities: [
+          { id: "OI-a1", requirementId: "R-1", text: "曖昧 1", critical: true },
+          { id: "OI-a2", requirementId: "R-1", text: "曖昧 2", critical: true },
+          { id: "OI-a3", requirementId: "R-1", text: "曖昧 3", critical: true },
+        ],
+        unwritable: claims,
+      }),
+      // 1 往復目の問い（3 件）
+      structured({ questions: [questionOf("OI-a1", "Q-1"), questionOf("OI-a2", "Q-2"), questionOf("OI-a3", "Q-3")] }),
+      // 1 往復目の差分の洗い出し（申告 1 件。Plan は再点検 1 回で決めるので、判定の実試行が 1 増える）
+      structured({
+        ambiguities: [],
+        unwritable: [
+          { id: "U-diff", requirementId: "R:A:Q1-1", part: "差分の部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+        ],
+      }),
+      // 2 往復目の問い（残った 2 件）
+      structured({ questions: [questionOf("OI-a2", "Q-1"), questionOf("OI-a3", "Q-2")] }),
+      // 2 往復目の差分の洗い出し
+      structured(SURFACE_OUTPUT_CLEAR),
+      // 3 往復目の問い（残った 1 件）
+      structured({ questions: [questionOf("OI-a3", "Q-1")] }),
+    ]);
+    let jevCalls = 0;
+    const primary: Judge = {
+      source: "jev",
+      async judge(): Promise<JudgeResponse> {
+        jevCalls += 1;
+        throw new JevAdapterError("invalidRequest", "要求が不正です", 422);
+      },
+    };
+    const fallback: Judge = {
+      source: "llm",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        const answers: Record<string, JudgeAnswer> = {};
+        for (const [name, question] of Object.entries(request.questions)) {
+          if (name.startsWith("plan-triage:")) answers[name] = choice("vocabulary-hole", 0.9);
+          else if (name.startsWith("plan-support:")) answers[name] = choice("supports", 0.95);
+          else if (name.startsWith("plan-recheck-kind:")) answers[name] = choice("vocabulary-hole", 0.9);
+          else if (name.startsWith("plan-recheck-evidence:")) answers[name] = choice("記録", 0.9);
+          else if (name.startsWith(`${freeTextQuestionName("")}`)) answers[name] = choice("new-requirement", 0.9);
+          else if (question.kind === "noul") answers[name] = noul(1);
+          else if (question.kind === "choice") answers[name] = choice("c1", 0.9);
+        }
+        return { answers, inputTokens: 0, model: "fake-llm", answeredBy: "llm" };
+      },
+    };
+    // 毎回、提示された最初の問いだけに自由入力で答える（残りの事項を開いたままにする）
+    const responder: PlanResponder = {
+      async answer(request) {
+        const question = request.questions[0];
+        return {
+          kind: "answers",
+          answers: [
+            { id: "A-1", questionId: question?.id ?? "", revision: question?.revision ?? 1, freeText: "全員で数える" },
+          ],
+        };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+
+    const result = await runPlan(makePlanInput(recorded.client, judgeWithFallback(primary, fallback), responder));
+
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.reason).toBe("call-limit");
+    expect(jevCalls).toBeGreaterThan(0);
+    expect(result.judgePrimaryFallbacks?.length).toBeGreaterThan(0);
+    expect(result.judgeAttemptsByAdapter).toBeDefined();
+    // 段の開始（と予算・timeout の未着手）と判定の実試行の合計が、上限の 24 に等しい
+    const generation = result.stages.reduce(
+      (total, stage) =>
+        total +
+        stage.attempts.started +
+        stage.attempts.not_started.budget +
+        stage.attempts.not_started.timeout,
+      0,
+    );
+    const judge = Object.values(result.judgeAttemptsByAdapter ?? {}).reduce((total, value) => total + value, 0);
+    expect(generation + judge).toBe(AGENT_LIMITS.callCount);
+  });
+});
+
+// ── Issue #1050：Plan は申告の点検の仕分けと裏付けを飛ばし、独立の再点検 1 回で決める ──────────
+
+describe("Plan は申告の点検の仕分けと裏付けを飛ばし、独立の再点検 1 回で決める（Issue #1050）", () => {
+  /** 初回の洗い出しの申告 1 件（制約 ID は文書に実在する） */
+  const CLAIM_ON_R1 = {
+    ambiguities: [],
+    unwritable: [
+      { id: "U-0", requirementId: "R-1", part: "部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+    ],
+  };
+  /** 差分の洗い出しの申告 1 件（差分の要件に由来する） */
+  const CLAIM_ON_ANSWER = {
+    ambiguities: [],
+    unwritable: [
+      { id: "U-0", requirementId: "R:A:Q1-1", part: "差分の部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+    ],
+  };
+
+  /**
+   * 主（偽の Jev）と落とし先（偽の LLM）を合成した口。**申告の点検の要求に限って**、主は adapter の
+   * 誤り（422）を投げ、落とし先は確信度なしで答える。申告の点検の要求の実試行を口ごとに数える。
+   */
+  function compositeForClaimCheck() {
+    const base = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswersFor(["A:Q1-1"]),
+    });
+    const thrownPrimary = throwingPrimary(
+      isClaimCheckRequest,
+      () => new JevAdapterError("invalidRequest", "申告の点検で落ちた", 422),
+      base,
+    );
+    let primaryClaimAttempts = 0;
+    const primary: Judge = {
+      source: "jev",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (isClaimCheckRequest(request)) primaryClaimAttempts += 1;
+        return thrownPrimary.judge.judge(request);
+      },
+    };
+    const fallbackInner = fakeLlmJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswersFor(["A:Q1-1"]),
+      // 確信度なしで答える（仕分けも再点検も）
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole"),
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole"),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録"),
+    });
+    let fallbackClaimAttempts = 0;
+    const fallback: Judge = {
+      source: "llm",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (isClaimCheckRequest(request)) fallbackClaimAttempts += 1;
+        return fallbackInner.judge(request);
+      },
+    };
+    return {
+      judge: judgeWithFallback(primary, fallback),
+      primaryClaimAttempts: () => primaryClaimAttempts,
+      fallbackClaimAttempts: () => fallbackClaimAttempts,
+      claimAttempts: () => primaryClaimAttempts + fallbackClaimAttempts,
+    };
+  }
+
+  it("初回の点検は再点検 1 回だけで、主の Jev は呼ばれず、切り替えの行も 0 行", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(CLAIM_ON_R1),
+    ]);
+    const composite = compositeForClaimCheck();
+
+    const result = await runPlan(makePlanInput(recording.client, composite.judge, ANSWER_NONE));
+
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    expect(result.plan.accepted_unwritable).toHaveLength(1);
+    // 申告のある点検 1 回の実試行は 1（再点検の 1 回だけ）。主の Jev は呼ばれない
+    expect(composite.claimAttempts()).toBe(1);
+    expect(composite.primaryClaimAttempts()).toBe(0);
+    expect(composite.fallbackClaimAttempts()).toBe(1);
+    // 主が落ちて切り替わった行は 0 行（surface-check の切り替えの行も出ない）
+    expect(result.judgePrimaryFallbacks ?? []).toEqual([]);
+  });
+
+  it("差分の点検も再点検 1 回だけで、主の Jev は呼ばれず、切り替えの行も 0 行", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "曖昧", critical: true }], unwritable: [] }),
+      structured(questionsFor("OI-1")),
+      structured(CLAIM_ON_ANSWER),
+    ]);
+    const composite = compositeForClaimCheck();
+
+    const result = await runPlan(makePlanInput(recording.client, composite.judge, ANSWER_FIRST));
+
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    expect(result.plan.accepted_unwritable).toHaveLength(1);
+    // 差分の点検 1 回の実試行は 1（再点検の 1 回だけ）。主の Jev は呼ばれない
+    expect(composite.claimAttempts()).toBe(1);
+    expect(composite.primaryClaimAttempts()).toBe(0);
+    expect(composite.fallbackClaimAttempts()).toBe(1);
+    expect(result.judgePrimaryFallbacks ?? []).toEqual([]);
+  });
+
+  it("残りの呼び出しが 1 のときは再点検の口が 1 回呼ばれ、その後段 surface-check が call-limit で止まる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(CLAIM_ON_R1),
+    ]);
+    const judge = createFakeJudge(catalogAnswers());
+    const recheckInner = createFakeJudge({
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
+    });
+    let recheckCalls = 0;
+    const recheckJudge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        recheckCalls += 1;
+        return recheckInner.judge(request);
+      },
+    };
+
+    const result = await runPlan(
+      makePlanInput(recording.client, judge, ANSWER_NONE, {
+        limits: { ...AGENT_LIMITS, callCount: 5 },
+        recheckJudge,
+      }),
+    );
+
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.reason).toBe("call-limit");
+    expect(result.failure?.stage).toBe("surface-check");
+    expect(result.failure?.kind).toBe("call-limit");
+    // 残りの 1 回を再点検が使い、その後の門で止まる
+    expect(recheckCalls).toBe(1);
+    // 往復の記録の申告の点検には再点検の判定の行が残り、完了の印は偽
+    expect(result.surfaceCheck.completed).toBe(false);
+    expect(result.surfaceCheck.judgments.map((judgment) => judgment.questionId)).toEqual([
+      "plan-recheck-kind:0",
+      "plan-recheck-evidence:0",
+    ]);
+    expect(result.surfaceCheck.accepted).toBe(1);
+  });
+});
+
+// ── Issue #1051：祖先で既定が閉じた観点を、答えの要件の上で聞き直さず既定で閉じる ────────────
+describe("祖先で既定が閉じた観点を、答えの要件の上で聞き直さず既定で閉じる（Issue #1051）", () => {
+  const ROOT_AGGREGATION = "OI:catalog:R-1:aggregation";
+  const CHILD_ISSUE = "OI-child";
+  const PERIOD_DEFAULT = "D:default:OI:catalog:R-1:period";
+  const INCLUDE_ZERO_DEFAULT = "D:default:OI:catalog:R-1:include-zero";
+
+  /** 答える役（質問にすべて推奨を答えて確定へ進む）。聞いた問いの束を全部控える */
+  function captureResponder(asked: PlanAnswerRequest[]): PlanResponder {
+    return {
+      async answer(request) {
+        asked.push(request);
+        return { kind: "answers", answers: request.questions.map((question) => answerTo(question)) };
+      },
+      async confirm() {
+        return "build";
+      },
+    };
+  }
+
+  /**
+   * 1 往復の走り：R-1 の aggregation に答えて子 R:A:Q1-1 を作り、その差分の洗い出しが 1 件を返す。
+   * 返った事項が閉じれば、そのまま確認へ進む。
+   */
+  async function runOneRound(input: {
+    readonly row: Record<string, unknown>;
+    readonly initialUnspecified: readonly string[];
+    readonly targetAnswers?: Record<string, JudgeAnswer>;
+  }) {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_AGGREGATION)),
+      structured({ ambiguities: [input.row], unwritable: [] }),
+    ]);
+    const targetAnswers = input.targetAnswers ?? {};
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": input.initialUnspecified }, ["R-1", "R-2"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      ...targetAnswers,
+      ...coverAnswers("A:Q1-1"),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const result = await runPlan(makePlanInput(recording.client, judge, captureResponder(asked)));
+    return { result, asked, recording };
+  }
+
+  /**
+   * 1 往復 + 子の事項を聞く走り：差分の洗い出しの 1 件が閉じないなら、次の往復でその事項を聞き、
+   * 答えて R:A:Q2-1 を作り、差分の洗い出しが空で確定する。
+   */
+  async function runChildAsked(input: {
+    readonly row: Record<string, unknown>;
+    readonly initialUnspecified: readonly string[];
+    readonly targetAnswers?: Record<string, JudgeAnswer>;
+  }) {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_AGGREGATION)),
+      structured({ ambiguities: [input.row], unwritable: [] }),
+      structured(questionsFor(CHILD_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const targetAnswers = input.targetAnswers ?? {};
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": input.initialUnspecified }, ["R-1", "R-2"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      ...targetAnswers,
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const result = await runPlan(makePlanInput(recording.client, judge, captureResponder(asked)));
+    return { result, asked, recording };
+  }
+
+  it("最初の要件の期間が既定で閉じ、子の要件で同じ観点が new・重大で挙がると、1 往復で確定し、根拠は最初の要件の既定の決定（記録・確認の検査も通る）", async () => {
+    const { result, asked } = await runOneRound({
+      row: {
+        id: CHILD_ISSUE,
+        requirementId: "R:A:Q1-1",
+        text: "子の期間の問い",
+        critical: true,
+        relation: "new",
+        answerId: null,
+        facetId: "period",
+      },
+      initialUnspecified: ["aggregation", "period"],
+      targetAnswers: { [catalogAppliesQuestionName("R:A:Q1-1", "period")]: noul(0) },
+    });
+
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 子の事項は聞かずに閉じ、1 往復（R-1 の aggregation だけ）で確定した
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.questions.map((question) => question.openIssueId)).toEqual([ROOT_AGGREGATION]);
+    expect(result.plan.open_issues.some((issue) => issue.id === CHILD_ISSUE)).toBe(true);
+    expect(result.plan.open_issues.find((issue) => issue.id === CHILD_ISSUE)?.status).toBe("resolved");
+    // 根拠は最初の要件の既定の決定（既にある決定。新しい決定も値も作らない）
+    expect(result.closedByDefault).toEqual([
+      { issueId: "OI:catalog:R-1:period", facetId: "period", value: "期間の条件を足さない" },
+    ]);
+    expect(result.closedByRootDefault).toEqual([
+      {
+        issueId: CHILD_ISSUE,
+        facetId: "period",
+        defaultRequirementId: "R-1",
+        decisionId: PERIOD_DEFAULT,
+        critical: true,
+      },
+    ]);
+    const rootDecision = result.plan.decisions.find((decision) => decision.id === PERIOD_DEFAULT);
+    expect(rootDecision).toBeDefined();
+    expect(result.plan.decisions.some((decision) => decision.id === `D:default:${CHILD_ISSUE}`)).toBe(false);
+    expect(result.plan.open_issues.find((issue) => issue.id === CHILD_ISSUE)?.resolution).toEqual({
+      decision_id: PERIOD_DEFAULT,
+      reason: rootDecision?.reason,
+    });
+    // 閉じた走りの仕様が、確認の検査と仕様の検査を通る
+    expect(await checkConfirmedPlan(result.plan)).toEqual([]);
+    expect(await isConfirmationValid(result.plan)).toBe(true);
+    expect(result.plan.confirmation.sha256).toBe(await planDigest(result.plan));
+    // 事項の流れ：閉じた行は inherited_resolved に数え、収支が合う
+    const flow = result.issueFlow.find((row) => row.revision === 2);
+    expect(flow).toBeDefined();
+    expect(flow?.inheritedResolved).toBe(1);
+    expect(flow?.opened.total).toBe(0);
+    expect(flow?.closed.total).toBe(1);
+    expect(flow!.startOpen + flow!.opened.total - flow!.closed.total).toBe(
+      flow!.endOpen.critical + flow!.endOpen.nonCritical,
+    );
+    // 差分点検の開いた数からも引く（洗い出しの 1 件が閉じたので 0）
+    expect(result.diffReviews[0]?.openIssues).toBe(0);
+    expect(result.diffReviews[0]?.inherit.openBySource.find((entry) => entry.source === "surface")?.count).toBe(0);
+    // 記録（CLI）：閉じたときだけ欄が出て、欄の順は closed_by_ancestor の直後
+    const record = buildPlanCliRecord({
+      result,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(record.closed_by_root_default).toEqual([
+      {
+        issue_id: CHILD_ISSUE,
+        facet_id: "period",
+        default_requirement_id: "R-1",
+        decision_id: PERIOD_DEFAULT,
+        critical: true,
+      },
+    ]);
+    expect(record.closed_by_default).toEqual([
+      { issue_id: "OI:catalog:R-1:period", facet_id: "period", value: "期間の条件を足さない" },
+    ]);
+    const recordFlow = record.issue_flow.find((row) => row.revision === 2);
+    expect(recordFlow?.inherited_resolved).toBe(1);
+    expect(recordFlow!.start_open + recordFlow!.opened.total - recordFlow!.closed.total).toBe(
+      recordFlow!.end_open.critical + recordFlow!.end_open.non_critical,
+    );
+    expect(record.diff_reviews[0]?.open_issues).toBe(0);
+    expect(
+      record.diff_reviews[0]?.inherit.open_by_source.find((entry) => entry.source === "surface")?.count,
+    ).toBe(0);
+  });
+
+  it("0 件の観点で、間に「当てはまらない」の答えの要件が 1 つあっても、同じく既定で閉じる", async () => {
+    const middleIssue = "OI-mid-zero";
+    const childIssue = "OI-child-zero";
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_AGGREGATION)),
+      structured({
+        ambiguities: [
+          {
+            id: middleIssue,
+            requirementId: "R:A:Q1-1",
+            text: "間の答えの要件の問い",
+            critical: true,
+            relation: "new",
+            answerId: null,
+            facetId: null,
+          },
+        ],
+        unwritable: [],
+      }),
+      structured(questionsFor(middleIssue)),
+      structured({
+        ambiguities: [
+          {
+            id: childIssue,
+            requirementId: "R:A:Q2-1",
+            text: "0 件の問い",
+            critical: true,
+            relation: "new",
+            answerId: null,
+            facetId: "include-zero",
+          },
+        ],
+        unwritable: [],
+      }),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["aggregation", "include-zero"] }, ["R-1", "R-2"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      [catalogAppliesQuestionName("R:A:Q1-1", "include-zero")]: noul(0),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      [catalogAppliesQuestionName("R:A:Q2-1", "include-zero")]: noul(0),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const result = await runPlan(makePlanInput(recording.client, judge, captureResponder(asked)));
+
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    expect(asked.flatMap((request) => request.questions.map((question) => question.openIssueId))).not.toContain(
+      childIssue,
+    );
+    // 間の答えの要件 R:A:Q1-1 の include-zero は「当てはまらない」で、その上で根 R-1 の既定で閉じる
+    expect(
+      result.catalogTrace?.catalog.find((row) => row.requirementId === "R:A:Q1-1" && row.facetId === "include-zero")
+        ?.status,
+    ).toBe("当てはまらない");
+    expect(result.closedByRootDefault).toEqual([
+      {
+        issueId: childIssue,
+        facetId: "include-zero",
+        defaultRequirementId: "R-1",
+        decisionId: INCLUDE_ZERO_DEFAULT,
+        critical: true,
+      },
+    ]);
+    const rootDecision = result.plan.decisions.find((decision) => decision.id === INCLUDE_ZERO_DEFAULT);
+    expect(result.plan.open_issues.find((issue) => issue.id === childIssue)?.resolution).toEqual({
+      decision_id: INCLUDE_ZERO_DEFAULT,
+      reason: rootDecision?.reason,
+    });
+    expect(await checkConfirmedPlan(result.plan)).toEqual([]);
+  });
+
+  it("contradicts-answer・unclear・null・数え方/数える状態/直せる人の観点では、今までどおり問いになる", async () => {
+    const cases: readonly { readonly label: string; readonly row: Record<string, unknown>; readonly initial: readonly string[] }[] = [
+      {
+        label: "contradicts-answer",
+        row: {
+          id: CHILD_ISSUE,
+          requirementId: "R:A:Q1-1",
+          text: "食い違う問い",
+          critical: true,
+          relation: "contradicts-answer",
+          answerId: "A:Q1-1",
+          facetId: "period",
+        },
+        initial: ["aggregation", "period"],
+      },
+      {
+        label: "unclear",
+        row: {
+          id: CHILD_ISSUE,
+          requirementId: "R:A:Q1-1",
+          text: "決められない問い",
+          critical: true,
+          relation: "unclear",
+          answerId: null,
+          facetId: "period",
+        },
+        initial: ["aggregation", "period"],
+      },
+      {
+        label: "facetId null",
+        row: {
+          id: CHILD_ISSUE,
+          requirementId: "R:A:Q1-1",
+          text: "観点の無い問い",
+          critical: true,
+          relation: "new",
+          answerId: null,
+          facetId: null,
+        },
+        initial: ["aggregation", "period"],
+      },
+      {
+        label: "数え方の観点",
+        row: {
+          id: CHILD_ISSUE,
+          requirementId: "R:A:Q1-1",
+          text: "数え方の問い",
+          critical: true,
+          relation: "new",
+          answerId: null,
+          facetId: "aggregation",
+        },
+        initial: ["aggregation"],
+      },
+      {
+        label: "数える状態の観点",
+        row: {
+          id: CHILD_ISSUE,
+          requirementId: "R:A:Q1-1",
+          text: "数える状態の問い",
+          critical: true,
+          relation: "new",
+          answerId: null,
+          facetId: "counted-state",
+        },
+        initial: ["aggregation"],
+      },
+      {
+        label: "直せる人の観点",
+        row: {
+          id: CHILD_ISSUE,
+          requirementId: "R:A:Q1-1",
+          text: "直せる人の問い",
+          critical: true,
+          relation: "new",
+          answerId: null,
+          facetId: "editable-by",
+        },
+        initial: ["aggregation"],
+      },
+    ];
+    for (const testCase of cases) {
+      const { result, asked } = await runChildAsked({
+        row: testCase.row,
+        initialUnspecified: testCase.initial,
+        targetAnswers: {
+          [catalogAppliesQuestionName("R:A:Q1-1", "period")]: noul(0),
+          [catalogAppliesQuestionName("R:A:Q1-1", "include-zero")]: noul(0),
+        },
+      });
+      expect(result.kind, testCase.label).toBe("confirmed");
+      // 閉じずに次の往復で問いに出る
+      const second = asked[1];
+      expect(
+        second?.questions.some((question) => question.openIssueId === CHILD_ISSUE),
+        testCase.label,
+      ).toBe(true);
+      expect(result.closedByRootDefault, testCase.label).toBeUndefined();
+      const record = buildPlanCliRecord({
+        result,
+        transcript: createPlanTranscript(),
+        budgetUsd: 10,
+        planId: "plan-1",
+      });
+      expect(record, testCase.label).not.toHaveProperty("closed_by_root_default");
+    }
+  });
+
+  it("前の往復で利用者がその観点に答えていれば、閉じない", async () => {
+    const firstIssue = "OI-period-1";
+    const secondIssue = "OI-period-2";
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_AGGREGATION)),
+      structured({
+        ambiguities: [
+          {
+            id: firstIssue,
+            requirementId: "R:A:Q1-1",
+            text: "1 つ目の期間の問い",
+            critical: true,
+            relation: "new",
+            answerId: null,
+            facetId: "period",
+          },
+        ],
+        unwritable: [],
+      }),
+      structured(questionsFor(firstIssue)),
+      structured({
+        ambiguities: [
+          {
+            id: secondIssue,
+            requirementId: "R:A:Q2-1",
+            text: "2 つ目の期間の問い",
+            critical: true,
+            relation: "new",
+            answerId: null,
+            facetId: "period",
+          },
+        ],
+        unwritable: [],
+      }),
+      structured(questionsFor(secondIssue)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["aggregation", "period"] }, ["R-1", "R-2"]),
+      // R:A:Q1-1 では period が「決まっている」なので、1 つ目の問いは閉じずに残る
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      // R:A:Q2-1 では period を「当てはまらない」にする（祖先の答えの行で止まることを見る）
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      [catalogAppliesQuestionName("R:A:Q2-1", "period")]: noul(0),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const result = await runPlan(makePlanInput(recording.client, judge, captureResponder(asked)));
+
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    const askedIds = asked.flatMap((request) => request.questions.map((question) => question.openIssueId));
+    expect(askedIds).toContain(firstIssue);
+    expect(askedIds).toContain(secondIssue);
+    expect(result.closedByRootDefault).toBeUndefined();
+    // 1 つ目の問いは A:Q2-1、2 つ目は A:Q3-1 で閉じている（答えの行として残る）
+    expect(result.plan.open_issues.find((issue) => issue.id === firstIssue)?.resolution).toEqual({
+      answer_id: "A:Q2-1",
+    });
+    expect(result.plan.open_issues.find((issue) => issue.id === secondIssue)?.resolution).toEqual({
+      answer_id: "A:Q3-1",
+    });
+  });
+
+  it("初回の洗い出しの行（観点なし）に利用者が答え、その答えの要件の上で同じ観点が same-as-answer で挙がると、閉じずに問いになる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(questionsFor("OI-extra")),
+      structured({
+        ambiguities: [
+          {
+            id: CHILD_ISSUE,
+            requirementId: "R:A:Q1-1",
+            text: "同じ観点の問い",
+            critical: true,
+            relation: "same-as-answer",
+            answerId: "A:Q1-1",
+            facetId: "period",
+          },
+        ],
+        unwritable: [],
+      }),
+      structured(questionsFor(CHILD_ISSUE)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["period"] }, ["R-1", "R-2"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      [catalogAppliesQuestionName("R:A:Q1-1", "period")]: noul(0),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const result = await runPlan(makePlanInput(recording.client, judge, captureResponder(asked)));
+
+    expect(result.kind).toBe("confirmed");
+    const second = asked[1];
+    expect(second?.questions.some((question) => question.openIssueId === CHILD_ISSUE)).toBe(true);
+    expect(result.closedByRootDefault).toBeUndefined();
+    // 根 R-1 の既定の行はあるが、初回の洗い出しの行（観点なし）を閉じた答えなので閉じない
+    expect(result.closedByDefault).toEqual([
+      { issueId: "OI:catalog:R-1:period", facetId: "period", value: "期間の条件を足さない" },
+    ]);
+  });
+
+  it("対象の要件の判定が「決まっている」なら、閉じずに問いになる", async () => {
+    const { result, asked } = await runChildAsked({
+      row: {
+        id: CHILD_ISSUE,
+        requirementId: "R:A:Q1-1",
+        text: "判定が決まっている問い",
+        critical: true,
+        relation: "new",
+        answerId: null,
+        facetId: "period",
+      },
+      initialUnspecified: ["aggregation", "period"],
+    });
+    expect(result.kind).toBe("confirmed");
+    expect(asked[1]?.questions.some((question) => question.openIssueId === CHILD_ISSUE)).toBe(true);
+    expect(result.closedByRootDefault).toBeUndefined();
+    expect(
+      result.catalogTrace?.catalog.find(
+        (row) => row.requirementId === "R:A:Q1-1" && row.facetId === "period",
+      )?.status,
+    ).toBe("決まっている");
+  });
+
+  it("洗い出しの行が重大でないときも、条件に合わなければ、既定で閉じずに今までどおり問いになる", async () => {
+    const { result, asked } = await runChildAsked({
+      row: {
+        id: CHILD_ISSUE,
+        requirementId: "R:A:Q1-1",
+        text: "重大でない問い",
+        critical: false,
+        relation: "unclear",
+        answerId: null,
+        facetId: "period",
+      },
+      initialUnspecified: ["aggregation", "period"],
+      targetAnswers: { [catalogAppliesQuestionName("R:A:Q1-1", "period")]: noul(0) },
+    });
+    expect(result.kind).toBe("confirmed");
+    expect(asked[1]?.questions.some((question) => question.openIssueId === CHILD_ISSUE)).toBe(true);
+    expect(result.closedByRootDefault).toBeUndefined();
+    // 答える役の文脈に、洗い出しの行の観点を載せない（`catalogIssueFacets` は目録の行だけ）
+    const second = asked[1];
+    const childIndex = second?.questions.findIndex((question) => question.openIssueId === CHILD_ISSUE) ?? -1;
+    const childContext = childIndex >= 0 ? second?.issues[childIndex]?.main : undefined;
+    expect(childContext?.facetId).toBeNull();
+    expect(childContext?.requirement?.id).toBe("R:A:Q1-1");
+    // 差分点検の入力の写しの事項索引にも載せない
+    expect(result.diffInputTrace?.[1]?.issues.find((row) => row.issueId === CHILD_ISSUE)?.facetId).toBeNull();
+  });
+
+  it("対象の要件そのものに同じ観点の目録の行（仮の既定）があれば、既定で閉じずに問いになる", async () => {
+    const middleIssue = "OI-mid";
+    const childIssue = "OI-child";
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_AGGREGATION)),
+      structured({
+        ambiguities: [
+          {
+            id: middleIssue,
+            requirementId: "R:A:Q1-1",
+            text: "間の問い",
+            critical: true,
+            relation: "contradicts-answer",
+            answerId: "A:Q1-1",
+            facetId: null,
+          },
+        ],
+        unwritable: [],
+      }),
+      structured(questionsFor(middleIssue)),
+      structured({
+        ambiguities: [
+          {
+            id: childIssue,
+            requirementId: "R:A:Q2-1",
+            text: "対象の要件に目録の行がある問い",
+            critical: true,
+            relation: "new",
+            answerId: null,
+            facetId: "period",
+          },
+        ],
+        unwritable: [],
+      }),
+      structured(questionsFor(childIssue)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["aggregation", "period"] }, ["R-1", "R-2"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      [catalogAppliesQuestionName("R:A:Q1-1", "period")]: noul(0),
+      // 対象の要件 R:A:Q2-1 の目録が period を開く（仮の既定の行を持つ）
+      ...catalogUnspecifiedFor({ "R:A:Q2-1": ["period"] }, ["R:A:Q2-1"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const result = await runPlan(makePlanInput(recording.client, judge, captureResponder(asked)));
+
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    expect(asked).toHaveLength(3);
+    const askedIds = asked.flatMap((request) => request.questions.map((question) => question.openIssueId));
+    expect(askedIds).toContain(middleIssue);
+    expect(askedIds).toContain(childIssue);
+    // 根 R-1 の既定の行はあるが、対象の要件 R:A:Q2-1 に同じ観点の目録の行があるので閉じない
+    expect(result.closedByRootDefault).toBeUndefined();
+    expect(result.closedByDefault).toEqual([
+      { issueId: "OI:catalog:R-1:period", facetId: "period", value: "期間の条件を足さない" },
+      { issueId: "OI:catalog:R:A:Q2-1:period", facetId: "period", value: "期間の条件を足さない" },
+    ]);
+    expect(result.plan.open_issues.find((issue) => issue.id === childIssue)?.resolution).toEqual({
+      answer_id: "A:Q3-1",
+    });
+  });
+
+  it("3 往復目の後に開いた事項がこの型だけなら、上限で止まらず確定する", async () => {
+    const firstIssue = "OI-mid-1";
+    const secondIssue = "OI-mid-2";
+    const finalIssue = "OI-child-3";
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_AGGREGATION)),
+      structured({
+        ambiguities: [
+          {
+            id: firstIssue,
+            requirementId: "R:A:Q1-1",
+            text: "1 往復目の問い",
+            critical: true,
+            relation: "new",
+            answerId: null,
+            facetId: null,
+          },
+        ],
+        unwritable: [],
+      }),
+      structured(questionsFor(firstIssue)),
+      structured({
+        ambiguities: [
+          {
+            id: secondIssue,
+            requirementId: "R:A:Q2-1",
+            text: "2 往復目の問い",
+            critical: true,
+            relation: "new",
+            answerId: null,
+            facetId: null,
+          },
+        ],
+        unwritable: [],
+      }),
+      structured(questionsFor(secondIssue)),
+      structured({
+        ambiguities: [
+          {
+            id: finalIssue,
+            requirementId: "R:A:Q3-1",
+            text: "3 往復目のあとの問い",
+            critical: true,
+            relation: "new",
+            answerId: null,
+            facetId: "period",
+          },
+        ],
+        unwritable: [],
+      }),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["aggregation", "period"] }, ["R-1", "R-2"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      [catalogAppliesQuestionName("R:A:Q1-1", "period")]: noul(0),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      [catalogAppliesQuestionName("R:A:Q2-1", "period")]: noul(0),
+      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
+      [catalogAppliesQuestionName("R:A:Q3-1", "period")]: noul(0),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+    });
+    const asked: PlanAnswerRequest[] = [];
+    const result = await runPlan(makePlanInput(recording.client, judge, captureResponder(asked)));
+
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 3 往復（上限ちょうど）で、4 往復目を開かずに確定した
+    expect(asked).toHaveLength(3);
+    expect(asked.flatMap((request) => request.questions.map((question) => question.openIssueId))).not.toContain(
+      finalIssue,
+    );
+    expect(result.closedByRootDefault).toEqual([
+      {
+        issueId: finalIssue,
+        facetId: "period",
+        defaultRequirementId: "R-1",
+        decisionId: PERIOD_DEFAULT,
+        critical: true,
+      },
+    ]);
+    expect(result.diffReviews).toHaveLength(3);
+    expect(result.diffReviews[2]?.openIssues).toBe(0);
+    expect(await checkConfirmedPlan(result.plan)).toEqual([]);
+  });
+
+  it("差分の洗い出しを呼ばない走りは、要求の列・結果・記録が bdb2c87 とバイト列で同じ", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const innerJudge = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    const calls: { kind: "llm" | "judge"; request: unknown }[] = [];
+    const innerClient = recording.client;
+    const client: LlmClient = {
+      async callStructured<T>(request: LlmStructuredRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callStructured<T>(request);
+      },
+      async callWithTools(request: LlmToolRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callWithTools(request);
+      },
+    };
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        calls.push({ kind: "judge", request });
+        return innerJudge.judge(request);
+      },
+    };
+    const result = await runPlan(makePlanInput(client, judge, ANSWER_NONE));
+    expect(result.kind).toBe("confirmed");
+    // 差分の洗い出しを 1 度も呼ばない
+    expect(
+      calls.some(
+        (call) =>
+          call.kind === "llm" &&
+          (call.request as LlmStructuredRequest).schemaName === SURFACE_DIFF_SCHEMA_NAME,
+      ),
+    ).toBe(false);
+    const ordered = await Promise.all(
+      calls.map(async (call) => ({ kind: call.kind, sha: await sha256Hex(JSON.stringify([call.kind, call.request])) })),
+    );
+    const record = buildPlanCliRecord({
+      result,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(ordered.map((call) => call.kind)).toEqual(["llm", "llm", "judge", "llm", "judge"]);
+    // bdb2c87 の製品コードで同じ台本から採った実測（Issue #1051）
+    expect(ordered.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
+      "63a82148a8cec9a15d15201f7012d806e753412d4aa109240cc6c35648c3abb1",
+    ]);
+    expect(await sha256Hex(JSON.stringify(result))).toBe("a4eaf485205ae0030d6e1c7c5d977049fe8c105ef0519fb7b74b69b8ec40f054");
+    expect(await sha256Hex(JSON.stringify(record))).toBe("3a483f92aa3384d303eb460644cbedbec8c8a6263b7d5940eeb78666f7f4f5cf");
+  });
+
+  it("差分の洗い出しを呼ぶが規則が働かない走りは、要求の schema と洗い出しの行の trace の facet_id だけが bdb2c87 と変わる", async () => {
+    const askedIssue = "OI-child";
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+      structured(questionsFor(ROOT_AGGREGATION)),
+      structured({
+        ambiguities: [
+          {
+            id: askedIssue,
+            requirementId: "R:A:Q1-1",
+            text: "規則が働かない問い",
+            critical: true,
+            relation: "contradicts-answer",
+            answerId: "A:Q1-1",
+            facetId: "period",
+          },
+        ],
+        unwritable: [],
+      }),
+      structured(questionsFor(askedIssue)),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const innerJudge = createFakeJudge({
+      ...catalogUnspecifiedFor({ "R-1": ["aggregation", "period"] }, ["R-1", "R-2"]),
+      ...catalogUnspecifiedFor({}, ["R:A:Q1-1"]),
+      [catalogAppliesQuestionName("R:A:Q1-1", "period")]: noul(0),
+      ...catalogUnspecifiedFor({}, ["R:A:Q2-1"]),
+      ...coverAnswersFor(["A:Q1-1", "A:Q2-1"]),
+    });
+    const calls: { kind: "llm" | "judge"; request: unknown }[] = [];
+    const innerClient = recording.client;
+    const client: LlmClient = {
+      async callStructured<T>(request: LlmStructuredRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callStructured<T>(request);
+      },
+      async callWithTools(request: LlmToolRequest) {
+        calls.push({ kind: "llm", request });
+        return innerClient.callWithTools(request);
+      },
+    };
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        calls.push({ kind: "judge", request });
+        return innerJudge.judge(request);
+      },
+    };
+    const result = await runPlan(makePlanInput(client, judge, captureResponder([])));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    expect(result.closedByRootDefault).toBeUndefined();
+    // 差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しは、bdb2c87 とバイト列で同じ
+    const ordered = await Promise.all(
+      calls.map(async (call) => ({
+        kind: call.kind,
+        sha: await sha256Hex(JSON.stringify([call.kind, call.request])),
+      })),
+    );
+    const orderedWithoutFacetId = await Promise.all(
+      calls.map(async (call) => ({
+        kind: call.kind,
+        sha: await sha256Hex(JSON.stringify([call.kind, stripDiffFacetId(call.request)])),
+      })),
+    );
+    expect(orderedWithoutFacetId.map((call) => call.kind)).toEqual(ordered.map((call) => call.kind));
+    // bdb2c87 の製品コードで同じ台本から採った実測（Issue #1051）
+    expect(orderedWithoutFacetId.map((call) => call.sha)).toEqual([
+      "9e3f5515032c19bb0e25312b21843828c431347f4bf3749e4be7fe97e65e1474",
+      "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
+      "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
+      "8e6ad669b3e5222cedc2312ea7301b08033000645d70a18c219e8dad97d482a8",
+      "e805a528d69fc078c0c01c9f99da7ade8f38e8a028f14f768bc07053d14c2e94",
+      "6eb8ee84faa665604e9aaee913ce01b4efa4e32104f6ef1cac549c66261b90a6",
+      "7410387613c8c441df7512ad07752cc4567d1ad74ff7e760fc1849f38eb22d8a",
+      "fec30b933d5063af9389cb953727ab7852aaf640e933b64dcb9afd4ed119477b",
+      "e2744e1aca106c4f9b68416eaac966f168050b872f653036e678c3f1d1a431ea",
+      "7ecbd18e7ea7582cc00d4974d1511870108462de137e3f628ad6c40676843fe3",
+      "4451695f4dc7681acb304b4130f3c240433bb2ec233584e5a9614fb3905ef05b",
+    ]);
+    // 変わったのは差分の洗い出しの要求だけ
+    const changedIndexes = ordered.flatMap((call, index) =>
+      call.sha === orderedWithoutFacetId[index]?.sha ? [] : [index],
+    );
+    expect(changedIndexes.length).toBeGreaterThan(0);
+    for (const index of changedIndexes) {
+      expect(calls[index]?.kind).toBe("llm");
+      expect((calls[index]?.request as LlmStructuredRequest | undefined)?.schemaName).toBe(
+        SURFACE_DIFF_SCHEMA_NAME,
+      );
+    }
+    // 往復の記録・目録の判定・差分点検の入力の写し・確定した仕様の SHA-256 は bdb2c87 と同じ
+    const record = buildPlanCliRecord({
+      result,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    const catalogTrace = buildCatalogTraceDiagnostic({ result, planId: "plan-1" });
+    const diffInputTrace = buildDiffInputTraceDiagnostic({ result, planId: "plan-1" });
+    expect(await sha256Hex(JSON.stringify(record))).toBe("6693f67873b51d72e50f25222b6680d998a166fdbac7ad88b51cdb426f279dbe");
+    expect(await sha256Hex(JSON.stringify(catalogTrace))).toBe("3f4b31edbc2d3908da755906d620e267aa8b72f7db7eb0e77be921fe2ce8c027");
+    expect(await sha256Hex(JSON.stringify(diffInputTrace))).toBe("a7bf0e5f7801732c00e13b67dd84910d8a2c76cc471ddce69fa9a13dd7e340fa");
+    expect(result.plan.confirmation.sha256).toBe("174eeaaceed83e10879fd59884c965c7abdf6d674838f35d1284c9245164feb7");
+    // 結果は、洗い出しの行の trace の facet_id を除いて bdb2c87 と同じ
+    const resultWithoutTraceFacetId = JSON.parse(JSON.stringify(result)) as {
+      surfaceRelationTrace?: { facetId?: string | null }[];
+    };
+    for (const row of resultWithoutTraceFacetId.surfaceRelationTrace ?? []) delete row.facetId;
+    expect(await sha256Hex(JSON.stringify(resultWithoutTraceFacetId))).toBe(
+      "ed83ce0fd55aad37c793fe871f113a1775c54596133226510fdcec4e076cc720",
+    );
+    // 洗い出しの行の trace は、facet_id の 1 欄（値は period）を足しただけ
+    const relationTrace = buildSurfaceRelationTraceDiagnostic({ result, planId: "plan-1" });
+    const traceWithoutFacetId = {
+      ...relationTrace,
+      rows: relationTrace.rows.map((row) => {
+        const copy: Record<string, unknown> = { ...row };
+        delete copy["facet_id"];
+        return copy;
+      }),
+    };
+    expect(await sha256Hex(JSON.stringify(traceWithoutFacetId))).toBe("7cd20ffc9b990d16ed987a2d44265048f4f2003e8f4dca3255fd9313bc4b6295");
+    expect(relationTrace.rows.map((row) => [row.issue_id, row.facet_id])).toEqual([
+      [askedIssue, "period"],
+    ]);
   });
 });
 

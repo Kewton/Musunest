@@ -24,6 +24,7 @@ import type { StageOutputLimits } from "./call.js";
 import type { StageModels } from "./limits.js";
 import { pickFailureForRecord, type FailureAttribution } from "./record.js";
 import type { BundleJudgeUsage } from "./bundle.js";
+import type { JudgeAttemptSource } from "./judge.js";
 import type { PlanAnswerDraft } from "./plan/answers.js";
 import type { PlanQuestion } from "./plan/questions.js";
 import type { PlanConfirmationView } from "./plan/session.js";
@@ -392,6 +393,21 @@ export interface PlanCliAncestorClosureRecord {
   readonly issue_id: string;
   readonly facet_id: string;
   readonly ancestor_requirement_id: string;
+  /** この規則で閉じたときだけ、条件 3 の答えの ID を持つ（#1032 の行には足さない。Issue #1043） */
+  readonly answer_id?: string;
+}
+
+/**
+ * 記録に入れる、系統の祖先で既定が閉じた観点を、答えの要件の上で聞き直さず既定で閉じた事項
+ * （事項 ID・観点 ID・既定で閉じた行の要件 ID・既にある決定の ID・洗い出しが重大と付けたか。
+ * **該当するときだけ欄を出す**。Issue #1051）。
+ */
+export interface PlanCliRootDefaultClosureRecord {
+  readonly issue_id: string;
+  readonly facet_id: string;
+  readonly default_requirement_id: string;
+  readonly decision_id: string;
+  readonly critical: boolean;
 }
 
 /** 記録に入れる答え（選択肢 ID か自由入力のちょうど一方） */
@@ -938,6 +954,15 @@ export interface PlanCliConfirmCoverageRecord {
   readonly meets_threshold: boolean | null;
 }
 
+/** 判定の主が落ちて落とし先へ切り替わった理由の 1 行（段・出どころ・種類・状態コード・件数。Issue #1049） */
+export interface PlanCliJudgePrimaryFallbackRecord {
+  readonly stage: string;
+  readonly origin: string;
+  readonly kind: string;
+  readonly status: number | null;
+  readonly count: number;
+}
+
 /** 往復の記録（`--out` の `plan-record.json`。質問・答え・段の記録・使った額） */
 export interface PlanCliRecord {
   readonly schema_version: string;
@@ -953,6 +978,12 @@ export interface PlanCliRecord {
    * **該当するときだけ欄を出す**（Issue #1032）。
    */
   readonly closed_by_ancestor?: readonly PlanCliAncestorClosureRecord[];
+  /**
+   * 系統の祖先で既定が閉じた観点を、答えの要件の上で聞き直さず既定で閉じた事項（事項 ID・観点 ID・
+   * 既定で閉じた行の要件 ID・既にある決定の ID・洗い出しが重大と付けたか。**該当するときだけ欄を出す**。
+   * Issue #1051）。`closed_by_ancestor` の直後に置く。
+   */
+  readonly closed_by_root_default?: readonly PlanCliRootDefaultClosureRecord[];
   /** P1/P2 の往復ごとの逆照合の落ちの内訳（種類ごと・出どころごと。値は件数だけ。Issue #430） */
   readonly requirements_diagnosis: PlanCliRequirementsDiagnosisRecord;
   /** P3 の「書けない」の申告の点検（件数と判定の記録。値は件数と記録だけ。Issue #432） */
@@ -987,6 +1018,10 @@ export interface PlanCliRecord {
   readonly script?: PlanCliScriptRecord;
   readonly stages: readonly PlanStageRecord[];
   readonly judge: BundleJudgeUsage;
+  /** 判定の主が落ちて落とし先へ切り替わった理由（1 件以上あるときだけ欄を出す。Issue #1049） */
+  readonly judge_primary_fallbacks?: readonly PlanCliJudgePrimaryFallbackRecord[];
+  /** 判定の実試行の内訳（jev・llm・fake・unknown の順。1 件以上あるときだけ欄を出す。Issue #1049） */
+  readonly judge_attempts_by_adapter?: Readonly<Record<JudgeAttemptSource, number>>;
   readonly budget_usd: number;
   readonly spent_usd: number;
   readonly remaining_usd: number;
@@ -1358,6 +1393,8 @@ export interface PlanCliSurfaceRelationTraceRow {
   readonly revision: number;
   readonly issue_id: string;
   readonly requirement_id: string;
+  /** 観点の ID（無ければ `null`。Issue #1051） */
+  readonly facet_id: string | null;
   readonly relation: string;
   readonly answer_id: string | null;
   /** 系統の照合の結果（`passed`・`failed`・`not-applicable`） */
@@ -1389,6 +1426,7 @@ export function buildSurfaceRelationTraceDiagnostic(input: {
       revision: row.revision,
       issue_id: row.issueId,
       requirement_id: row.requirementId,
+      facet_id: row.facetId,
       relation: row.relation,
       answer_id: row.answerId,
       check: row.check,
@@ -1552,6 +1590,19 @@ export function buildPlanCliRecord(input: {
             issue_id: closure.issueId,
             facet_id: closure.facetId,
             ancestor_requirement_id: closure.ancestorRequirementId,
+            ...(closure.answerId === undefined ? {} : { answer_id: closure.answerId }),
+          })),
+        }),
+    // 系統の祖先で既定が閉じた観点を、聞き直さず既定で閉じた事項は、該当するときだけ出す（Issue #1051）
+    ...((input.result.closedByRootDefault ?? []).length === 0
+      ? {}
+      : {
+          closed_by_root_default: (input.result.closedByRootDefault ?? []).map((closure) => ({
+            issue_id: closure.issueId,
+            facet_id: closure.facetId,
+            default_requirement_id: closure.defaultRequirementId,
+            decision_id: closure.decisionId,
+            critical: closure.critical,
           })),
         }),
     requirements_diagnosis: toRequirementsDiagnosisRecord(input.result.requirementsDiagnosis),
@@ -1740,6 +1791,23 @@ export function buildPlanCliRecord(input: {
         }),
     stages: input.result.stages,
     judge: input.result.judge,
+    ...(input.result.judgePrimaryFallbacks === undefined
+      ? {}
+      : {
+          judge_primary_fallbacks: input.result.judgePrimaryFallbacks.map((entry) => ({
+            stage: entry.stage,
+            origin: entry.origin,
+            kind: entry.kind,
+            status: entry.status,
+            count: entry.count,
+          })),
+          judge_attempts_by_adapter: {
+            jev: input.result.judgeAttemptsByAdapter?.jev ?? 0,
+            llm: input.result.judgeAttemptsByAdapter?.llm ?? 0,
+            fake: input.result.judgeAttemptsByAdapter?.fake ?? 0,
+            unknown: input.result.judgeAttemptsByAdapter?.unknown ?? 0,
+          },
+        }),
     budget_usd: input.budgetUsd,
     spent_usd: input.result.spentUsd,
     remaining_usd: input.result.remainingUsd,

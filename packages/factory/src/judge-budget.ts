@@ -106,6 +106,12 @@ export interface BudgetedJudgeOptions {
    * （今までどおり）。
    */
   readonly judgeLimit?: number;
+  /**
+   * **主が落ちて落とし先へ切り替えるときだけ**呼ぶ口（Issue #1049）。例外を渡し、落とし先を呼ぶ**前**に 1 回呼ぶ。
+   * 落とし先も落ちたとき・門で止まったときも 1 回呼ぶ。主が答えたとき・主が門・締切・予算で止まったとき（切り替えない）、
+   * 合成していない口、落とし先を直接呼んだときは呼ばない。渡さなければ今までどおり。
+   */
+  readonly onPrimaryFallback?: (error: unknown) => void;
 }
 
 /** 予算に結び付けた判定。`Judge` に、判定の費用と、答えた adapter ごとの呼び出しの数を足したもの */
@@ -197,6 +203,8 @@ export function createBudgetedJudge(options: BudgetedJudgeOptions): BudgetedJudg
         } catch (error) {
           // 門・予算で止まったときは、切り替えずにそのまま止める（締切後の Luna の開始を防ぐ。Issue #432）
           if (isJudgeStopError(error)) throw error;
+          // 主が落ちて落とし先へ切り替えるときだけ、落とし先を呼ぶ前に 1 回知らせる（Issue #1049）
+          options.onPrimaryFallback?.(error);
           return await switchFallback.judge(request);
         }
       },

@@ -351,6 +351,339 @@ function ancestorDefaultKeyOf(requirementId: string, facetId: string): string {
 }
 
 /**
+ * 系統の行 1 つ（要件 × 観点）の、答えの根拠（Issue #1043）。`answerId` は答えで解けていればその答えの ID、
+ * 答えで解けていなければ `null`（開いている行・既定・依頼文・D:ancestor で閉じた行・それらを引き継いだ行）。
+ */
+export interface AncestorAnsweredRow {
+  readonly requirementId: string;
+  readonly facetId: string;
+  readonly answerId: string | null;
+}
+
+/**
+ * 系統の答えで重大な観点を閉じるかの判定の入力（Issue #1043）。**素のデータだけ**を受ける。
+ */
+export interface AncestorAnsweredInput {
+  readonly requirementId: string;
+  readonly facetId: string;
+  /** 系統の要件 ID（親を先頭に近い順。要件自身は含めない） */
+  readonly lineage: readonly string[];
+  /** 要件 × 観点の判定の控え（初回と差分の両方。Issue #1021） */
+  readonly statuses: readonly InheritFacetCatalogTarget[];
+  /** その要件 × 観点の行と、答えの根拠（Issue #1043） */
+  readonly rows: readonly AncestorAnsweredRow[];
+  /** 答えの要件の ID（コードが持つ対応から渡す。ID の字面から推測しない） */
+  readonly answerRequirementIds: readonly string[];
+  /** 今の答えが閉じた要件の ID（#1016・#1032 と同じ除外） */
+  readonly closedRequirementIds: readonly string[];
+  /** 今の答えの主の事項が `contradicts-answer` か */
+  readonly contradictsAnswer: boolean;
+}
+
+/**
+ * 系統の答えで重大な観点を閉じるかの判定の結果（Issue #1043）。`close` のときだけ、近い答えの要件 X の ID と
+ * 条件 3 の答えの ID を返す。
+ */
+export interface AncestorAnsweredOutcome {
+  readonly verdict: "close" | "none";
+  /** 近い答えの要件 X の ID（`close` のときだけ） */
+  readonly nearestRequirementId?: string;
+  /** 条件 3 の答えの ID（`close` のときだけ） */
+  readonly answerId?: string;
+}
+
+/**
+ * 系統の答えで重大な観点を閉じるかを決める（**純粋な関数**。Issue #1043）。同じ入力から同じ結果になる。
+ * 条件は次の 5 つで、全部そろったときだけ `close` を返す（条件 1 は呼ぶ側が確かめる——重大な観点が
+ * 差分の目録で開き、B-1 が引き継がなかったこと）。
+ *
+ *   2. 系統を近い順に見て、最初に止まるのが「その観点の行が無く、判定が決まっている」**答えの要件** X である。
+ *      「当てはまらない」と未点検は 1 つ上へ進む。先に行・「判定不明」・「開いている」・依頼文の要件の
+ *      「決まっている」に当たれば閉じない
+ *   3. X より上で最初に見つかるその観点の行が、**利用者の答え**で解けている。間の「決まっている」
+ *      「当てはまらない」・未点検は上へ進み、行の無い「判定不明」「開いている」で止まれば閉じない
+ *   4. 今の答えが閉じた要件が 1 つ（#1016・#1032 と同じ除外）
+ *   5. 今の答えの主の事項が `contradicts-answer` ではない
+ */
+export function ancestorAnsweredOutcome(input: AncestorAnsweredInput): AncestorAnsweredOutcome {
+  // 条件 4：今の答えが閉じた要件が 1 つ（#1016・#1032 と同じ除外）
+  if (input.closedRequirementIds.length > 1) return { verdict: "none" };
+  // 条件 5：今の答えの主の事項が `contradicts-answer` ではない
+  if (input.contradictsAnswer) return { verdict: "none" };
+
+  const statusByKey = new Map<string, CatalogTargetStatus>();
+  for (const row of input.statuses) {
+    statusByKey.set(ancestorDefaultKeyOf(row.requirementId, row.facetId), row.status);
+  }
+  const answerRequirementIds = new Set(input.answerRequirementIds);
+  // 行の索引（同じ要件 × 観点に 2 つ以上あれば、数えない行として扱う）
+  const rowsByKey = new Map<string, AncestorAnsweredRow[]>();
+  for (const row of input.rows) {
+    const key = ancestorDefaultKeyOf(row.requirementId, row.facetId);
+    const list = rowsByKey.get(key);
+    if (list === undefined) rowsByKey.set(key, [row]);
+    else list.push(row);
+  }
+  const rowAt = (requirementId: string): AncestorAnsweredRow | "duplicated" | undefined => {
+    const list = rowsByKey.get(ancestorDefaultKeyOf(requirementId, input.facetId));
+    if (list === undefined) return undefined;
+    if (list.length > 1) return "duplicated";
+    return list[0];
+  };
+
+  // 条件 2：系統を近い順に見て、最初に止まるのが「行が無く、判定が決まっている」答えの要件 X
+  const seen = new Set<string>([input.requirementId]);
+  let xIndex = -1;
+  for (let index = 0; index < input.lineage.length; index += 1) {
+    const requirementId = input.lineage[index] as string;
+    if (seen.has(requirementId)) return { verdict: "none" };
+    seen.add(requirementId);
+    if (rowAt(requirementId) !== undefined) return { verdict: "none" };
+    const status = statusByKey.get(ancestorDefaultKeyOf(requirementId, input.facetId));
+    if (status === "決まっている") {
+      if (!answerRequirementIds.has(requirementId)) return { verdict: "none" };
+      xIndex = index;
+      break;
+    }
+    if (status === "判定不明" || status === "開いている") return { verdict: "none" };
+    // 「当てはまらない」か未点検 → 1 つ上へ
+  }
+  if (xIndex < 0) return { verdict: "none" };
+  const nearestRequirementId = input.lineage[xIndex] as string;
+
+  // 条件 3：X より上で最初に見つかるその観点の行が、利用者の答えで解けている
+  for (let index = xIndex + 1; index < input.lineage.length; index += 1) {
+    const requirementId = input.lineage[index] as string;
+    if (seen.has(requirementId)) return { verdict: "none" };
+    seen.add(requirementId);
+    const row = rowAt(requirementId);
+    if (row !== undefined) {
+      if (row === "duplicated" || row.answerId === null) return { verdict: "none" };
+      return { verdict: "close", nearestRequirementId, answerId: row.answerId };
+    }
+    const status = statusByKey.get(ancestorDefaultKeyOf(requirementId, input.facetId));
+    if (status === "判定不明" || status === "開いている") return { verdict: "none" };
+    // 「決まっている」「当てはまらない」・未点検 → 上へ進む
+  }
+  return { verdict: "none" };
+}
+
+/**
+ * 祖先で既定が閉じた観点を、答えの要件の上で洗い出しが開き直したときに、聞かずに既にある既定の決定で
+ * 閉じる観点の ID（Issue #1051）。目録の一覧の「既定があり、重大でない」の 3 つと一致することを試験で
+ * 固定する——表が増えても、黙って広がらない。
+ */
+export const ROOT_DEFAULT_CLOSURE_FACET_IDS = ["period", "current-period", "include-zero"] as const;
+
+/**
+ * 系統の要件 × 観点の行の種類（有限。Issue #1051）。判別の順は 1〜6 の順——祖先の文で閉じた行・依頼文で
+ * 閉じた行・答えで閉じた行・既定で閉じた行・引き継いだ行／この規則で閉じた行・開いている行。
+ */
+export const ROOT_DEFAULT_ROW_KINDS = [
+  "closed-by-ancestor",
+  "closed-by-source",
+  "closed-by-answer",
+  "closed-by-default",
+  "inherit",
+  "closed-by-root-default",
+  "open",
+] as const;
+export type RootDefaultRowKind = (typeof ROOT_DEFAULT_ROW_KINDS)[number];
+
+/** 行の種類を分けるときの事実（**素のデータだけ**。Issue #1051） */
+export interface RootDefaultRowFacts {
+  /** 系統の祖先の文で閉じた行（`closedByAncestors`）か */
+  readonly closedByAncestor: boolean;
+  /** 依頼文で閉じた行（`closedBySource`）か */
+  readonly closedBySource: boolean;
+  /** 答えで閉じた行（`resolution.answer_id` がある、または引き継ぎの表の `answerId` が null でない）か */
+  readonly closedByAnswer: boolean;
+  /** 既定で閉じた行（`closedByDefaults`）か */
+  readonly closedByDefault: boolean;
+  /** 引き継ぎの表（`inheritedFacetTable`）にある行か */
+  readonly inherited: boolean;
+  /** この規則で閉じた行か */
+  readonly closedByRootDefault: boolean;
+}
+
+/**
+ * 系統の要件 × 観点の行を、次の順で 1 つの種類に分ける（**純粋な関数**。Issue #1051）。ID の字面・文は
+ * 読まない。1. 祖先の文で閉じた行 → 2. 依頼文で閉じた行 → 3. 答えで閉じた行 → 4. 既定で閉じた行 →
+ * 5. 引き継いだ行（この規則で閉じた行も 1 つ上へ進む）→ 6. 開いている行（それ以外）。
+ */
+export function rootDefaultRowKindOf(facts: RootDefaultRowFacts): RootDefaultRowKind {
+  if (facts.closedByAncestor) return "closed-by-ancestor";
+  if (facts.closedBySource) return "closed-by-source";
+  if (facts.closedByAnswer) return "closed-by-answer";
+  if (facts.closedByDefault) return "closed-by-default";
+  if (facts.inherited) return "inherit";
+  if (facts.closedByRootDefault) return "closed-by-root-default";
+  return "open";
+}
+
+/**
+ * 系統の要件 × 観点の行 1 つ（**素のデータだけ**。Issue #1051）。`kind` は `rootDefaultRowKindOf` の結果、
+ * 既定で閉じた行だけが `decisionId` と `value` を持つ。対象の要件そのものの例外の判定に使うため、この往復の
+ * B-1 が引き継いだ行は `inheritedThisRound`・`inheritedAnswerId`・`rowValue` を持つ。
+ */
+export interface RootDefaultClosureRow {
+  readonly requirementId: string;
+  readonly facetId: string;
+  readonly kind: RootDefaultRowKind;
+  /** 既定で閉じた行の、既にある決定の ID（`kind` が `closed-by-default` のとき） */
+  readonly decisionId?: string;
+  /** 既定で閉じた行の、既定の値（`kind` が `closed-by-default` のとき） */
+  readonly value?: string;
+  /** この往復の B-1 が引き継いだ行か */
+  readonly inheritedThisRound?: boolean;
+  /** 引き継いだ行の答えの ID（答えの引き継ぎなら非 null） */
+  readonly inheritedAnswerId?: string | null;
+  /** 引き継いだ行の値（対象の要件の例外で既定の値と比べる） */
+  readonly rowValue?: string;
+}
+
+/** 答えが閉じた行 1 つ（対象の要件 ID・観点 ID。観点を持たない行は `facetId` が `null`。Issue #1051） */
+export interface RootDefaultAnswerClosedRow {
+  readonly requirementId: string | null;
+  readonly facetId: string | null;
+}
+
+/** 洗い出しが申告した関係（`SurfaceRelation` と同じ 4 値。Issue #1051） */
+export type RootDefaultRelation = "new" | "same-as-answer" | "contradicts-answer" | "unclear";
+
+/** 祖先で既定が閉じた観点を、答えの要件の上で聞き直さず既定で閉じるかの判定の入力（**素のデータだけ**。Issue #1051） */
+export interface RootDefaultClosureInput {
+  /** 対象の要件（答え由来の要件） */
+  readonly requirementId: string;
+  readonly facetId: string;
+  /** 前の答えとの関係（4 値） */
+  readonly relation: RootDefaultRelation;
+  /** 対象が答え由来の要件なら、その答えの ID（そうでなければ `null`） */
+  readonly answerId: string | null;
+  /** その答えが閉じた要件の ID（#1016・#1032 と同じ除外） */
+  readonly closedRequirementIds: readonly string[];
+  /** 系統の要件 ID（親を先頭に近い順。要件自身は含めない。Issue #1021 の `answerRequirementLineage`） */
+  readonly lineage: readonly string[];
+  /** 要件 × 観点の判定の控え（初回と差分の両方） */
+  readonly statuses: readonly InheritFacetCatalogTarget[];
+  /** 系統の要件 × 観点の行（対象の要件の行も含む） */
+  readonly rows: readonly RootDefaultClosureRow[];
+  /** 関係が `same-as-answer` のときの、答えの ID が閉じた行 */
+  readonly answerClosedRows?: readonly RootDefaultAnswerClosedRow[];
+  /** 系統の照合（Issue #938 の `check`）が `failed` か */
+  readonly relationCheckFailed?: boolean;
+}
+
+/** 祖先で既定が閉じた観点を、既定で閉じるときの結果（既にある既定の決定。Issue #1051） */
+export interface RootDefaultClosureOutcome {
+  /** 見つけた既定の決定の ID（既にある決定を使う。新しい決定は作らない） */
+  readonly decisionId: string;
+  /** 既定で閉じた行の要件 ID */
+  readonly requirementId: string;
+  /** 既定で閉じた行の既定の値 */
+  readonly value: string;
+}
+
+/**
+ * 祖先で既定が閉じた観点を、答えの要件の上で洗い出しが開き直したときに、聞き直さず既定で閉じるかを
+ * 決める（**純粋な関数**。Issue #1051）。同じ入力から同じ結果になる。次の条件が全部そろったときだけ、
+ * 見つけた既にある既定の決定の ID を返す。
+ *
+ *   1. 観点が、既定があり重大でない 3 つの観点（期間・今の期間・0 件）のどれか
+ *   2. 前の答えとの関係が `new` か `same-as-answer`（`contradicts-answer`・`unclear` は閉じない）
+ *   3. 対象が答えの要件で、その答えが閉じた要件が 1 つ以下
+ *   4. 系統の祖先を近い順に見て、最初に見つかるその観点の行が既定で閉じた行（既定を引き継いだ行・
+ *      この規則で閉じた行は 1 つ上へ進む。行が無いときは判定で決め、「決まっている」「判定不明」
+ *      「開いている」で止まる）
+ *   5. 関係が `same-as-answer` のときは、さらに系統の照合が `failed` でなく、その答えが閉じた行の
+ *      どれも、観点の ID を持たない行でも同じ観点の行でもない
+ *   6. 対象の要件そのものの、その観点の判定が「決まっている」でも「判定不明」でもない
+ *
+ * 対象の要件そのものに、その観点の行が 1 つでもあれば閉じない。例外は、この往復の B-1 が引き継いだ行が
+ * 1 つだけで、答えの引き継ぎではなく、その値が系統で見つけた既定の値と同じときだけである。
+ */
+export function rootDefaultClosureOutcome(
+  input: RootDefaultClosureInput,
+): RootDefaultClosureOutcome | undefined {
+  // 条件 1：既定があり重大でない 3 つの観点
+  if (!(ROOT_DEFAULT_CLOSURE_FACET_IDS as readonly string[]).includes(input.facetId)) return undefined;
+  // 条件 2：前の答えとの関係が new か same-as-answer
+  if (input.relation !== "new" && input.relation !== "same-as-answer") return undefined;
+  // 条件 3：対象が答えの要件で、その答えが閉じた要件が 1 つ以下
+  if (input.answerId === null || input.closedRequirementIds.length > 1) return undefined;
+
+  const statusByKey = new Map<string, CatalogTargetStatus>();
+  for (const row of input.statuses) {
+    statusByKey.set(ancestorDefaultKeyOf(row.requirementId, row.facetId), row.status);
+  }
+  const rowsByKey = new Map<string, RootDefaultClosureRow[]>();
+  for (const row of input.rows) {
+    const key = ancestorDefaultKeyOf(row.requirementId, row.facetId);
+    const list = rowsByKey.get(key);
+    if (list === undefined) rowsByKey.set(key, [row]);
+    else list.push(row);
+  }
+
+  // 条件 4：系統の祖先を近い順に見て、最初に見つかる行を分ける
+  const seen = new Set<string>([input.requirementId]);
+  let found: RootDefaultClosureOutcome | undefined;
+  for (const requirementId of input.lineage) {
+    if (seen.has(requirementId)) return undefined;
+    seen.add(requirementId);
+    const key = ancestorDefaultKeyOf(requirementId, input.facetId);
+    const atKey = rowsByKey.get(key) ?? [];
+    // 同じ要件 × 観点に、ID を問わず行が 2 つ以上あれば止まる
+    if (atKey.length >= 2) return undefined;
+    if (atKey.length === 1) {
+      const row = atKey[0] as RootDefaultClosureRow;
+      if (row.kind === "closed-by-default") {
+        if (row.decisionId === undefined || row.value === undefined) return undefined;
+        found = { decisionId: row.decisionId, requirementId, value: row.value };
+        break;
+      }
+      // 既定を引き継いだ行・この規則で閉じた行は 1 つ上へ進む
+      if (row.kind === "inherit" || row.kind === "closed-by-root-default") continue;
+      // 祖先・依頼文・答えで閉じた行と、開いている行で止まる
+      return undefined;
+    }
+    // 行が無いときは判定で決める
+    const status = statusByKey.get(key);
+    if (status === "決まっている" || status === "判定不明" || status === "開いている") return undefined;
+    // 「当てはまらない」・未点検 → 1 つ上へ
+  }
+  if (found === undefined) return undefined;
+
+  // 対象の要件そのものの行（状態は問わない）。例外は、この往復の B-1 が引き継いだ行が 1 つだけで、
+  // 答えの引き継ぎではなく、その値が系統で見つけた既定の値と同じときだけ
+  const targetKey = ancestorDefaultKeyOf(input.requirementId, input.facetId);
+  const targetRows = rowsByKey.get(targetKey) ?? [];
+  if (targetRows.length >= 2) return undefined;
+  if (targetRows.length === 1) {
+    const row = targetRows[0] as RootDefaultClosureRow;
+    const exception =
+      row.kind === "inherit" &&
+      row.inheritedThisRound === true &&
+      (row.inheritedAnswerId ?? null) === null &&
+      row.rowValue === found.value;
+    if (!exception) return undefined;
+  }
+
+  // 条件 5：関係が same-as-answer のとき
+  if (input.relation === "same-as-answer") {
+    if (input.relationCheckFailed === true) return undefined;
+    for (const row of input.answerClosedRows ?? []) {
+      if (row.facetId === null || row.facetId === input.facetId) return undefined;
+    }
+  }
+
+  // 条件 6：対象の要件そのものの判定が「決まっている」でも「判定不明」でもない
+  const targetStatus = statusByKey.get(targetKey);
+  if (targetStatus === "決まっている" || targetStatus === "判定不明") return undefined;
+
+  return found;
+}
+
+/**
  * 目録が点検した対象 1 つの、判定の生の値（Issue #1007）。**判定が得られなかった値は `null`** で、値 0 と
  * 区別する。洗い出しへ渡す `reviewed`（`CatalogTarget`）とは**別の並び**にする——`reviewed` は要求の
  * 材料として LLM へ送るので、欄を足すと要求のバイト列が変わる。
@@ -680,6 +1013,11 @@ export interface InheritFacetPrevious {
   readonly facetId: string;
   readonly decisionId: string;
   readonly value: string;
+  /**
+   * 根拠の答えの ID（答えで解けていなければ `null`。Issue #1043）。**内部の表だけで、記録には出さない**。
+   * 省くと「答えではない」として扱う。
+   */
+  readonly answerId?: string | null;
 }
 
 /** 同一の根拠の写像（ID・値。決定・答えの要件に使う。Issue #461） */
@@ -1091,6 +1429,36 @@ export function inheritFacetsForAnswer(input: InheritFacetInput): InheritFacetRe
     ...(ancestorInherited.length === 0 ? {} : { ancestorInherited: ancestorInherited.length }),
     ...(stoppedAtIntermediate === 0 ? {} : { stoppedAtIntermediate }),
   };
+}
+
+/**
+ * 引き継いだ観点の根拠の答えを決める（**純粋な関数**。Issue #1043）。出どころの事項が答えで解けていれば
+ * その答えの ID、表の行ならその行から写し、既定・依頼文・D:ancestor で閉じていれば `null`（答えではない）を
+ * 返す。理由の文は読まない。
+ */
+export interface InheritedFacetAnswerInput {
+  /** 引き継いだ観点（出どころの事項 ID を使う） */
+  readonly facet: InheritedFacet;
+  /** 出どころの事項の行（無ければ undefined） */
+  readonly sourceRow: InheritFacetIssueRow | undefined;
+  /** それまでの引き継ぎの表 */
+  readonly previous: readonly InheritFacetPrevious[];
+}
+
+export function inheritedFacetAnswerOf(input: InheritedFacetAnswerInput): string | null {
+  const row = input.sourceRow;
+  if (row === undefined || row.status !== "resolved") return null;
+  const resolution = row.resolution;
+  if (resolution === undefined) return null;
+  if (resolution.answer_id !== undefined) return resolution.answer_id;
+  const decisionId = resolution.decision_id;
+  if (decisionId === undefined) return null;
+  // 表の行なら、その行から写す（(d) で引き継いだ孫にも、そのまま写る）
+  const prev = input.previous.find(
+    (candidate) => candidate.issueId === input.facet.sourceIssueId && candidate.decisionId === decisionId,
+  );
+  if (prev === undefined) return null;
+  return prev.answerId ?? null;
 }
 
 /**

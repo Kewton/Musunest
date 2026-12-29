@@ -29,6 +29,10 @@ export interface PlanConfirmationAncestorClosure {
   readonly facetId: string;
   /** 根拠の祖先の要件 ID */
   readonly ancestorRequirementId: string;
+  /**
+   * 条件 3 の答えの要件が X と違うときだけ持つ、その要件 ID（Issue #1043）。工房は「前の答え」の文を出す。
+   */
+  readonly answerRequirementId?: string;
 }
 
 /** 確認の画面に出すもの（04 §2。確定した仕様の案・元の依頼との差分・書けないことと代わりの案） */

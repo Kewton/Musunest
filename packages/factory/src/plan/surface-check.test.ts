@@ -1850,3 +1850,282 @@ describe("束が例外で返らない経路の要求と記録は変更前とバ�
     expect(await sha256Hex(bytes)).toBe("a0421a2c3d6393f0f37684e1306406d3a120e81bf91e0aa373936c26fa021e5b");
   });
 });
+
+// ── Issue #1050：仕分けと裏付けを飛ばし、独立の再点検 1 回で決める ─────────────────────
+
+describe("仕分けと裏付けを飛ばす指定（skipTriage。Issue #1050）", () => {
+  /** 制約 ID が 2 つの申告と、要件の表に無い要件 ID の申告（2 件） */
+  const CLAIM_0 = claim("U-0", "R-1", "部分 0", ["記録", "合計"], "理由 0", "代案 0");
+  const CLAIM_1 = claim("U-1", "R-9", "部分 1", ["記録"], "理由 1", "代案 1");
+  const TWO_CLAIMS = surface(CLAIM_0, CLAIM_1);
+  const CLAIMS = [CLAIM_0, CLAIM_1] as const;
+
+  /** 2 件ぶんの再点検の答え（分類は両方とも同じ、根拠も両方とも同じ） */
+  function recheckAnswersOf(kind: string, evidence: string): Record<string, JudgeAnswer> {
+    return {
+      [surfaceRecheckKindQuestionName(0)]: choice(kind, 0.9),
+      [surfaceRecheckKindQuestionName(1)]: choice(kind, 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice(evidence, 0.9),
+      [surfaceRecheckEvidenceQuestionName(1)]: choice(evidence, 0.9),
+    };
+  }
+
+  /** 再点検の口（Luna）の要求を記録する偽物 */
+  function lunaOf(answers: Readonly<Record<string, JudgeAnswer>>) {
+    return scriptedLuna(async (request) => createFakeJudge(answers, { model: "fake-luna" }).judge(request));
+  }
+
+  /** 指定なし・指定ありのどちらでも、再点検の要求が同じになる仕分けの答え（確信度なしで全部返す） */
+  const TRIAGE_NO_CONFIDENCE: Record<string, JudgeAnswer> = {
+    [surfaceTriageQuestionName(0)]: choice("vocabulary-hole"),
+    [surfaceTriageQuestionName(1)]: choice("vocabulary-hole"),
+  };
+
+  it("指定ありで申告 2 件：主の口は 0 回、再点検の口は 1 回。問いは、全申告の分類、全申告の根拠の順", async () => {
+    let primaryCalls = 0;
+    const primary: Judge = {
+      async judge() {
+        primaryCalls += 1;
+        throw new Error("主の口は呼ばれない");
+      },
+    };
+    const luna = lunaOf(recheckAnswersOf("vocabulary-hole", "記録"));
+    const result = await runSurfaceCheck(
+      input(TWO_CLAIMS, primary, { recheckJudge: luna.judge, skipTriage: true }),
+    );
+
+    expect(primaryCalls).toBe(0);
+    expect(luna.calls).toHaveLength(1);
+    expect(Object.keys(luna.calls[0]?.questions ?? {})).toEqual([
+      surfaceRecheckKindQuestionName(0),
+      surfaceRecheckKindQuestionName(1),
+      surfaceRecheckEvidenceQuestionName(0),
+      surfaceRecheckEvidenceQuestionName(1),
+    ]);
+    expect(result.accepted).toEqual([CLAIM_0, CLAIM_1]);
+    expect(result.diagnostics.map((diagnostic) => diagnostic.stage)).toEqual(["recheck", "recheck"]);
+  });
+
+  it("同じ申告で、指定なし（仕分けが確信度なしで全部返る）と指定ありの再点検の要求が、バイト列で同じ", async () => {
+    const answers = recheckAnswersOf("vocabulary-hole", "記録");
+    const runWith = async (skipTriage: boolean) => {
+      const luna = lunaOf(answers);
+      const primary = skipTriage
+        ? throwingJudge(new Error("主の口は呼ばれない"))
+        : createFakeJudge(TRIAGE_NO_CONFIDENCE, { model: "fake-primary" });
+      const result = await runSurfaceCheck(
+        input(TWO_CLAIMS, primary, { recheckJudge: luna.judge, ...(skipTriage ? { skipTriage: true } : {}) }),
+      );
+      return { result, requests: luna.calls };
+    };
+
+    const without = await runWith(false);
+    const withSkip = await runWith(true);
+
+    expect(without.requests).toHaveLength(1);
+    expect(withSkip.requests).toHaveLength(1);
+    expect(JSON.stringify({ state: withSkip.requests[0]?.state, questions: withSkip.requests[0]?.questions })).toBe(
+      JSON.stringify({ state: without.requests[0]?.state, questions: without.requests[0]?.questions }),
+    );
+    expect(withSkip.result.accepted).toEqual(without.result.accepted);
+    expect(withSkip.result.dropped).toEqual(without.result.dropped);
+    expect(withSkip.result.ambiguities).toEqual(without.result.ambiguities);
+    expect(withSkip.result.unchecked).toEqual(without.result.unchecked);
+    expect(withSkip.result.diagnostics).toEqual(without.result.diagnostics);
+  });
+
+  it("指定なし（仕分けが確信度なしで全部返る）と指定ありで、受理・却下・曖昧さ・未点検と診断が同じ（答えの全部の組）", async () => {
+    const cases = [
+      { name: "語彙の穴＋根拠あり", kind: "vocabulary-hole", evidence: "記録" },
+      { name: "語彙の穴＋根拠なし", kind: "vocabulary-hole", evidence: SURFACE_RECHECK_NO_EVIDENCE },
+      { name: "問題ではない", kind: "not-a-problem", evidence: "記録" },
+      { name: "曖昧さ", kind: "ambiguity", evidence: "記録" },
+      { name: "判定不能", kind: "undecidable", evidence: "記録" },
+      { name: "読めない答え", kind: "???", evidence: "記録" },
+    ] as const;
+    const runWith = async (skipTriage: boolean, answers: Readonly<Record<string, JudgeAnswer>>) => {
+      const luna = lunaOf(answers);
+      const primary = skipTriage
+        ? throwingJudge(new Error("主の口は呼ばれない"))
+        : createFakeJudge(TRIAGE_NO_CONFIDENCE, { model: "fake-primary" });
+      return runSurfaceCheck(
+        input(TWO_CLAIMS, primary, { recheckJudge: luna.judge, ...(skipTriage ? { skipTriage: true } : {}) }),
+      );
+    };
+    const recheckIds = [
+      surfaceRecheckKindQuestionName(0),
+      surfaceRecheckEvidenceQuestionName(0),
+      surfaceRecheckKindQuestionName(1),
+      surfaceRecheckEvidenceQuestionName(1),
+    ];
+
+    for (const testCase of cases) {
+      const without = await runWith(false, recheckAnswersOf(testCase.kind, testCase.evidence));
+      const withSkip = await runWith(true, recheckAnswersOf(testCase.kind, testCase.evidence));
+
+      // 受理・却下・曖昧さ・未点検の中身と診断は、2 つで同じ
+      expect(withSkip.accepted, testCase.name).toEqual(without.accepted);
+      expect(withSkip.dropped, testCase.name).toEqual(without.dropped);
+      expect(withSkip.ambiguities, testCase.name).toEqual(without.ambiguities);
+      expect(withSkip.unchecked, testCase.name).toEqual(without.unchecked);
+      expect(withSkip.diagnostics, testCase.name).toEqual(without.diagnostics);
+      // 違うのは判定の行の仕分けの分だけ
+      expect(withSkip.judgments.map((judgment) => judgment.questionId), testCase.name).toEqual(recheckIds);
+      expect(without.judgments.map((judgment) => judgment.questionId), testCase.name).toEqual([
+        surfaceTriageQuestionName(0),
+        surfaceTriageQuestionName(1),
+        ...recheckIds,
+      ]);
+
+      // 受理の規則は前後で同じ（根拠なしの分類だけで受理しない）
+      if (testCase.kind === "vocabulary-hole" && testCase.evidence !== SURFACE_RECHECK_NO_EVIDENCE) {
+        expect(withSkip.accepted, testCase.name).toEqual([CLAIM_0, CLAIM_1]);
+        expect(withSkip.unchecked, testCase.name).toEqual([]);
+      } else if (testCase.kind === "vocabulary-hole") {
+        expect(withSkip.accepted, testCase.name).toEqual([]);
+        expect(withSkip.unchecked, testCase.name).toEqual(
+          CLAIMS.map((entry, index) => ({
+            index,
+            requirementId: entry.requirementId,
+            part: entry.part,
+            code: "not-stated",
+          })),
+        );
+      } else if (testCase.kind === "not-a-problem") {
+        expect(withSkip.accepted, testCase.name).toEqual([]);
+        expect(withSkip.dropped, testCase.name).toEqual(
+          CLAIMS.map((entry, index) => ({
+            index,
+            requirementId: entry.requirementId,
+            part: entry.part,
+            reason: entry.reason,
+            code: "not-a-problem",
+          })),
+        );
+      } else if (testCase.kind === "ambiguity") {
+        expect(withSkip.accepted, testCase.name).toEqual([]);
+        expect(withSkip.ambiguities, testCase.name).toEqual(
+          CLAIMS.map((entry, index) => ({
+            index,
+            requirementId: entry.requirementId,
+            part: entry.part,
+            reason: entry.reason,
+          })),
+        );
+      } else {
+        expect(withSkip.accepted, testCase.name).toEqual([]);
+        expect(withSkip.unchecked, testCase.name).toEqual(
+          CLAIMS.map((entry, index) => ({
+            index,
+            requirementId: entry.requirementId,
+            part: entry.part,
+            code: "unknown",
+          })),
+        );
+      }
+    }
+  });
+
+  it("再点検の束が例外なら申告ごとに 1 回だけ聞き直し、それも例外なら未点検（呼び出しの失敗）", async () => {
+    // 束（申告 2 件ぶんの 4 問）も、申告ごとの聞き直し（2 問）も例外
+    const luna = scriptedLuna(async () => {
+      throw new Error("再点検が失敗した");
+    });
+    const result = await runSurfaceCheck(
+      input(TWO_CLAIMS, throwingJudge(new Error("主の口は呼ばれない")), {
+        recheckJudge: luna.judge,
+        skipTriage: true,
+      }),
+    );
+
+    expect(luna.calls).toHaveLength(3);
+    expect(luna.calls.map((request) => Object.keys(request.questions).length)).toEqual([4, 2, 2]);
+    expect(result.unchecked).toEqual(
+      CLAIMS.map((entry, index) => ({
+        index,
+        requirementId: entry.requirementId,
+        part: entry.part,
+        code: "judge-call-failed",
+      })),
+    );
+    expect(result.diagnostics.map((diagnostic) => diagnostic.stage)).toEqual(["recheck", "recheck"]);
+    expect(result.diagnostics[0]).toMatchObject({
+      classification: "judge-call-failed",
+      uncheckedOrigin: "other",
+      uncheckedKind: "other",
+      bundleFailures: [{ stage: "recheck", origin: "other", kind: "other" }],
+    });
+    expect(result.accepted).toEqual([]);
+  });
+
+  it("聞き直しの途中で門が止まったら、まだ聞いていない申告は「未実行」のまま残る", async () => {
+    const luna = scriptedLuna(async (request, call) => {
+      if (call === 1) throw new Error("束の失敗");
+      const names = Object.keys(request.questions);
+      if (names.includes(surfaceRecheckKindQuestionName(0))) {
+        return createFakeJudge(recheckAnswersOf("vocabulary-hole", "記録"), { model: "fake-luna" }).judge(request);
+      }
+      throw new JudgeBudgetExceededError(1, 0);
+    });
+    const progress: SurfaceCheckResult[] = [];
+    let thrown: unknown;
+    try {
+      await runSurfaceCheck(
+        input(TWO_CLAIMS, throwingJudge(new Error("主の口は呼ばれない")), {
+          recheckJudge: luna.judge,
+          skipTriage: true,
+          onProgress: (partial) => progress.push(partial),
+        }),
+      );
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(JudgeBudgetExceededError);
+    const last = progress.at(-1);
+    expect(last?.accepted).toEqual([CLAIM_0]);
+    expect(last?.diagnostics[0]).toMatchObject({
+      index: 0,
+      stage: "recheck",
+      classification: "vocabulary-hole",
+      evidenceId: "記録",
+    });
+    expect(last?.diagnostics[1]).toMatchObject({
+      index: 1,
+      stage: "unexecuted",
+      classification: "unexecuted",
+    });
+  });
+
+  it("再点検の口が無ければ、指定ありでも今と同じ要求と結果", async () => {
+    const runWith = async (skipTriage: boolean) => {
+      const inner = createFakeJudge(
+        {
+          [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+          [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+          [surfaceTriageQuestionName(1)]: choice("not-a-problem", 0.9),
+        },
+        { model: "fake-primary" },
+      );
+      const requests: JudgeRequest[] = [];
+      const judge: Judge = {
+        async judge(request) {
+          requests.push(request);
+          return inner.judge(request);
+        },
+      };
+      const result = await runSurfaceCheck(
+        input(TWO_CLAIMS, judge, skipTriage ? { skipTriage: true } : {}),
+      );
+      return { result, requests };
+    };
+
+    const without = await runWith(false);
+    const withSkip = await runWith(true);
+
+    expect(withSkip.requests).toEqual(without.requests);
+    expect(withSkip.result).toEqual(without.result);
+    expect(withSkip.result.accepted).toEqual([CLAIM_0]);
+    expect(withSkip.result.dropped).toHaveLength(1);
+  });
+});

@@ -881,3 +881,209 @@ describe("判定の枝（判定だけの上限。08 §4.1・Issue #592）", () =
     expect(() => createJudgeBranchGate(gate, 1.5)).toThrow(RangeError);
   });
 });
+
+// ── 判定の主が落ちて切り替わるときだけ、落とし先を呼ぶ前に 1 回知らせる（Issue #1049）────
+
+/** 常に決めた誤りを投げる判定 */
+function throwingJudge(error: Error): Judge {
+  return {
+    async judge(): Promise<JudgeResponse> {
+      throw error;
+    },
+  };
+}
+
+/** 主が失敗し、落とし先が答える合成した口 */
+function primaryFallbackJudge(primary: Judge, fallback: Judge): Judge {
+  return { judge: primary.judge, primary, fallback };
+}
+
+describe("主が落ちて切り替わるときだけ口を呼ぶ（Issue #1049）", () => {
+  it("主が落ちて落とし先が答えると、落とし先を呼ぶ前に 1 回呼ばれる", async () => {
+    const order: string[] = [];
+    const error = new Error("主が落ちた");
+    const primary: Judge = {
+      async judge(): Promise<JudgeResponse> {
+        order.push("primary");
+        throw error;
+      },
+    };
+    const fallback: Judge = {
+      async judge(): Promise<JudgeResponse> {
+        order.push("fallback");
+        return stubJudge("llm");
+      },
+    };
+    const received: unknown[] = [];
+    const budgeted = createBudgetedJudge({
+      judge: primaryFallbackJudge(primary, fallback),
+      budget: new JobBudget(10),
+      rates: RATES,
+      onPrimaryFallback: (thrown) => {
+        order.push("hook");
+        received.push(thrown);
+      },
+    });
+
+    const response = await budgeted.judge(REQUEST);
+
+    expect(response.answeredBy).toBe("llm");
+    expect(received).toEqual([error]);
+    // 主 → 口 → 落とし先の順で、落とし先を呼ぶ前に 1 回だけ
+    expect(order).toEqual(["primary", "hook", "fallback"]);
+  });
+
+  it("落とし先も落ちたときも 1 回呼ばれる（主の誤りを渡し、落とし先の誤りを投げる）", async () => {
+    const primaryError = new Error("主が落ちた");
+    const fallbackError = new Error("落とし先も落ちた");
+    const received: unknown[] = [];
+    const budgeted = createBudgetedJudge({
+      judge: primaryFallbackJudge(throwingJudge(primaryError), throwingJudge(fallbackError)),
+      budget: new JobBudget(10),
+      rates: RATES,
+      onPrimaryFallback: (thrown) => received.push(thrown),
+    });
+
+    await expect(budgeted.judge(REQUEST)).rejects.toBe(fallbackError);
+    expect(received).toEqual([primaryError]);
+  });
+
+  it("落とし先が門で止まったときも 1 回呼ばれる（落とし先の実呼び出しは 0）", async () => {
+    const luna = fixedJudge(stubJudge("llm"));
+    const received: unknown[] = [];
+    const budgeted = createBudgetedJudge({
+      judge: primaryFallbackJudge(throwingJudge(new Error("主が落ちた")), luna.judge),
+      budget: new JobBudget(10),
+      rates: RATES,
+      gate: createCallGate({ now: () => 0, deadline: 1_000, limit: 1 }),
+      onPrimaryFallback: (thrown) => received.push(thrown),
+    });
+
+    await expect(budgeted.judge(REQUEST)).rejects.toBeInstanceOf(JudgeCallLimitExceededError);
+    expect(received).toHaveLength(1);
+    expect(luna.calls()).toBe(0);
+  });
+
+  it("主が門・締切・予算で止まったときは呼ばれない（切り替えない）", async () => {
+    const cases: {
+      readonly name: string;
+      readonly build: (hook: (error: unknown) => void) => ReturnType<typeof createBudgetedJudge>;
+      readonly check: (error: unknown) => void;
+    }[] = [
+      {
+        name: "締切",
+        build: (hook) =>
+          createBudgetedJudge({
+            judge: primaryFallbackJudge(throwingJudge(new Error("呼ばれない")), fixedJudge(stubJudge("llm")).judge),
+            budget: new JobBudget(10),
+            rates: RATES,
+            gate: createCallGate({ now: () => 1_000, deadline: 1_000, limit: 10 }),
+            onPrimaryFallback: hook,
+          }),
+        check: (error) => expect(error).toBeInstanceOf(JudgeDeadlineExceededError),
+      },
+      {
+        name: "上限",
+        build: (hook) => {
+          const gate = createCallGate({ now: () => 0, deadline: 1_000, limit: 1 });
+          gate.begin();
+          return createBudgetedJudge({
+            judge: primaryFallbackJudge(throwingJudge(new Error("呼ばれない")), fixedJudge(stubJudge("llm")).judge),
+            budget: new JobBudget(10),
+            rates: RATES,
+            gate,
+            onPrimaryFallback: hook,
+          });
+        },
+        check: (error) => expect(error).toBeInstanceOf(JudgeCallLimitExceededError),
+      },
+      {
+        name: "予算",
+        build: (hook) =>
+          createBudgetedJudge({
+            judge: primaryFallbackJudge(throwingJudge(new Error("呼ばれない")), fixedJudge(stubJudge("llm")).judge),
+            budget: new JobBudget(0.0001),
+            rates: RATES,
+            onPrimaryFallback: hook,
+          }),
+        check: (error) => expect(error).toBeInstanceOf(JudgeBudgetExceededError),
+      },
+    ];
+    for (const entry of cases) {
+      const received: unknown[] = [];
+      const budgeted = entry.build((thrown) => received.push(thrown));
+      const caught = await budgeted.judge(REQUEST).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      entry.check(caught);
+      expect(received, entry.name).toHaveLength(0);
+    }
+  });
+
+  it("主が答えたとき・主だけの口・落とし先を直接呼んだときは呼ばれない", async () => {
+    const received: unknown[] = [];
+    const hook = (thrown: unknown): void => {
+      received.push(thrown);
+    };
+    // 主が答える
+    const answering = createBudgetedJudge({
+      judge: primaryFallbackJudge(fixedJudge(stubJudge("jev")).judge, fixedJudge(stubJudge("llm")).judge),
+      budget: new JobBudget(10),
+      rates: RATES,
+      onPrimaryFallback: hook,
+    });
+    await answering.judge(REQUEST);
+    // 主だけの口（合成していない）
+    const single = createBudgetedJudge({
+      judge: fixedJudge(stubJudge("fake")).judge,
+      budget: new JobBudget(10),
+      rates: RATES,
+      onPrimaryFallback: hook,
+    });
+    await single.judge(REQUEST);
+    // 主だけの口（primary はあるが落とし先が無い）
+    const primaryOnly = createBudgetedJudge({
+      judge: { judge: throwingJudge(new Error("落とし先が無い")).judge, primary: throwingJudge(new Error("落とし先が無い")) },
+      budget: new JobBudget(10),
+      rates: RATES,
+      onPrimaryFallback: hook,
+    });
+    await expect(primaryOnly.judge(REQUEST)).rejects.toThrow("落とし先が無い");
+    // 落とし先を直接呼ぶ（再点検と同じ経路。切り替えではない）
+    const direct = createBudgetedJudge({
+      judge: primaryFallbackJudge(throwingJudge(new Error("呼ばれない")), fixedJudge(stubJudge("llm")).judge),
+      budget: new JobBudget(10),
+      rates: RATES,
+      onPrimaryFallback: hook,
+    });
+    await direct.fallback?.judge(REQUEST);
+
+    expect(received).toHaveLength(0);
+  });
+
+  it("口を渡さないときの答え・呼び出しの数・費用は、渡したときと同じ", async () => {
+    const build = (hook?: (error: unknown) => void) =>
+      createBudgetedJudge({
+        judge: primaryFallbackJudge(failingJudge(new Error("主が落ちた"), "jev").judge, fixedJudge(stubJudge("llm"), "llm").judge),
+        budget: new JobBudget(10),
+        rates: RATES,
+        ...(hook === undefined ? {} : { onPrimaryFallback: hook }),
+      });
+    const without = build();
+    let calls = 0;
+    const withHook = build(() => {
+      calls += 1;
+    });
+
+    const first = await without.judge(REQUEST);
+    const second = await withHook.judge(REQUEST);
+
+    expect(second).toEqual(first);
+    expect(withHook.callsByAdapter).toEqual(without.callsByAdapter);
+    expect(withHook.attemptsByAdapter).toEqual(without.attemptsByAdapter);
+    expect(withHook.spentUsd).toBeCloseTo(without.spentUsd, 12);
+    expect(withHook.branch).toEqual(without.branch);
+    expect(calls).toBe(1);
+  });
+});

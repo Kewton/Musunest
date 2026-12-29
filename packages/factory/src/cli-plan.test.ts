@@ -17,6 +17,7 @@ import {
   EXIT_USAGE,
   DEFAULT_RATES,
   FACTORY_VERSION,
+  JEV_API_KEY_ENV,
   PROMPT_VERSION,
   SPEC_ENGINE_VERSION,
   TERRA_RATES,
@@ -64,6 +65,7 @@ import {
 } from "./cli-plan.js";
 import { createFakeJudge } from "./judge-fake.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "./judge.js";
+import { JevAdapterError } from "./judge-jev.js";
 import { OpenAiAdapterError } from "./openai.js";
 import type {
   LlmClient,
@@ -131,6 +133,27 @@ function withSurfaceRelations(output: unknown): unknown {
 
 function structured(output: unknown, usage: LlmUsage | undefined = RECORDED_USAGE): RecordedCall {
   return rawStructured(withSurfaceRelations(output), usage);
+}
+
+/**
+ * 差分の洗い出しの要求から `facetId` の欄と必須の 1 語を除いた写し（Issue #1051）。
+ * 変更前に採った固定値と照らすために使う。
+ */
+function stripDiffFacetId(request: unknown): unknown {
+  const copy = JSON.parse(JSON.stringify(request)) as {
+    schema?: {
+      properties?: {
+        ambiguities?: {
+          items?: { required?: string[]; properties?: Record<string, unknown> };
+        };
+      };
+    };
+  };
+  const items = copy.schema?.properties?.ambiguities?.items;
+  if (items?.properties === undefined || !("facetId" in items.properties)) return request;
+  delete items.properties["facetId"];
+  if (items.required !== undefined) items.required = items.required.filter((name) => name !== "facetId");
+  return copy;
 }
 
 /** 確かめ役の「missing」の答え（指摘を保つ。Issue #967 の試験で使う） */
@@ -710,6 +733,16 @@ interface PlanCliRecordShape {
     readonly attempts: object;
     readonly retries: object;
   }[];
+  /** 判定の主が落ちて切り替わった理由（1 件以上あるときだけ。Issue #1049） */
+  readonly judge_primary_fallbacks?: readonly {
+    readonly stage: string;
+    readonly origin: string;
+    readonly kind: string;
+    readonly status: number | null;
+    readonly count: number;
+  }[];
+  /** 判定の実試行の内訳（jev・llm・fake・unknown の順。1 件以上あるときだけ。Issue #1049） */
+  readonly judge_attempts_by_adapter?: Readonly<Record<string, number>>;
   /** 段の失敗の診断（止まったときだけ。Issue #397） */
   readonly failure?: {
     readonly stage: string;
@@ -1940,8 +1973,9 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
     const judge = createFakeJudge({
       ...catalogAnswers(),
       ...coverAnswers([]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      // Plan は仕分けと裏付けを飛ばし、再点検 1 回で決める（Issue #1050）
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
     const dir = `${directory}/surface-check`;
     const answersPath = "surface-check-answers.json";
@@ -1973,10 +2007,10 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
     expect(record.surface_check.unchecked).toBe(0);
     // 最後まで点検し終えている
     expect(record.surface_check.completed).toBe(true);
-    // 判定の記録（点検の番号・問いの ID・答え・確信度・モデルの版・adapter）
+    // 判定の記録（再点検の分類・根拠の 2 問。点検の番号・問いの ID・答え・確信度・モデルの版・adapter）
     expect(record.surface_check.judgments).toEqual([
-      { check: 1, question_id: "plan-triage:0", answer: "vocabulary-hole", confidence: 0.9, model: "fake-judge", answered_by: "fake" },
-      { check: 1, question_id: "plan-support:0", answer: "supports", confidence: 0.95, model: "fake-judge", answered_by: "fake" },
+      { check: 1, question_id: "plan-recheck-kind:0", answer: "vocabulary-hole", confidence: 0.9, model: "fake-judge", answered_by: "fake" },
+      { check: 1, question_id: "plan-recheck-evidence:0", answer: "記録", confidence: 0.9, model: "fake-judge", answered_by: "fake" },
     ]);
     // 別ファイルの診断（`plan-surface-check.json`）に、申告 1 件の対応が残る
     const diagnostic = await readSurfaceCheck(dir);
@@ -1990,18 +2024,18 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
         reason: "理由",
         constraint_ids: ["記録"],
         doc_version: "v1",
-        stage: "support",
-        classification: "supports",
+        stage: "recheck",
+        classification: "vocabulary-hole",
         adapter: "fake",
-        confidence: 0.95,
-        evidence_id: null,
+        confidence: 0.9,
+        evidence_id: "記録",
       },
     ]);
     // 確定したので Build が流れる
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
-  it("仕分けの束が例外でも、聞き直しで答えが返れば確定し、診断に救われた印（束の例外）が残る", async () => {
+  it("再点検の束が例外でも、聞き直しで答えが返れば確定し、診断に救われた印（束の例外）が残る", async () => {
     const recording = createRecordingClient([
       structured(REQUIREMENT_LIST_OUTPUT),
       structured(REVERSE_CHECK_OUTPUT),
@@ -2011,16 +2045,16 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
     const answering = createFakeJudge({
       ...catalogAnswers(),
       ...coverAnswers([]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
-    // 仕分けの束（1 回目）だけ例外で返し、申告ごとの聞き直し（2 回目）は答える（Issue #1006）
-    let triageCalls = 0;
+    // 再点検の束（1 回目）だけ例外で返し、申告ごとの聞き直し（2 回目）は答える（Issue #1006・#1050）
+    let recheckCalls = 0;
     const judge: Judge = {
       async judge(request: JudgeRequest): Promise<JudgeResponse> {
-        if (Object.keys(request.questions).some((name) => name.startsWith("plan-triage:"))) {
-          triageCalls += 1;
-          if (triageCalls === 1) throw new OpenAiAdapterError("timeout", "秘密の文");
+        if (Object.keys(request.questions).some((name) => name.startsWith("plan-recheck-"))) {
+          recheckCalls += 1;
+          if (recheckCalls === 1) throw new OpenAiAdapterError("timeout", "秘密の文");
         }
         return answering.judge(request);
       },
@@ -2051,14 +2085,15 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
     expect(record.outcome).toBe("confirmed");
     expect(record.surface_check.accepted).toBe(1);
     expect(record.surface_check.unchecked).toBe(0);
-    expect(triageCalls).toBe(2);
+    expect(recheckCalls).toBe(2);
     // 診断ファイルには、束の例外の段・出どころ・種類（救われた印）が残る
     const diagnostic = await readSurfaceCheck(dir);
     expect(diagnostic.claims[0]).toMatchObject({
       index: 0,
-      stage: "support",
-      classification: "supports",
-      bundle_failures: [{ stage: "triage", origin: "llm", kind: "timeout" }],
+      stage: "recheck",
+      classification: "vocabulary-hole",
+      evidence_id: "記録",
+      bundle_failures: [{ stage: "recheck", origin: "llm", kind: "timeout" }],
     });
     // 答えが返ったので、未点検の例外の欄は持たない。文も載らない
     expect(diagnostic.claims[0]).not.toHaveProperty("unchecked_origin");
@@ -2134,7 +2169,7 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
     expect(lines.some((line) => line.includes("not-stated"))).toBe(true);
   });
 
-  it("裏付けの予算が尽きても、仕分けまでに得た分類と判定が plan-record に残る（completed は false）", async () => {
+  it("再点検の前に予算が尽きると、申告は「未実行」のまま残る（completed は false）", async () => {
     const hugeUsage: LlmUsage = {
       inputTokens: 0,
       cachedInputTokens: 0,
@@ -2148,30 +2183,13 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
         { id: "U-1", requirementId: "R-2", part: "部分 1", constraintIds: ["合計"], reason: "理由 1", alternative: "代案 1" },
       ],
     };
+    // 洗い出しの応答で予算を使い切る → 再点検の予約が失敗する
     const recording = createRecordingClient([
       structured(REQUIREMENT_LIST_OUTPUT),
       structured(REVERSE_CHECK_OUTPUT),
-      structured(surface),
+      structured(surface, hugeUsage),
     ]);
-    // 仕分けの判定は答えつつ、巨大な usage（LLM の adapter）で予算を使い切る → 裏付けの予約が失敗する
-    const triageAnswers: Record<string, JudgeAnswer> = {
-      [surfaceTriageQuestionName(0)]: choice("not-a-problem", 0.9),
-      [surfaceTriageQuestionName(1)]: choice("vocabulary-hole", 0.9),
-    };
-    const judge: Judge = {
-      async judge(request: JudgeRequest): Promise<JudgeResponse> {
-        const answers: Record<string, JudgeAnswer> = {};
-        let triage = false;
-        for (const name of Object.keys(request.questions)) {
-          if (name.startsWith("plan-triage:")) triage = true;
-          answers[name] = triageAnswers[name] ?? choice("supports", 0.9);
-        }
-        // 仕分けの呼び出しだけ巨大な usage（LLM の adapter）で予算を使い切る → 裏付けの予約が失敗する
-        return triage
-          ? { answers, inputTokens: 0, usage: hugeUsage, model: "judge", answeredBy: "llm" }
-          : { answers, inputTokens: 0, model: "judge", answeredBy: "fake" };
-      },
-    };
+    const judge = createFakeJudge({ ...catalogAnswers(), ...coverAnswers([]) });
     const dir = `${directory}/surface-check-partial`;
     const answersPath = "surface-check-partial-answers.json";
     const spy = vi.spyOn(runModule, "runGeneration");
@@ -2199,16 +2217,17 @@ describe("P3 の申告の点検を plan-record.json の surface_check に残す�
     expect(record.outcome).toBe("stopped");
     expect(record.failure?.stage).toBe("surface-check");
     expect(record.failure?.kind).toBe("budget");
-    // 途中までの分類と判定が記録に残る（全件 0 と区別できる）
+    // 再点検の前に止まったので、件数も判定の行も空で、完了の印は偽（Issue #1050）
     expect(record.surface_check.completed).toBe(false);
-    expect(record.surface_check.dropped).toBe(1);
-    expect(record.surface_check.judgments).toHaveLength(2);
-    expect(record.surface_check.judgments.map((judgment) => judgment.answer)).toEqual(["not-a-problem", "vocabulary-hole"]);
-    // 途中停止でも、申告 1 件ずつの診断が別ファイルに残る（落とした 1 件目と、裏付けの前に止まった 2 件目）
+    expect(record.surface_check.accepted).toBe(0);
+    expect(record.surface_check.dropped).toBe(0);
+    expect(record.surface_check.judgments).toEqual([]);
+    // 途中停止でも、申告 1 件ずつの診断が別ファイルに残る（どちらも「未実行」）
     const diagnostic = await readSurfaceCheck(dir);
-    expect(diagnostic.claims).toHaveLength(2);
-    expect(diagnostic.claims[0]).toMatchObject({ index: 0, stage: "triage", classification: "not-a-problem" });
-    expect(diagnostic.claims[1]).toMatchObject({ index: 1, stage: "triage", classification: "vocabulary-hole" });
+    expect(diagnostic.claims).toEqual([
+      expect.objectContaining({ index: 0, stage: "unexecuted", classification: "unexecuted" }),
+      expect.objectContaining({ index: 1, stage: "unexecuted", classification: "unexecuted" }),
+    ]);
   });
 
   it("最初の判定の予約が失敗しても、診断ファイルに全申告が未実行で残る（申告 0 件と区別できる）", async () => {
@@ -2404,8 +2423,9 @@ describe("差分点検でも、受理・未点検・途中停止の記録を pla
     const judge = createFakeJudge({
       ...catalogAnswers(),
       ...coverAnswers(["A:Q1-1", "A:Q1-2", "A:Q1-3"]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      // Plan は仕分けと裏付けを飛ばし、再点検 1 回で決める（Issue #1050）
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
     const dir = `${directory}/diff-accepted`;
     const answersPath = "diff-accepted-answers.json";
@@ -2434,14 +2454,14 @@ describe("差分点検でも、受理・未点検・途中停止の記録を pla
     expect(record.surface_check.accepted).toBe(1);
     expect(record.surface_check.completed).toBe(true);
     expect(record.surface_check.judgments.map((judgment) => judgment.question_id)).toEqual([
-      "plan-triage:0",
-      "plan-support:0",
+      "plan-recheck-kind:0",
+      "plan-recheck-evidence:0",
     ]);
     expect(record.diff_reviews).toEqual([{ round: 1, added: 3, open_issues: 0, accepted_unwritable: 1, out_of_scope: NO_CLI_OUT_OF_SCOPE, inherit: cliInherit({ no_parent: 3 }) }]);
     // 別ファイルの診断に、差分の申告 1 件が残る
     const diagnostic = await readSurfaceCheck(dir);
     expect(diagnostic.claims).toEqual([
-      expect.objectContaining({ index: 0, requirement_id: "R:A:Q1-1", stage: "support", classification: "supports" }),
+      expect.objectContaining({ index: 0, requirement_id: "R:A:Q1-1", stage: "recheck", classification: "vocabulary-hole" }),
     ]);
     expect(spy).toHaveBeenCalledTimes(1);
   });
@@ -2551,7 +2571,7 @@ describe("差分点検でも、受理・未点検・途中停止の記録を pla
     ]);
   });
 
-  it("差分の点検の裏付けが途中で止まっても、仕分けまでの記録が plan-record に残る（completed は false）", async () => {
+  it("差分の点検の再点検の前に予算が尽きると、申告は「未実行」のまま残る（completed は false）", async () => {
     const hugeUsage: LlmUsage = {
       inputTokens: 0,
       cachedInputTokens: 0,
@@ -2563,23 +2583,11 @@ describe("差分点検でも、受理・未点検・途中停止の記録を pla
       structured(REVERSE_CHECK_OUTPUT),
       structured(SURFACE_THREE),
       structured(QUESTIONS_THREE),
-      structured(DIFF_TWO),
+      // 差分の洗い出しの応答で予算を使い切る → 差分の申告の再点検の予約が失敗する
+      structured(DIFF_TWO, hugeUsage),
     ]);
     const inner = createFakeJudge({ ...catalogAnswers(), ...coverAnswers(["A:Q1-1", "A:Q1-2", "A:Q1-3"]) });
-    const triageAnswers: Record<string, JudgeAnswer> = {
-      [surfaceTriageQuestionName(0)]: choice("not-a-problem", 0.9),
-      [surfaceTriageQuestionName(1)]: choice("vocabulary-hole", 0.9),
-    };
-    const judge: Judge = {
-      async judge(request: JudgeRequest): Promise<JudgeResponse> {
-        const hasTriage = Object.keys(request.questions).some((name) => name.startsWith("plan-triage:"));
-        if (!hasTriage) return inner.judge(request);
-        const answers: Record<string, JudgeAnswer> = {};
-        for (const name of Object.keys(request.questions)) answers[name] = triageAnswers[name] ?? choice("supports", 0.9);
-        // 仕分けの呼び出しだけ巨大な usage で予算を使い切る → 裏付けの予約が失敗する
-        return { answers, inputTokens: 0, usage: hugeUsage, model: "judge", answeredBy: "llm" };
-      },
-    };
+    const judge: Judge = { judge: (request) => inner.judge(request) };
     const dir = `${directory}/diff-partial`;
     const answersPath = "diff-partial-answers.json";
     const spy = vi.spyOn(runModule, "runGeneration");
@@ -2606,13 +2614,19 @@ describe("差分点検でも、受理・未点検・途中停止の記録を pla
     const record = await readPlanRecord(dir);
     expect(record.outcome).toBe("stopped");
     expect(record.failure?.stage).toBe("surface-check");
-    // 仕分けまでに得た分類と判定が残る（全件 0 と区別できる）
+    expect(record.failure?.kind).toBe("budget");
+    // 再点検の前に止まったので、件数も判定の行も空で、完了の印は偽（Issue #1050）
     expect(record.surface_check.completed).toBe(false);
-    expect(record.surface_check.dropped).toBe(1);
-    expect(record.surface_check.judgments).toHaveLength(2);
+    expect(record.surface_check.accepted).toBe(0);
+    expect(record.surface_check.dropped).toBe(0);
+    expect(record.surface_check.judgments).toEqual([]);
     expect(record.diff_reviews).toEqual([{ round: 1, added: 3, open_issues: 0, accepted_unwritable: 0, out_of_scope: NO_CLI_OUT_OF_SCOPE, inherit: cliInherit({ no_parent: 3 }) }]);
+    // 全申告が「未実行」で別ファイルに残る
     const diagnostic = await readSurfaceCheck(dir);
-    expect(diagnostic.claims.map((claim) => claim.classification)).toEqual(["not-a-problem", "vocabulary-hole"]);
+    expect(diagnostic.claims.map((claim) => [claim.stage, claim.classification])).toEqual([
+      ["unexecuted", "unexecuted"],
+      ["unexecuted", "unexecuted"],
+    ]);
   });
 });
 
@@ -2673,8 +2687,9 @@ describe("点検の番号を plan-record に残し、判定・診断を一意に
     ]);
     const judge = createFakeJudge({
       ...catalogAnswers(),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      // Plan は仕分けと裏付けを飛ばし、再点検 1 回で決める（Issue #1050）
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
     const dir = `${directory}/check-number`;
     const answersPath = "check-number-answers.json";
@@ -2714,16 +2729,16 @@ describe("点検の番号を plan-record に残し、判定・診断を一意に
     expect(record.outcome).toBe("stopped");
     expect(record.failure?.stage).toBe("surface-check");
     expect(record.failure?.kind).toBe("budget");
-    // 判定は、点検の番号（1=初回）つき。同じ問いの名前（添字 0）が点検で区別できる
+    // 判定は、点検の番号（1=初回）つき。再点検の 2 問が点検 1 に残る
     expect(record.surface_check.judgments.map((judgment) => [judgment.check, judgment.question_id])).toEqual([
-      [1, "plan-triage:0"],
-      [1, "plan-support:0"],
+      [1, "plan-recheck-kind:0"],
+      [1, "plan-recheck-evidence:0"],
     ]);
     expect(record.surface_check.completed).toBe(false);
     // 診断も点検の番号つき。申告 0 件の点検（2）は空、途中停止の点検（3）は未実行
     const diagnostic = await readSurfaceCheck(dir);
     expect(diagnostic.claims.map((claim) => [claim.check, claim.index, claim.classification])).toEqual([
-      [1, 0, "supports"],
+      [1, 0, "vocabulary-hole"],
       [3, 0, "unexecuted"],
     ]);
     // 差分点検の記録は往復ごとに 2 件（停止した往復も数える）
@@ -2779,8 +2794,9 @@ describe("差分点検・§3：受理済み申告の再申告を除いた記録�
     const judge = createFakeJudge({
       ...catalogAnswers(),
       ...coverAnswers(["A:Q1-1"]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      // Plan は仕分けと裏付けを飛ばし、再点検 1 回で決める（Issue #1050）
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
     const dir = `${directory}/dedup-record`;
     const answersPath = "dedup-answers.json";
@@ -2849,8 +2865,9 @@ describe("差分点検・§3：受理済み申告の再申告を除いた記録�
     const judge = createFakeJudge({
       ...catalogAnswers(),
       ...coverAnswers(["A:Q1-1"]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      // Plan は仕分けと裏付けを飛ばし、再点検 1 回で決める（Issue #1050）
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
     const dir = `${directory}/dedup-stop`;
     const answersPath = "dedup-stop-answers.json";
@@ -2917,8 +2934,9 @@ describe("差分点検・§3：受理済み申告の再申告を除いた記録�
     const judge = createFakeJudge({
       ...catalogAnswers(),
       ...coverAnswers(["A:Q1-1"]),
-      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
-      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+      // Plan は仕分けと裏付けを飛ばし、再点検 1 回で決める（Issue #1050）
+      [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
     });
     const dir = `${directory}/dedup-constraint-stop`;
     const answersPath = "dedup-constraint-stop-answers.json";
@@ -5257,6 +5275,7 @@ function relationResult(): PlanResult {
         revision: 2,
         issueId: "OI:relation:1",
         requirementId: "R:A:Q1-1",
+        facetId: null,
         relation: "same-as-answer",
         answerId: "A:Q1-1",
         check: "passed",
@@ -5267,6 +5286,7 @@ function relationResult(): PlanResult {
         revision: 2,
         issueId: "OI:relation:2",
         requirementId: "R:A:Q1-1",
+        facetId: null,
         relation: "new",
         answerId: null,
         check: "not-applicable",
@@ -5297,6 +5317,7 @@ describe("差分の洗い出しの関係を、別ファイルの trace と plan-
         revision: 2,
         issue_id: "OI:relation:1",
         requirement_id: "R:A:Q1-1",
+        facet_id: null,
         relation: "same-as-answer",
         answer_id: "A:Q1-1",
         check: "passed",
@@ -5307,6 +5328,7 @@ describe("差分の洗い出しの関係を、別ファイルの trace と plan-
         revision: 2,
         issue_id: "OI:relation:2",
         requirement_id: "R:A:Q1-1",
+        facet_id: null,
         relation: "new",
         answer_id: null,
         check: "not-applicable",
@@ -5476,7 +5498,8 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
   /**
    * 間の要件の判定で止まる**実経路**の走り（Review 指摘 7）。2 往復で、孫 R:A:Q2-1 が aggregation を開き、
    * 中間 R:A:Q1-1 が 1 往復目の差分の目録で aggregation を「決まっている」と判定されているので、
-   * 孫は引き継がず止まる。判定値は注入せず、偽の判定の実応答で走らせ、実際に書いたファイルを読む。
+   * 孫は引き継がず止まる。新しい規則（Issue #1043）が働き、孫の aggregation は D:ancestor で閉じる
+   * （3 往復目に問わない）。判定値は注入せず、偽の判定の実応答で走らせ、実際に書いたファイルを読む。
    */
   async function runStoppedInherit(): Promise<{ readonly result: PlanResult; readonly dir: string }> {
     const source = "タスクを記録する。件数を合計する。";
@@ -5503,9 +5526,6 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
       // 2 往復目：R:A:Q1-1 の counted-state に答える
       structured(inheritedQuestion("OI:catalog:R:A:Q1-1:counted-state")),
       structured(SURFACE_CLEAR),
-      // 3 往復目：孫の aggregation は止まって開いたままなので、問いを出して答える
-      structured(inheritedQuestion("OI:catalog:R:A:Q2-1:aggregation")),
-      structured(SURFACE_CLEAR),
       ...recordedRunFromPlan(),
     ]);
     const judge = createFakeJudge({
@@ -5514,8 +5534,7 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
       ...catalogUnspecifiedFor({ "R:A:Q1-1": ["counted-state"] }, ["R:A:Q1-1"]),
       // 孫 R:A:Q2-1 は aggregation を開く（中間で「決まっている」なので止まり、引き継がない）
       ...catalogUnspecifiedFor({ "R:A:Q2-1": ["aggregation"] }, ["R:A:Q2-1"]),
-      ...catalogUnspecifiedFor({}, ["R:A:Q3-1"]),
-      ...coverAnswers(["A:Q1-1", "A:Q2-1", "A:Q3-1"]),
+      ...coverAnswers(["A:Q1-1", "A:Q2-1"]),
     });
     const dir = `${directory}/stopped-inherit-1016`;
     const planSpy = vi.spyOn(planRunModule, "runPlan");
@@ -5550,8 +5569,28 @@ describe("引き継ぎの新しい欄を、該当するときだけ記録と CLI
       readonly diff_reviews: readonly { readonly inherit: Record<string, unknown> }[];
     };
     expect(record.diff_reviews[1]?.inherit["stopped_at_intermediate"]).toBe(1);
-    // 孫 R:A:Q2-1 の aggregation は引き継がず（開いたまま or 問いで閉じる）——祖先引き継ぎの件数は 0
+    // 孫 R:A:Q2-1 の aggregation は引き継がず（新しい規則で D:ancestor で閉じる）——祖先引き継ぎの件数は 0
     expect(result.diffReviews[1]?.inherit.ancestorInherited).toBeUndefined();
+    // 新しい規則（Issue #1043）：孫の aggregation は D:ancestor で閉じ、記録に answer_id が出る
+    expect(result.closedByAncestor).toEqual([
+      {
+        issueId: "OI:catalog:R:A:Q2-1:aggregation",
+        facetId: "aggregation",
+        ancestorRequirementId: "R:A:Q1-1",
+        answerId: "A:Q1-1",
+      },
+    ]);
+    const recordWithAncestor = record as unknown as {
+      readonly closed_by_ancestor?: readonly Record<string, unknown>[];
+    };
+    expect(recordWithAncestor.closed_by_ancestor).toEqual([
+      {
+        issue_id: "OI:catalog:R:A:Q2-1:aggregation",
+        facet_id: "aggregation",
+        ancestor_requirement_id: "R:A:Q1-1",
+        answer_id: "A:Q1-1",
+      },
+    ]);
   });
 
   /**
@@ -6605,6 +6644,12 @@ describe("既定を当てなかった件数と根拠の祖先を、該当する�
   it("規則が働いた走りの要求・記録・trace・確認の本文のバイト列を固定する（Issue #1036）", async () => {
     const { recording, dir, logLines } = await runDefaultAncestor();
     const requests = await sha256Hex(JSON.stringify({ structured: recording.structured, tools: recording.tools }));
+    const requestsWithoutFacetId = await sha256Hex(
+      JSON.stringify({
+        structured: recording.structured.map((request) => stripDiffFacetId(request)),
+        tools: recording.tools,
+      }),
+    );
     const planRecord = await sha256Hex(await fs.readFile(`${dir}/${PLAN_CLI_RECORD_FILE}`, "utf8"));
     const trace = await sha256Hex(await fs.readFile(`${dir}/${PLAN_CATALOG_TRACE_FILE}`, "utf8"));
     const start = logLines.indexOf("この仕様で作ります。");
@@ -6612,11 +6657,142 @@ describe("既定を当てなかった件数と根拠の祖先を、該当する�
     const bodyLines = start < 0 ? [] : logLines.slice(start, end < 0 ? undefined : end);
     const confirmationBody = await sha256Hex(bodyLines.join("\n"));
     expect({ requests, planRecord, trace, confirmationBody }).toEqual({
-      requests: "74b94d6ee95e8591f4561be36773baebb7fd817766d64c4dd1bf1445a2448b83",
+      // 要求は差分の洗い出しの schema に facetId の欄と必須の 1 語が入る分だけ変わる（Issue #1051）
+      requests: "8d8debb75df25f552a27f1783ae38d671a47ee0359b5db11a2931234a679c154",
       planRecord: "8626a4aee7947c5953e3b364684256eb3e1ef47957a7a1678991402628e469cf",
       trace: "50e50b0570f89c4ab624181614e2ff89920a3b1dd8e0bd7ae7a79cb2028891dd",
       confirmationBody: "14fa15dc7604d0b7ab633508ccc968c38ee835fbce7c2b0df1bb655d2471fc3e",
     });
+    // 差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しは、変更前の固定値と同じ（Issue #1051）
+    expect(requestsWithoutFacetId).toBe("74b94d6ee95e8591f4561be36773baebb7fd817766d64c4dd1bf1445a2448b83");
+  });
+});
+
+// ── Issue #1049：切り替えがあった CLI の記録に欄が出て、無ければ欄の名前も出ない ─────────────
+
+describe("切り替えがあった CLI の記録に欄が出て、無ければ欄の名前も出ない（Issue #1049）", () => {
+  const MARK = "MARK_CLI_FALLBACK_422";
+
+  async function runCliPlanOnlyWithJudge(
+    dir: string,
+    withFallback: boolean,
+  ): Promise<{ readonly code: number; readonly text: string }> {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_CLEAR),
+    ]);
+    const base = createFakeJudge({ ...catalogAnswers(), ...coverAnswers([]) });
+    const primary: Judge = {
+      source: "jev",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        if (Object.keys(request.questions).some((name) => name.startsWith("catalog"))) {
+          throw new JevAdapterError("invalidRequest", MARK, 422);
+        }
+        const response = await base.judge(request);
+        return { ...response, answeredBy: "jev" };
+      },
+    };
+    const innerLlm = createFakeJudge({ ...catalogAnswers(), ...coverAnswers([]) }, { model: "fake-llm" });
+    const llm: Judge = {
+      source: "llm",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        const response = await innerLlm.judge(request);
+        return { ...response, answeredBy: "llm" };
+      },
+    };
+    const answersPath = "cli-1049-answers.json";
+    const code = await runCli({
+      argv: ["--", "request.txt", "--out", dir, "--plan-only", "--answers", answersPath],
+      env: { [API_KEY_ENV]: "sk-FAKE", ...(withFallback ? { [JEV_API_KEY_ENV]: "jev-key" } : {}) },
+      readFile: async (path) => (path === answersPath ? JSON.stringify({}) : SOURCE_TEXT),
+      writeFile: async (path, text) => {
+        await fs.writeFile(path, text, "utf8");
+      },
+      makeDirectory: async (path) => {
+        await fs.mkdir(path, { recursive: true });
+      },
+      loadDocuments: async () => [],
+      makeClient: () => recording.client,
+      makeJevJudge: () => primary,
+      makeLlmJudge: () => llm,
+      now: () => 0,
+      log: () => {},
+    });
+    return { code, text: await fs.readFile(`${dir}/${PLAN_CLI_RECORD_FILE}`, "utf8") };
+  }
+
+  it("切り替えがあれば欄が出て例外の文は出ず、無ければ欄の名前も出ない", async () => {
+    const withDir = `${directory}/cli-1049-with-fallback`;
+    const withFallback = await runCliPlanOnlyWithJudge(withDir, true);
+    expect(withFallback.code).toBe(EXIT_OK);
+    const record = JSON.parse(withFallback.text) as Record<string, unknown>;
+    expect(record["judge_primary_fallbacks"]).toEqual([
+      { stage: "catalog", origin: "jev", kind: "invalidRequest", status: 422, count: 1 },
+    ]);
+    expect(record["judge_attempts_by_adapter"]).toEqual({ jev: 2, llm: 1, fake: 0, unknown: 0 });
+    expect(withFallback.text).not.toContain(MARK);
+
+    const withoutDir = `${directory}/cli-1049-without-fallback`;
+    const withoutFallback = await runCliPlanOnlyWithJudge(withoutDir, false);
+    expect(withoutFallback.code).toBe(EXIT_OK);
+    const plain = JSON.parse(withoutFallback.text) as Record<string, unknown>;
+    expect(plain).not.toHaveProperty("judge_primary_fallbacks");
+    expect(plain).not.toHaveProperty("judge_attempts_by_adapter");
+    expect(withoutFallback.text).not.toContain("judge_primary_fallbacks");
+    expect(withoutFallback.text).not.toContain("judge_attempts_by_adapter");
+  });
+});
+
+// ── Issue #1051：系統の祖先で既定が閉じた観点を、聞き直さず既定で閉じた記録 ────────────
+
+describe("系統の祖先で既定が閉じた観点を既定で閉じた記録（Issue #1051）", () => {
+  it("closed_by_root_default は closed_by_ancestor の直後、該当するときだけ出る", () => {
+    const base = relationResult();
+    const plain = buildPlanCliRecord({
+      result: { ...base, closedByAncestor: [] } as unknown as PlanResult,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    expect(plain).not.toHaveProperty("closed_by_root_default");
+
+    const withBoth = buildPlanCliRecord({
+      result: {
+        ...base,
+        closedByAncestor: [
+          { issueId: "OI-ancestor", facetId: "aggregation", ancestorRequirementId: "R-1" },
+        ],
+        closedByRootDefault: [
+          {
+            issueId: "OI-root-default",
+            facetId: "period",
+            defaultRequirementId: "R-1",
+            decisionId: "D:default:OI:catalog:R-1:period",
+            critical: true,
+          },
+        ],
+      } as unknown as PlanResult,
+      transcript: createPlanTranscript(),
+      budgetUsd: 10,
+      planId: "plan-1",
+    });
+    const keys = Object.keys(withBoth);
+    const ancestorIndex = keys.indexOf("closed_by_ancestor");
+    expect(ancestorIndex).toBeGreaterThanOrEqual(0);
+    expect(keys.indexOf("closed_by_root_default")).toBe(ancestorIndex + 1);
+    expect(withBoth.closed_by_ancestor).toEqual([
+      { issue_id: "OI-ancestor", facet_id: "aggregation", ancestor_requirement_id: "R-1" },
+    ]);
+    expect(withBoth.closed_by_root_default).toEqual([
+      {
+        issue_id: "OI-root-default",
+        facet_id: "period",
+        default_requirement_id: "R-1",
+        decision_id: "D:default:OI:catalog:R-1:period",
+        critical: true,
+      },
+    ]);
   });
 });
 

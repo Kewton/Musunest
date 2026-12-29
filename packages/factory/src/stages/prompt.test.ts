@@ -9,6 +9,7 @@ import { CONTRACT_DIR, packageFile, semanticsFile, vocabularyFile } from "@musun
 import { estimateInputUpperBoundTokens, structuredInputParts } from "../call.js";
 import { CallGateway } from "../call.js";
 import { JobBudget, estimateMaxCostUsd, type TokenRates } from "../budget.js";
+import { AGENT_LIMITS } from "../limits.js";
 import type { LlmClient, LlmStructuredRequest, LlmStructuredResponse, LlmToolResponse } from "../llm.js";
 import { OpenAiIncompleteError } from "../openai.js";
 import {
@@ -70,6 +71,42 @@ const PLAN: StructuredPlan<NValue> = { request: REQUEST, check: checkN };
 
 /** 拒否（refusal）を表す誤り（adapter が投げる形をまねる。#302） */
 const refusalError = (): Error => Object.assign(new Error("モデルが拒否しました"), { kind: "refusal" });
+
+/** Issue #1048 の試験で使う台本の 1 段（応答の値・投げる誤り・呼ばれたときの処理） */
+interface ScriptedPromptStep {
+  readonly output?: unknown;
+  readonly failWith?: Error;
+  readonly onCall?: () => void;
+}
+
+function createScriptedPromptClient(steps: readonly ScriptedPromptStep[]): {
+  readonly client: LlmClient;
+  readonly requests: LlmStructuredRequest[];
+} {
+  const requests: LlmStructuredRequest[] = [];
+  let index = 0;
+  const client: LlmClient = {
+    async callStructured<T>(request: LlmStructuredRequest): Promise<LlmStructuredResponse<T>> {
+      requests.push(request);
+      const step = steps[index];
+      index += 1;
+      if (step === undefined) throw new Error("台本が尽きました");
+      step.onCall?.();
+      if (step.failWith !== undefined) throw step.failWith;
+      return { output: step.output as T, usage: undefined };
+    },
+    async callWithTools(): Promise<LlmToolResponse> {
+      throw new Error("使わない");
+    },
+  };
+  return { client, requests };
+}
+
+const adapterMalformedError = (malformedKind?: string): Error =>
+  malformedKind === undefined
+    ? Object.assign(new Error("形の誤り"), { kind: "malformed" })
+    : Object.assign(new Error("形の誤り"), { kind: "malformed", malformedKind });
+const adapterHttpError = (status: number): Error => Object.assign(new Error("HTTP の誤り"), { kind: "http", status });
 
 describe("規則とデータを分ける（02 §2.2）", () => {
   it("規則は instructions に、データは input にだけ置く", () => {
@@ -1085,5 +1122,291 @@ describe("HTTP 停止の補足を、段の失敗まで落とさない（Issue #8
     if (outcome.ok) return;
     expect(outcome.failure.kind).toBe("balance");
     expect(httpOf(outcome.failure)).toBeUndefined();
+  });
+});
+
+// ── Issue #1048：adapter の形の誤り（読めない応答）は、頼まれた段だけ 1 回聞き直す ──
+
+describe("構造化出力が読めないとき、頼まれた段だけ 1 回だけ聞き直す（Issue #1048）", () => {
+  const TEST_RATES: TokenRates = { inputPerToken: 0.000001, cachedInputPerToken: 0.0000005, outputPerToken: 0.000002 };
+
+  function retryPlan(options: {
+    readonly onShapeRejected?: (rejection: ShapeRejection) => void;
+    readonly onMalformedRetry?: () => void;
+  } = {}): StructuredPlan<NValue> {
+    return {
+      request: REQUEST,
+      check: checkN,
+      retryMalformed: true,
+      ...(options.onShapeRejected === undefined ? {} : { onShapeRejected: options.onShapeRejected }),
+      ...(options.onMalformedRetry === undefined ? {} : { onMalformedRetry: options.onMalformedRetry }),
+    };
+  }
+
+  it("読めない → 正常：2 本送り、2 本目は 1 本目とバイト列で同じ。形のやり直しは 1、形に落ちた応答の口は 0 回、聞き直しの口は 1 回", async () => {
+    const shapeRejections: ShapeRejection[] = [];
+    const retriesObserved: number[] = [];
+    const scripted = createScriptedPromptClient([{ failWith: adapterMalformedError() }, { output: { n: 7 } }]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await callStructuredChecked(
+      gateway,
+      retryPlan({
+        onShapeRejected: (rejection) => shapeRejections.push(rejection),
+        onMalformedRetry: () => retriesObserved.push(gateway.retryCounts.shape),
+      }),
+    );
+    expect(outcome).toEqual({ ok: true, value: { n: 7 }, output: { n: 7 } });
+    expect(scripted.requests).toHaveLength(2);
+    // 2 回目は 1 回目とバイト列で同じ要求（読めた応答が無いので、前回の応答・問題の塊を足さない）
+    expect(JSON.stringify(scripted.requests[1])).toBe(JSON.stringify(scripted.requests[0]));
+    expect(scripted.requests[1]?.input).toBe(REQUEST.input);
+    // 形のやり直しを 1 つ数え、形に落ちた応答の口は呼ばない
+    expect(gateway.retryCounts.shape).toBe(1);
+    expect(shapeRejections).toEqual([]);
+    // 聞き直しの口は 1 回、形のやり直しを数える前に呼ばれる
+    expect(retriesObserved).toEqual([0]);
+  });
+
+  it("読めない → 読めない：2 本で止まり、malformed・試行 2・問題は空。http の補足は残す（試行 2、形のやり直しの行 1 つ）", async () => {
+    const scripted = createScriptedPromptClient([
+      { failWith: adapterMalformedError("schema") },
+      { failWith: adapterMalformedError("not-json") },
+    ]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1, recordMalformedKinds: true });
+    const outcome = await callStructuredChecked(gateway, retryPlan());
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure).toEqual({
+      kind: "malformed",
+      attempts: 2,
+      problems: [],
+      // 種類の印は 2 回目の応答のもの
+      malformedKind: "not-json",
+      http: {
+        http_status: null,
+        attempts: 2,
+        history: [{ attempt: 1, status: null, kind: "malformed", reason: "shape", retry: "started" }],
+      },
+    });
+    expect(scripted.requests).toHaveLength(2);
+    expect(JSON.stringify(scripted.requests[1])).toBe(JSON.stringify(scripted.requests[0]));
+    expect(gateway.retryCounts.shape).toBe(1);
+  });
+
+  it("読めない → 検査に落ちる：2 本で止まり、問題は 2 回目のもの。形に落ちた応答の口は番号 2 で 1 回", async () => {
+    const shapeRejections: ShapeRejection[] = [];
+    const scripted = createScriptedPromptClient([{ failWith: adapterMalformedError() }, { output: { bad: true } }]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await callStructuredChecked(
+      gateway,
+      retryPlan({ onShapeRejected: (rejection) => shapeRejections.push(rejection) }),
+    );
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure).toEqual({
+      kind: "malformed",
+      attempts: 2,
+      problems: [{ field: "n", message: "数であること" }],
+    });
+    expect(scripted.requests).toHaveLength(2);
+    expect(gateway.retryCounts.shape).toBe(1);
+    expect(shapeRejections).toEqual([
+      { attempt: 2, output: { bad: true }, problems: [{ field: "n", message: "数であること" }] },
+    ]);
+  });
+
+  it("検査に落ちる → 読めない：2 本で止まり、失敗は今と同じ（試行 1・問題は空）", async () => {
+    const steps: readonly ScriptedPromptStep[] = [{ output: { bad: true } }, { failWith: adapterMalformedError() }];
+    const scripted = createScriptedPromptClient(steps);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await callStructuredChecked(gateway, retryPlan());
+    const plainScripted = createScriptedPromptClient(steps);
+    const plainOutcome = await callStructuredChecked(makeGateway(plainScripted.client, { maxAttempts: 1 }), PLAN);
+    expect(outcome).toEqual(plainOutcome);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    if (outcome.failure.kind !== "malformed") return;
+    expect(outcome.failure.attempts).toBe(1);
+    expect(outcome.failure.problems).toEqual([]);
+    expect(scripted.requests).toHaveLength(2);
+    expect(gateway.retryCounts.shape).toBe(1);
+  });
+
+  it("読めない → 予算で始まらない：budget で止まり、1 回目の予約は残る", async () => {
+    const firstCost = estimateMaxCostUsd({
+      inputTokens: estimateInputUpperBoundTokens(structuredInputParts(REQUEST)),
+      maxOutputTokens: REQUEST.maxOutputTokens,
+      rates: TEST_RATES,
+    });
+    const budget = new JobBudget(firstCost);
+    const scripted = createScriptedPromptClient([{ failWith: adapterMalformedError() }, { output: { n: 7 } }]);
+    const gateway = new CallGateway({
+      client: scripted.client,
+      budget,
+      rates: TEST_RATES,
+      now: () => 0,
+      deadline: 60_000,
+      maxAttempts: 1,
+    });
+    const outcome = await callStructuredChecked(gateway, retryPlan());
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("budget");
+    // 2 回目は予算の門で始まらない（実呼び出しは 1 回だけ）・1 回目の予約は残る
+    expect(scripted.requests).toHaveLength(1);
+    expect(gateway.attempts.started).toBe(1);
+    expect(gateway.attempts.not_started.budget).toBe(1);
+    // 聞き直しは次の呼び出しの門より前に決まり、形のやり直しを 1 つ数えている
+    expect(gateway.retryCounts.shape).toBe(1);
+    expect(budget.reservedUsd).toBe(firstCost);
+    expect(budget.spentUsd).toBe(0);
+  });
+
+  it("読めない → 締切で始まらない：deadline で止まる", async () => {
+    let now = 0;
+    const scripted = createScriptedPromptClient([
+      { failWith: adapterMalformedError(), onCall: () => { now = 60_000; } },
+      { output: { n: 7 } },
+    ]);
+    const gateway = new CallGateway({
+      client: scripted.client,
+      budget: new JobBudget(10),
+      rates: TEST_RATES,
+      now: () => now,
+      deadline: 60_000,
+      maxAttempts: 1,
+    });
+    const outcome = await callStructuredChecked(gateway, retryPlan());
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("deadline");
+    expect(scripted.requests).toHaveLength(1);
+    expect(gateway.attempts.started).toBe(1);
+    expect(gateway.attempts.not_started.deadline).toBe(1);
+    expect(gateway.retryCounts.shape).toBe(1);
+  });
+
+  it("読めない → 呼び出しの上限で始まらない：callLimit で止まる", async () => {
+    const scripted = createScriptedPromptClient([{ failWith: adapterMalformedError() }, { output: { n: 7 } }]);
+    const gateway = new CallGateway({
+      client: scripted.client,
+      budget: new JobBudget(10),
+      rates: TEST_RATES,
+      now: () => 0,
+      deadline: 60_000,
+      maxAttempts: 1,
+      limits: { ...AGENT_LIMITS, callCount: 1 },
+    });
+    const outcome = await callStructuredChecked(gateway, retryPlan());
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("callLimit");
+    expect(scripted.requests).toHaveLength(1);
+    expect(gateway.attempts.started).toBe(1);
+    expect(gateway.attempts.not_started.limit).toBe(1);
+    expect(gateway.retryCounts.shape).toBe(1);
+  });
+
+  it("拒否・未完了・要求の不正・残高・404：聞き直さず 1 本で止まる", async () => {
+    const cases = [
+      { name: "拒否", error: refusalError(), kind: "refused" },
+      {
+        name: "未完了",
+        error: new OpenAiIncompleteError("max_output_tokens", undefined, "応答が完了していません"),
+        kind: "incomplete",
+      },
+      {
+        name: "要求の不正",
+        error: Object.assign(new Error("要求の不正"), { kind: "invalidRequest", code: "invalid_json_schema" }),
+        kind: "invalidRequest",
+      },
+      { name: "残高", error: Object.assign(new Error("残高"), { kind: "balance" }), kind: "balance" },
+      { name: "404", error: adapterHttpError(404), kind: "http" },
+    ] as const;
+    for (const entry of cases) {
+      const scripted = createScriptedPromptClient([{ failWith: entry.error }, { output: { n: 7 } }]);
+      const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+      let malformedRetries = 0;
+      const outcome = await callStructuredChecked(
+        gateway,
+        retryPlan({ onMalformedRetry: () => { malformedRetries += 1; } }),
+      );
+      expect(outcome.ok, entry.name).toBe(false);
+      if (outcome.ok) continue;
+      expect(outcome.failure.kind, entry.name).toBe(entry.kind);
+      expect(scripted.requests, entry.name).toHaveLength(1);
+      expect(malformedRetries, entry.name).toBe(0);
+      expect(gateway.retryCounts.shape, entry.name).toBe(0);
+    }
+  });
+
+  it("読めない → 2 回目が拒否なら、拒否の写し方のまま返す（失敗の試行の数に 2 を付けない）", async () => {
+    const scripted = createScriptedPromptClient([
+      { failWith: adapterMalformedError() },
+      { failWith: refusalError() },
+    ]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await callStructuredChecked(gateway, retryPlan());
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("refused");
+    if (outcome.failure.kind !== "refused") return;
+    expect(outcome.failure.attempts).toBe(1);
+    expect(scripted.requests).toHaveLength(2);
+    expect(gateway.retryCounts.shape).toBe(1);
+  });
+
+  it("頼まないとき：読めない応答は 1 本で止まる（今と同じ）", async () => {
+    const scripted = createScriptedPromptClient([{ failWith: adapterMalformedError() }, { output: { n: 7 } }]);
+    const gateway = makeGateway(scripted.client, { maxAttempts: 1 });
+    const outcome = await callStructuredChecked(gateway, PLAN);
+    expect(scripted.requests).toHaveLength(1);
+    expect(gateway.retryCounts.shape).toBe(0);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure).toEqual({ kind: "malformed", attempts: 1, problems: [] });
+  });
+
+  it("聞き直しが働かない 6 つの台本は、頼んだ窓口と頼まない窓口で要求の列・結果・口の計・形の口が一致する", async () => {
+    const scripts: readonly { readonly name: string; readonly steps: readonly ScriptedPromptStep[] }[] = [
+      { name: "正常", steps: [{ output: { n: 1 } }] },
+      { name: "検査落ち → 正常", steps: [{ output: { bad: true } }, { output: { n: 7 } }] },
+      { name: "検査落ち → 検査落ち", steps: [{ output: { bad: true } }, { output: { also: "bad" } }] },
+      { name: "検査落ち → 読めない", steps: [{ output: { bad: true } }, { failWith: adapterMalformedError() }] },
+      { name: "5xx → 正常", steps: [{ failWith: adapterHttpError(503) }, { output: { n: 7 } }] },
+      { name: "拒否", steps: [{ failWith: refusalError() }] },
+    ];
+    async function run(steps: readonly ScriptedPromptStep[], withRetry: boolean) {
+      const scripted = createScriptedPromptClient(steps);
+      const gateway = makeGateway(scripted.client);
+      const shapeRejections: ShapeRejection[] = [];
+      let malformedRetries = 0;
+      const plan: StructuredPlan<NValue> = withRetry
+        ? retryPlan({
+            onShapeRejected: (rejection) => shapeRejections.push(rejection),
+            onMalformedRetry: () => { malformedRetries += 1; },
+          })
+        : { ...PLAN, onShapeRejected: (rejection) => shapeRejections.push(rejection) };
+      const outcome = await callStructuredChecked(gateway, plan);
+      return {
+        requests: JSON.stringify(scripted.requests),
+        outcome,
+        attempts: gateway.attempts,
+        retries: gateway.retryCounts,
+        shapeRejections,
+        malformedRetries,
+      };
+    }
+    for (const script of scripts) {
+      const without = await run(script.steps, false);
+      const withRetry = await run(script.steps, true);
+      expect(withRetry.malformedRetries, script.name).toBe(0);
+      expect(withRetry.requests, script.name).toBe(without.requests);
+      expect(withRetry.outcome, script.name).toEqual(without.outcome);
+      expect(withRetry.attempts, script.name).toEqual(without.attempts);
+      expect(withRetry.retries, script.name).toEqual(without.retries);
+      expect(withRetry.shapeRejections, script.name).toEqual(without.shapeRejections);
+    }
   });
 });
