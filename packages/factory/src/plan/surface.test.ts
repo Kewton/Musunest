@@ -88,6 +88,30 @@ function scriptedSurfaceClient(steps: readonly SurfaceScriptStep[]): {
 const malformedError = (): Error => Object.assign(new Error("形の誤り"), { kind: "malformed" });
 const httpError = (status: number): Error => Object.assign(new Error("HTTP の誤り"), { kind: "http", status });
 
+/** `<data name="…">…</data>` の中身を取り出す */
+function listDataBlockOf(input: string, name: string): string {
+  return input.split(`<data name="${name}">`)[1]?.split("</data>")[0] ?? "";
+}
+
+function runListCheck(outputs: readonly unknown[], options: Partial<SurfaceInput> = {}) {
+  const recording = createRecordingClient(
+    outputs.map((output) => ({ kind: "structured" as const, output, usage: undefined })),
+  );
+  const gateway = makeGateway(recording.client, { maxAttempts: 1 });
+  const shapeRejections: ShapeRejection[] = [];
+  const targetAttempts: SurfaceTargetAttempt[] = [];
+  const outcome = runSurface({
+    list: REQUIREMENT_LIST,
+    documents: SAMPLE_DOCUMENTS,
+    gateway,
+    checkListRequirementIds: true,
+    onShapeRejected: (rejection) => shapeRejections.push(rejection),
+    onTargetAttempt: (attempt) => targetAttempts.push(attempt),
+    ...options,
+  });
+  return { recording, gateway, shapeRejections, targetAttempts, outcome };
+}
+
 describe("P3 の洗い出しが送る要求を観測する（04 §2.2）", () => {
   it("規則とデータが別で、データは要件の一覧だけ・JSON Schema が付く", async () => {
     const { recording, outcome } = run(SURFACE_OUTPUT);
@@ -1962,5 +1986,192 @@ describe("差分の洗い出しに観点の ID を足す（Issue #1051）", () =
         expect(parsedAmbiguity?.facetId ?? null, row.id).toBeNull();
       }
     }
+  });
+});
+
+// ── Issue #1058：初回の洗い出しでも、応答が指す要件 ID を要件の一覧へ照合する ──────────
+
+describe("初回の洗い出しでも、応答が指す要件 ID を要件の一覧へ照合する（Issue #1058）", () => {
+  /** 要件の一覧に無い要件 ID を指す「書けない」の申告 */
+  const UNKNOWN_CLAIM = {
+    ambiguities: [],
+    unwritable: [
+      { id: "U-1", requirementId: "R-11", part: "部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+    ],
+  };
+  /** 要件の一覧に在る要件 ID を指す「書けない」の申告 */
+  const KNOWN_CLAIM = {
+    ambiguities: [],
+    unwritable: [
+      { id: "U-1", requirementId: "R-1", part: "部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+    ],
+  };
+  /** 要件の一覧に無い要件 ID を指す未解決の事項 */
+  const UNKNOWN_AMBIGUITY = {
+    ambiguities: [{ id: "OI-1", requirementId: "R-11", text: "未解決", critical: true }],
+    unwritable: [],
+  };
+  /** 要件の一覧に在る要件 ID を指す未解決の事項 */
+  const KNOWN_AMBIGUITY = {
+    ambiguities: [{ id: "OI-1", requirementId: "R-1", text: "未解決", critical: true }],
+    unwritable: [],
+  };
+  /** 代わりの案が無く形で落ちる応答 */
+  const BAD_SHAPE = {
+    ambiguities: [],
+    unwritable: [
+      { id: "U-1", requirementId: "R-1", part: "部分", constraintIds: ["記録"], reason: "理由" },
+    ],
+  };
+  /** 要件の一覧に無い ID と、空の制約 ID（制約の誤り）が同居する申告 */
+  const MIXED_CONSTRAINT = {
+    ambiguities: [],
+    unwritable: [
+      { id: "U-1", requirementId: "R-11", part: "部分", constraintIds: [], reason: "理由", alternative: "代案" },
+    ],
+  };
+  const LIST_MESSAGE = "要件の一覧に無い要件を指している";
+
+  it("要件の一覧に無い ID の申告は、一覧に無い要件を指していると聞き直し、2 回目が正しければ通る", async () => {
+    const { recording, gateway, shapeRejections, targetAttempts, outcome } = runListCheck([
+      UNKNOWN_CLAIM,
+      KNOWN_CLAIM,
+    ]);
+    const result = await outcome;
+    expect(result.ok).toBe(true);
+    expect(recording.structured).toHaveLength(2);
+    expect(gateway.counts.attempts.started).toBe(2);
+    expect(gateway.counts.retries.shape).toBe(1);
+    const second = recording.structured[1];
+    expect(second).toBeDefined();
+    if (second === undefined) return;
+    const problemsBlock = listDataBlockOf(second.input, SHAPE_PROBLEMS_DATA_NAME);
+    expect(JSON.parse(problemsBlock)).toEqual([
+      { field: "unwritable[0].requirementId", code: "requirement-id-unknown", message: LIST_MESSAGE },
+    ]);
+    // 誤りの文に、要件 ID の値を入れない
+    expect(problemsBlock).not.toContain("R-11");
+    expect(JSON.parse(listDataBlockOf(second.input, PREVIOUS_RESPONSE_DATA_NAME))).toEqual(UNKNOWN_CLAIM);
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([1]);
+    // 差分の照合の口（surface_target_attempts）には足さない
+    expect(targetAttempts).toEqual([]);
+  });
+
+  it("2 回とも一覧に無い ID の申告なら、unmet・試行 2・最後の試行の問題で終わる", async () => {
+    const { gateway, shapeRejections, targetAttempts, outcome } = runListCheck([UNKNOWN_CLAIM, UNKNOWN_CLAIM]);
+    const result = await outcome;
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.failure.kind).toBe("unmet");
+    if (result.failure.kind !== "unmet") return;
+    expect(result.failure.attempts).toBe(2);
+    expect(result.failure.problems).toEqual([
+      { field: "unwritable[0].requirementId", code: "requirement-id-unknown", message: LIST_MESSAGE },
+    ]);
+    expect(gateway.counts.attempts.started).toBe(2);
+    expect(gateway.counts.retries.shape).toBe(1);
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([1, 2]);
+    expect(targetAttempts).toEqual([]);
+  });
+
+  it("未解決の事項の要件 ID でも、1 回目が一覧に無く 2 回目が正しければ通る", async () => {
+    const { recording, shapeRejections, outcome } = runListCheck([UNKNOWN_AMBIGUITY, KNOWN_AMBIGUITY]);
+    const result = await outcome;
+    expect(result.ok).toBe(true);
+    expect(recording.structured).toHaveLength(2);
+    const problems = JSON.parse(listDataBlockOf(recording.structured[1]?.input ?? "", SHAPE_PROBLEMS_DATA_NAME));
+    expect(problems).toEqual([
+      { field: "ambiguities[0].requirementId", code: "requirement-id-unknown", message: LIST_MESSAGE },
+    ]);
+    expect(shapeRejections.map((rejection) => rejection.attempt)).toEqual([1]);
+  });
+
+  it("未解決の事項の要件 ID でも、2 回とも一覧に無ければ unmet・試行 2 で終わる", async () => {
+    const { outcome } = runListCheck([UNKNOWN_AMBIGUITY, UNKNOWN_AMBIGUITY]);
+    const result = await outcome;
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.failure.kind).toBe("unmet");
+    if (result.failure.kind !== "unmet") return;
+    expect(result.failure.attempts).toBe(2);
+    expect(result.failure.problems).toEqual([
+      { field: "ambiguities[0].requirementId", code: "requirement-id-unknown", message: LIST_MESSAGE },
+    ]);
+  });
+
+  it("一覧に無い ID と制約の誤りが同居すると、1 回で unmet・制約の誤りで止まる", async () => {
+    const { gateway, shapeRejections, outcome } = runListCheck([MIXED_CONSTRAINT]);
+    const result = await outcome;
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.failure.kind).toBe("unmet");
+    if (result.failure.kind !== "unmet") return;
+    expect(result.failure.attempts).toBe(1);
+    expect(result.failure.problems.map((problem) => problem.code)).toEqual(["constraint-id-missing"]);
+    expect(result.failure.problems.some((problem) => problem.code === "requirement-id-unknown")).toBe(false);
+    expect(gateway.counts.attempts.started).toBe(1);
+    expect(shapeRejections).toEqual([]);
+  });
+
+  it("1 試行目が一覧に無く 2 試行目が形で落ちると、malformed・試行 2（最後の試行で決まる）", async () => {
+    const { outcome } = runListCheck([UNKNOWN_CLAIM, BAD_SHAPE]);
+    const result = await outcome;
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.failure.kind).toBe("malformed");
+    if (result.failure.kind !== "malformed") return;
+    expect(result.failure.attempts).toBe(2);
+    expect(result.failure.problems.some((problem) => problem.field === "unwritable[0].alternative")).toBe(true);
+    expect(result.failure.problems.some((problem) => problem.code === "requirement-id-unknown")).toBe(false);
+  });
+
+  it("新しい入力を渡さなければ、一覧に無い ID でも照合せず 1 回で通る（既存の経路を変えない）", async () => {
+    const recording = createRecordingClient([
+      { kind: "structured" as const, output: UNKNOWN_CLAIM, usage: undefined },
+    ]);
+    const shapeRejections: ShapeRejection[] = [];
+    const outcome = await runSurface({
+      list: REQUIREMENT_LIST,
+      documents: SAMPLE_DOCUMENTS,
+      gateway: makeGateway(recording.client, { maxAttempts: 1 }),
+      onShapeRejected: (rejection) => shapeRejections.push(rejection),
+    });
+    expect(outcome.ok).toBe(true);
+    expect(recording.structured).toHaveLength(1);
+    expect(shapeRejections).toEqual([]);
+  });
+
+  it("新しい入力を渡しても、1 回目の要求はバイト列で変わらない（schema・データを足さない）", async () => {
+    const bare = createRecordingClient([
+      { kind: "structured" as const, output: KNOWN_CLAIM, usage: undefined },
+    ]);
+    const checked = createRecordingClient([
+      { kind: "structured" as const, output: KNOWN_CLAIM, usage: undefined },
+    ]);
+    const baseOutcome = await runSurface({
+      list: REQUIREMENT_LIST,
+      documents: SAMPLE_DOCUMENTS,
+      gateway: makeGateway(bare.client, { maxAttempts: 1 }),
+    });
+    const checkedOutcome = await runSurface({
+      list: REQUIREMENT_LIST,
+      documents: SAMPLE_DOCUMENTS,
+      gateway: makeGateway(checked.client, { maxAttempts: 1 }),
+      checkListRequirementIds: true,
+    });
+    expect(baseOutcome.ok).toBe(true);
+    expect(checkedOutcome.ok).toBe(true);
+    expect(JSON.stringify(checked.structured[0])).toBe(JSON.stringify(bare.structured[0]));
+    expect(checked.structured[0]?.schemaName).toBe(SURFACE_SCHEMA_NAME);
+    expect(checked.structured[0]?.schema).toBe(SURFACE_SCHEMA);
+  });
+
+  it("checkSurfaceTargets の 4 つ目の引数で文だけを差し替え、符号は requirement-id-unknown のまま", () => {
+    const checked = checkSurfaceOutput(UNKNOWN_CLAIM);
+    if (!checked.ok) throw new Error("題材の応答が不正です");
+    const target = checkSurfaceTargets(checked.value, new Set(["R-1"]), undefined, LIST_MESSAGE);
+    expect(target.problems).toEqual([
+      { field: "unwritable[0].requirementId", code: "requirement-id-unknown", message: LIST_MESSAGE },
+    ]);
   });
 });

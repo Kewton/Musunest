@@ -380,6 +380,14 @@ export interface SurfaceInput {
    */
   readonly targetRequirementIds?: readonly [string, ...string[]];
   /**
+   * 初回の洗い出しでも、応答が指す要件 ID を**要件の一覧**（`list`）へ照合する（Issue #1058）。渡すと、
+   * `list` の要件の ID を集合として、形の検査の `check` の中で `checkSurfaceTargets` を掛ける——検出した
+   * 参照の誤りを、既存の形のやり直し（最大 2 試行）へ返すためである。**要求（schema・データ）は変えない**
+   * （差分の対象の入力 `targetRequirementIds` とは別）。渡さなければ照合を掛けず、要求・結果・試行の番号・
+   * 通知の呼ばれ方は変更前と同じである。
+   */
+  readonly checkListRequirementIds?: boolean;
+  /**
    * 目録の点検の結果（Issue #419）。渡さなければデータは要件の一覧だけである（既存の道）。
    * 渡すと「目録が点検した対象」「開いている事項」「仮に適用した既定」を**別々のデータ**として足す。
    */
@@ -789,10 +797,23 @@ export interface SurfaceTargetAttempt {
 }
 
 /**
+ * 差分の洗い出しの照合で、点検の対象の外を指したときの固定文（Issue #434）。**ID の値を入れない。**
+ */
+const SURFACE_DIFF_OUT_OF_SCOPE_MESSAGE = "点検の対象（その往復の差分）に無い要件を指している";
+
+/**
+ * 初回の洗い出しの照合で、要件の一覧の外を指したときの固定文（Issue #1058）。**ID の値を入れない。**
+ */
+const SURFACE_LIST_OUT_OF_SCOPE_MESSAGE = "要件の一覧に無い要件を指している";
+
+/**
  * 応答が指す要件 ID が、**点検の対象（この往復の差分）**の内側であるかを確かめる（Issue #434）。対象外・
  * 未知の参照は断る（`problems`）。ただし、**対象外の「書けない」の申告**については、`dropClaim` が真を
  * 返したものだけを**重複として除く**（`dropped`。新しい了承除外・代案・決定は作らず、既存の事項を閉じない）。
  * **未解決の事項（ambiguities）は除かない**——従来どおり断る（§3 の 5）。**誤りの文に ID の値は入れない**。
+ *
+ * `outOfScopeMessage` は外を指したときの固定文（省略時は差分の文）。初回の洗い出しは要件の一覧を指す
+ * （Issue #1058）。符号（`requirement-id-unknown`）はどちらの道でも同じである。
  *
  * 分類はモデルに選ばせない——呼ぶ側が `rejected` と `dropped` の要件 ID を、内部の対応で有限の分類に写す。
  */
@@ -800,6 +821,7 @@ export function checkSurfaceTargets(
   surface: PlanSurface,
   targetRequirementIds: ReadonlySet<string>,
   dropClaim?: (claim: PlanUnwritable, index: number) => boolean,
+  outOfScopeMessage: string = SURFACE_DIFF_OUT_OF_SCOPE_MESSAGE,
 ): SurfaceTargetResult {
   const problems: Problem[] = [];
   const keptUnwritable: PlanUnwritable[] = [];
@@ -809,7 +831,7 @@ export function checkSurfaceTargets(
     problems.push({
       field,
       code: "requirement-id-unknown",
-      message: "点検の対象（その往復の差分）に無い要件を指している",
+      message: outOfScopeMessage,
     });
   };
   surface.unwritable.forEach((claim, index) => {
@@ -896,14 +918,25 @@ export async function runSurface(input: SurfaceInput): Promise<StageOutcome<Plan
   let attempt = 0;
   // 照合を渡されたときだけ、形の検査の `check` の中で対象の照合を掛ける（Issue #484）。検出した参照の
   // 誤りを、既存の形のやり直し（最大 2 試行）へ返すためである。**新しい呼び出しの枠は作らない。**
-  // 掛けるかどうかは、**照合に要るものを渡したか**で決める——差分の洗い出しの道だけが、点検の対象の
-  // 集合（`targetRequirementIds`）とともに、見分ける関数（`dropClaim`）か結果の口（`onTargetAttempt`）を
-  // 渡す。初回の洗い出しと、schema の `enum` だけを見る道（`targetRequirementIds` 単独）は掛けない
+  // 掛けるかどうかは、**照合に要るものを渡したか**で決める——差分の洗い出しの道は点検の対象の集合
+  // （`targetRequirementIds`）と、見分ける関数（`dropClaim`）か結果の口（`onTargetAttempt`）を渡す。
+  // 初回の洗い出しの道は `checkListRequirementIds` を渡し、`list` の要件の ID を集合にする（Issue #1058）。
+  // schema の `enum` だけを見る道（`targetRequirementIds` 単独）と、どれも渡さない道は掛けない
   // （要求も結果も変えない）。
-  const targetRequirementSet: ReadonlySet<string> | undefined =
+  const diffTargetSet: ReadonlySet<string> | undefined =
     input.targetRequirementIds === undefined ? undefined : new Set(input.targetRequirementIds);
-  const targetChecking =
-    targetRequirementSet !== undefined && (input.dropClaim !== undefined || input.onTargetAttempt !== undefined);
+  const diffChecking =
+    diffTargetSet !== undefined && (input.dropClaim !== undefined || input.onTargetAttempt !== undefined);
+  const listChecking = !diffChecking && input.checkListRequirementIds === true;
+  const targetRequirementSet: ReadonlySet<string> | undefined = diffChecking
+    ? diffTargetSet
+    : listChecking
+      ? new Set(input.list.requirements.map((requirement) => requirement.id))
+      : undefined;
+  const targetChecking = targetRequirementSet !== undefined;
+  const outOfScopeMessage = diffChecking
+    ? SURFACE_DIFF_OUT_OF_SCOPE_MESSAGE
+    : SURFACE_LIST_OUT_OF_SCOPE_MESSAGE;
   // 最後の `check` が、**純粋な対象の照合だけ**で断ったか（終端を `unmet` へ写すかの判定。Issue #484）
   let lastRejectionWasTarget = false;
   // 受理した試行の、保存用の写しと、受理のあとの制約の誤り（Issue #484）
@@ -929,18 +962,23 @@ export async function runSurface(input: SurfaceInput): Promise<StageOutcome<Plan
           if (reuse.distinctIds > 0) input.onIdReuse?.({ attempt, ...reuse });
         }
         // 形（事項 ID の使い回しを含む）で落ちた試行も、結果に 1 行残す（Issue #484）
-        if (targetChecking) input.onTargetAttempt?.({ attempt, result: "shape", target: undefined });
+        if (diffChecking) input.onTargetAttempt?.({ attempt, result: "shape", target: undefined });
         return result;
       }
-      // 照合を渡さない道（初回の洗い出し）は、今までどおり形の検査だけを返す（要求も結果も変えない）
+      // 照合を渡さない道は、今までどおり形の検査だけを返す（要求も結果も変えない）
       if (!targetChecking || targetRequirementSet === undefined) return result;
       // 保存用の写しを、生の応答から**1 回だけ**正規化して作る（Issue #484）。対象の照合・正確な再申告の
       // 判定・記録は、この写しで行う。採用する写しを再び正規化しない。
       const normalized = normalizeSurfaceClaims(result.value);
       // 制約 ID の裏付けは、除外の前の**生の全申告**に掛ける（Issue #484・#434・#398）
       const constraintProblems = checkSurfaceConstraints(result.value, input.documents);
-      // 対象の照合は、正規化した写しで行う（Issue #484・#434）
-      const target = checkSurfaceTargets(normalized, targetRequirementSet, input.dropClaim);
+      // 対象の照合は、正規化した写しで行う（Issue #484・#434・#1058）。重複として除くのは差分の道だけである。
+      const target = checkSurfaceTargets(
+        normalized,
+        targetRequirementSet,
+        diffChecking ? input.dropClaim : undefined,
+        outOfScopeMessage,
+      );
       // 採用する写し（重複として除いた申告を落としたもの。除くものが無ければそのまま）
       const accepted = target.dropped.length === 0 ? normalized : { ...normalized, unwritable: target.keptUnwritable };
       // 制約の裏付けが不成立なら、対象の照合の結果にかかわらず、今の制約の誤りを優先して `unmet` で止める
@@ -948,19 +986,19 @@ export async function runSurface(input: SurfaceInput): Promise<StageOutcome<Plan
       if (constraintProblems.length > 0) {
         acceptedValue = accepted;
         acceptedProblems = constraintProblems;
-        input.onTargetAttempt?.({ attempt, result: "accepted", target });
+        if (diffChecking) input.onTargetAttempt?.({ attempt, result: "accepted", target });
         return { ok: true, value: accepted };
       }
       // 制約が成立し、**対象の照合だけが不成立**のときに限り、この試行の `check` を不成立にして、既存の
-      // 形のやり直しへ返す（Issue #484）。誤りの文は `checkSurfaceTargets` の固定文のまま（値を入れない）。
+      // 形のやり直しへ返す（Issue #484・#1058）。誤りの文は `checkSurfaceTargets` の固定文のまま（値を入れない）。
       if (target.problems.length > 0) {
         lastRejectionWasTarget = true;
-        input.onTargetAttempt?.({ attempt, result: "target", target });
+        if (diffChecking) input.onTargetAttempt?.({ attempt, result: "target", target });
         return { ok: false, problems: target.problems };
       }
       acceptedValue = accepted;
       acceptedProblems = [];
-      input.onTargetAttempt?.({ attempt, result: "accepted", target });
+      if (diffChecking) input.onTargetAttempt?.({ attempt, result: "accepted", target });
       return { ok: true, value: accepted };
     },
     // 形に落ちた応答を、既存の口へそのまま渡す（Issue #957。口の有無で要求・回数・結果は変わらない）

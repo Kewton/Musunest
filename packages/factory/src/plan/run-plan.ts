@@ -3356,6 +3356,9 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         gateway,
         catalog: catalogData,
         shownIssueIds: initialShownIds,
+        // 初回の洗い出しでも、応答が指す要件 ID を一覧の要件へ照合する（Issue #1058）。差分の対象の入力は
+        // 渡さない（渡すと schema とデータが変わる）。
+        checkListRequirementIds: true,
         onIdReuse: (rejection) => recordIdReuse(1, rejection),
         // 形に落ちた試行を、点検 1・そのときの往復・試行の番号つきで残す（Issue #957）。形に落ちた応答を
         // 受け取った段は観測済みである（応答の前に門・通信で終わった段と区別する）
@@ -3478,8 +3481,15 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     /**
      * 受理した申告を、了承して除く部分（`accepted_unwritable`）に写す（§4・U-P2。Issue #434 で初回と
      * 差分の共通の関数に切り出した）。代わりの案の要件を足し、加えた件数を返す。
+     * **1 件も写す前に、全部の申告の要件 ID が要件の一覧に在ることを確かめる**（Issue #1058）。1 件でも
+     * 見つからなければ何も写さず `unknown-reference` を返し、呼ぶ側が `cannot-confirm` にする——黙って
+     * 飛ばす形を残さない。例外は投げない。
      */
-    const applyAcceptedUnwritable = (items: readonly PlanUnwritable[]): number => {
+    const applyAcceptedUnwritable = (
+      items: readonly PlanUnwritable[],
+    ): { readonly kind: "applied"; readonly added: number } | { readonly kind: "unknown-reference" } => {
+      const requirementIds = new Set(requirements.map((requirement) => requirement.id));
+      if (items.some((item) => !requirementIds.has(item.requirementId))) return { kind: "unknown-reference" };
       // コードが ID の組を決めるための使用済みの集合（Issue #1047）。**Plan の全部の要件**の ID と部分 ID
       // （確認の検査は部分 ID の重複を要件をまたいで断る）・了承除外の表・受理した控えから組み、1 件写す
       // ごとに足す。
@@ -3544,14 +3554,22 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
         });
         added += 1;
       }
-      return added;
+      return { kind: "applied", added };
     };
 
     // 受理した申告（語彙の穴で裏付けが取れたもの）だけを、了承して除く部分（`accepted_unwritable`）に写す
     // （§4・U-P2）。落とした申告・曖昧さと判定した申告の要件は**そのまま残す**（Build が書く）。代わりの案は、
     // 宣言で書ける近い形を 1 つ出したものなので、要件として残し、部分から代わりの案の ID で指す。
-    // **初回と差分で同じ関数**を使う（Issue #434）。
-    applyAcceptedUnwritable(surfaceCheck.accepted);
+    // **初回と差分で同じ関数**を使う（Issue #434）。要件の一覧に無い ID の申告が届いたら、1 件も写さずに
+    // 確定できない（Issue #1058。差分の対象が引けないときの先例と同じ理由の形）。
+    if (applyAcceptedUnwritable(surfaceCheck.accepted).kind === "unknown-reference") {
+      return {
+        kind: "cannot-confirm",
+        openIssues: openIssues.filter((issue) => issue.status === "open" && issue.critical),
+        reasons: [{ source: "plan-check", code: "unknown_reference", path: "requirements" }],
+        ...resultBase(),
+      };
+    }
 
     // ── 往復（P4 質問 → 次の一歩 → P5 答えの反映）────────────────────────
     const turns: PlanTurn[] = [];
@@ -4781,8 +4799,18 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
           ...resultBase(),
         };
       }
-      // 受理した申告だけを了承除外と代わりの案にする
-      reviewRecord.acceptedUnwritable = applyAcceptedUnwritable(diffSurfaceCheck.accepted);
+      // 受理した申告だけを了承除外と代わりの案にする。要件の一覧に無い ID の申告が届いたら、1 件も写さずに
+      // 確定できない（Issue #1058。差分の対象が引けないときの先例と同じ理由の形）。
+      const applied = applyAcceptedUnwritable(diffSurfaceCheck.accepted);
+      if (applied.kind === "unknown-reference") {
+        return {
+          kind: "cannot-confirm",
+          openIssues: openIssues.filter((issue) => issue.status === "open" && issue.critical),
+          reasons: [{ source: "plan-check", code: "unknown_reference", path: "requirements" }],
+          ...resultBase(),
+        };
+      }
+      reviewRecord.acceptedUnwritable = applied.added;
       return undefined;
     };
 
