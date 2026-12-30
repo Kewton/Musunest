@@ -13,7 +13,7 @@
 //
 // 端末もファイルも扱うのは、この入口（と cli.ts）だけである。文書の読み込みと判定の口の組み立ては
 // `factory:run`（cli.ts）と共有する（`loadDocumentsFromFiles`・`assembleJudge`）。
-import { HOST_CAPABILITIES_VERSION } from "@musunest/appspec-schema";
+import { HOST_CAPABILITIES_VERSION, VOCABULARY_FACTS_VERSION } from "@musunest/appspec-schema";
 import type { CallGate } from "./call.js";
 import { createCallGate } from "./call.js";
 import { JobBudget, type TokenRates } from "./budget.js";
@@ -35,7 +35,14 @@ import {
   JudgeDeadlineExceededError,
   createBudgetedJudge,
 } from "./judge-budget.js";
-import { AGENT_LIMITS, type AgentLimits } from "./limits.js";
+import {
+  AGENT_LIMITS,
+  DEFAULT_REASONING_EFFORT,
+  REASONING_EFFORTS,
+  isReasoningEffort,
+  type AgentLimits,
+  type ReasoningEffort,
+} from "./limits.js";
 import type { LlmClient } from "./llm.js";
 import { createOpenAiLlmClient, DEFAULT_OPENAI_MODEL } from "./openai.js";
 import {
@@ -70,6 +77,7 @@ import {
   SURFACE_CHECK_VERSION,
   SURFACE_CHECK_VERSIONS,
   runSurfaceCheck,
+  type SurfaceCheckRequirement,
   type SurfaceCheckResult,
   type SurfaceCheckVersion,
 } from "./plan/surface-check.js";
@@ -97,7 +105,7 @@ export const DEFAULT_TALLY_RULE = "majority" as const;
 
 /** 使い方の文 */
 export const JUDGE_CLAIMS_USAGE =
-  `使い方: factory:judge-claims -- (--claims <ファイル> | --diagnostic <ファイル>) --out <ファイル> [--doc-version <版> --doc-hash <ハッシュ>] [--judge jev|fallback] [--repeat <回>] [--reverse-options] [--labels <ファイル>] [--model <名前>] [--rule unanimous|majority] [--forms <T1,T2,...>] [--budget <USD>] [--deadline <分>] [--max-calls <回>] [--check-version ${SURFACE_CHECK_VERSIONS.join("|")}]`;
+  `使い方: factory:judge-claims -- (--claims <ファイル> | --diagnostic <ファイル>) --out <ファイル> [--doc-version <版> --doc-hash <ハッシュ>] [--judge jev|fallback] [--repeat <回>] [--reverse-options] [--labels <ファイル>] [--model <名前>] [--rule unanimous|majority] [--forms <T1,T2,...>] [--budget <USD>] [--deadline <分>] [--max-calls <回>] [--effort ${REASONING_EFFORTS.join("|")}] [--recheck-only] [--check-version ${SURFACE_CHECK_VERSIONS.join("|")}]`;
 
 /** 引数 */
 export interface JudgeClaimsArguments {
@@ -116,7 +124,14 @@ export interface JudgeClaimsArguments {
   readonly budgetUsd?: number;
   readonly deadlineMs?: number;
   readonly maxCalls?: number;
-  /** 基準の経路の点検の版（既定は本番の版。v1 は過去の要求の再生。Issue #910） */
+  /**
+   * 本番の Plan と同じ「再点検 1 回だけ」で流す指定（Issue #1059）。指定すると、仕分け・裏付けを飛ばし、
+   * 「再点検なし」の経路と形を変えた問いを流さない。指定が無ければ今までと同じ。
+   */
+  readonly recheckOnly: boolean;
+  /** 推論の強さ（LLM の判定の組み立てに渡す。既定は `high`。Issue #1059） */
+  readonly effort: ReasoningEffort;
+  /** 基準の経路の点検の版（既定は本番の版。Issue #910・#953・#1059） */
   readonly checkVersion: SurfaceCheckVersion;
 }
 
@@ -146,6 +161,8 @@ export function parseJudgeClaimsArguments(
   let budgetUsd: number | undefined;
   let deadlineMs: number | undefined;
   let maxCalls: number | undefined;
+  let recheckOnly = false;
+  let effort: ReasoningEffort = DEFAULT_REASONING_EFFORT;
   let checkVersion: SurfaceCheckVersion = SURFACE_CHECK_VERSION;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
@@ -154,7 +171,11 @@ export function parseJudgeClaimsArguments(
       reverseOptions = true;
       continue;
     }
-    if (arg === "--claims" || arg === "--diagnostic" || arg === "--out" || arg === "--doc-version" || arg === "--doc-hash" || arg === "--judge" || arg === "--repeat" || arg === "--labels" || arg === "--model" || arg === "--rule" || arg === "--forms" || arg === "--budget" || arg === "--deadline" || arg === "--max-calls" || arg === "--check-version") {
+    if (arg === "--recheck-only") {
+      recheckOnly = true;
+      continue;
+    }
+    if (arg === "--claims" || arg === "--diagnostic" || arg === "--out" || arg === "--doc-version" || arg === "--doc-hash" || arg === "--judge" || arg === "--repeat" || arg === "--labels" || arg === "--model" || arg === "--rule" || arg === "--forms" || arg === "--budget" || arg === "--deadline" || arg === "--max-calls" || arg === "--effort" || arg === "--check-version") {
       const value = valueAfter(args, index, arg);
       index += 1;
       if (typeof value !== "string") return value;
@@ -192,6 +213,9 @@ export function parseJudgeClaimsArguments(
         const parsed = Number(value);
         if (!Number.isInteger(parsed) || parsed < 1) return { error: "--max-calls には 1 以上の整数を指定してください" };
         maxCalls = parsed;
+      } else if (arg === "--effort") {
+        if (!isReasoningEffort(value)) return { error: `--effort は ${REASONING_EFFORTS.join(" か ")} です` };
+        effort = value;
       } else if (arg === "--check-version") {
         const known = SURFACE_CHECK_VERSIONS.find((version) => version === value);
         if (known === undefined) return { error: `--check-version は ${SURFACE_CHECK_VERSIONS.join(" か ")} です` };
@@ -224,6 +248,8 @@ export function parseJudgeClaimsArguments(
     ...(budgetUsd === undefined ? {} : { budgetUsd }),
     ...(deadlineMs === undefined ? {} : { deadlineMs }),
     ...(maxCalls === undefined ? {} : { maxCalls }),
+    recheckOnly,
+    effort,
     checkVersion,
   };
 }
@@ -236,6 +262,11 @@ export interface LoadedClaims {
   readonly docHash: string;
   readonly source: "set" | "diagnostic";
   readonly claims: readonly ClaimInput[];
+  /**
+   * 申告の組が任意で持つ、全部の要件の id と文（Issue #1059）。あれば、本番の Plan と同じ材料を点検に渡す。
+   * 無ければ今までどおり、束の申告の要件だけを材料にする。
+   */
+  readonly requirements?: readonly SurfaceCheckRequirement[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -257,6 +288,22 @@ export function parseClaimsSet(text: string): LoadedClaims | { readonly error: s
   const rawClaims = value["claims"];
   if (typeof docVersion !== "string" || typeof docHash !== "string" || !Array.isArray(rawClaims)) {
     return { error: "申告の組に doc_version・doc_hash・claims が要ります" };
+  }
+  const rawRequirements = value["requirements"];
+  let requirements: readonly SurfaceCheckRequirement[] | undefined;
+  if (rawRequirements !== undefined) {
+    if (!Array.isArray(rawRequirements)) return { error: "申告の組の requirements は配列であること" };
+    const parsedRequirements: SurfaceCheckRequirement[] = [];
+    for (const entry of rawRequirements) {
+      if (!isRecord(entry)) return { error: "requirements の要素は写像であること" };
+      const id = entry["id"];
+      const requirementText = entry["text"];
+      if (typeof id !== "string" || typeof requirementText !== "string") {
+        return { error: "requirements の欄の形が違います" };
+      }
+      parsedRequirements.push({ id, text: requirementText });
+    }
+    requirements = parsedRequirements;
   }
   const claims: ClaimInput[] = [];
   for (const entry of rawClaims) {
@@ -295,7 +342,13 @@ export function parseClaimsSet(text: string): LoadedClaims | { readonly error: s
       alternative,
     });
   }
-  return { docVersion, docHash, source: "set", claims };
+  return {
+    docVersion,
+    docHash,
+    source: "set",
+    claims,
+    ...(requirements === undefined ? {} : { requirements }),
+  };
 }
 
 /**
@@ -447,13 +500,16 @@ function mergeSummaries(parts: readonly SurfaceSummary[]): SurfaceSummary {
  * 引くので、同じ run の中でも同じ要件 ID に別の版の文があれば上書きされる。版は推測で補わず、文が
  * 食い違う申告を別の束にする。
  */
-function bundleClaims(claims: readonly ClaimInput[]): readonly (readonly ClaimInput[])[] {
+function bundleClaims(
+  claims: readonly ClaimInput[],
+  textOf: (claim: ClaimInput) => string = (claim) => claim.requirementText ?? "",
+): readonly (readonly ClaimInput[])[] {
   const bundles: ClaimInput[][] = [];
   const texts: Map<string, string>[] = [];
   const runIds: string[] = [];
   for (const claim of claims) {
     const key = claim.requirementId;
-    const value = claim.requirementText ?? "";
+    const value = textOf(claim);
     let placed = false;
     for (let index = 0; index < bundles.length; index += 1) {
       if (runIds[index] !== claim.runId) continue; // **run をまたがない**（N6）
@@ -718,7 +774,7 @@ export async function runJudgeClaims(deps: JudgeClaimsDeps): Promise<number> {
   });
   const makeJevJudgeCounted = (options: { apiKey: string }): Judge => countInvocations(makeJevJudge(options));
   const makeLlmJudgeCounted = (options: { client: LlmClient; model: string }): Judge => countInvocations(makeLlmJudge(options));
-  const client = makeClient({ apiKey, model: parsed.model, effort: "high" });
+  const client = makeClient({ apiKey, model: parsed.model, effort: parsed.effort });
   const jevApiKey = deps.env[JEV_API_KEY_ENV];
   let primaryJudge: Judge;
   let recheckJudge: Judge;
@@ -771,7 +827,30 @@ export async function runJudgeClaims(deps: JudgeClaimsDeps): Promise<number> {
   const budgetedRecheck: Judge = budgeted.fallback ?? recheckJudge;
 
   const claims = loaded.claims;
-  const contextInsufficientClaims = claims.filter((claim) => claim.requirementText === null);
+  // Issue #1059：申告の組が全要件の文を持つなら、本番の Plan と同じ材料と要件の表を組めるようにする。
+  const materialRequirements = loaded.requirements;
+  const allRequirementTexts = new Map((materialRequirements ?? []).map((requirement) => [requirement.id, requirement.text] as const));
+  const requirementTextOf = (claim: ClaimInput): string | null => {
+    if (materialRequirements !== undefined) {
+      const fromSet = allRequirementTexts.get(claim.requirementId);
+      if (fromSet !== undefined) return fromSet;
+    }
+    return claim.requirementText;
+  };
+  const claimTextOf = (claim: ClaimInput): string => requirementTextOf(claim) ?? "";
+  const requirementsOf = (group: readonly ClaimInput[]): Map<string, string> => {
+    if (materialRequirements === undefined) {
+      return new Map(group.map((claim) => [claim.requirementId, claim.requirementText ?? ""]));
+    }
+    const map = new Map(allRequirementTexts);
+    for (const claim of group) {
+      const text = requirementTextOf(claim);
+      if (text !== null && !map.has(claim.requirementId)) map.set(claim.requirementId, text);
+    }
+    return map;
+  };
+  const materialOptions = materialRequirements === undefined ? {} : { materialRequirements };
+  const contextInsufficientClaims = claims.filter((claim) => requirementTextOf(claim) === null);
   const contextInsufficient = contextInsufficientClaims.map((claim) => claim.id);
 
   // ── 4. 基準の 2 経路（run ごとに束を分ける。F5/F6/F7）─────────────
@@ -779,12 +858,12 @@ export async function runJudgeClaims(deps: JudgeClaimsDeps): Promise<number> {
   const withRecheckParts: SurfaceSummary[] = [];
   const withoutRecheckParts: SurfaceSummary[] = [];
   let baselineStopped = false;
-  for (const group of bundleClaims(claims.filter((claim) => claim.requirementText !== null))) {
+  for (const group of bundleClaims(claims.filter((claim) => requirementTextOf(claim) !== null), claimTextOf)) {
     const surface = surfaceOf(group);
     const orderedClaimIds = group.map((claim) => claim.id);
     const runId = group[0]?.runId ?? "";
     // **run と版を含む対応**：束の中の要件 ID → 文（run と版をまたいだ同じ ID の取り違えを避ける。F5/N1）
-    const requirements = new Map(group.map((claim) => [claim.requirementId, claim.requirementText ?? ""]));
+    const requirements = requirementsOf(group);
     const recorder = createJudgeRecorder();
     const recheckRecorder = createJudgeRecorder();
     // 実施の事実と、返った生の応答を観測して記録する（N2/N3/F12/F13）
@@ -799,8 +878,11 @@ export async function runJudgeClaims(deps: JudgeClaimsDeps): Promise<number> {
         documents,
         judge: recordedPrimary,
         recheckJudge: recordedRecheck,
+        // 本番と同じ「再点検 1 回だけ」で流す（Issue #1059）。指定が無ければ今までどおり。
+        ...(parsed.recheckOnly ? { skipTriage: true } : {}),
         threshold: DEFAULT_PLAN_JUDGE_THRESHOLD,
         requirements,
+        ...materialOptions,
         docVersion: loaded.docVersion,
         checkVersion: parsed.checkVersion,
         onProgress: (entry) => {
@@ -821,53 +903,59 @@ export async function runJudgeClaims(deps: JudgeClaimsDeps): Promise<number> {
     for (const entry of recorder.entries) baselineCalls.push(baselineCallToOutput(entry, "primary", runId, orderedClaimIds, parsed.checkVersion));
     for (const entry of recheckRecorder.entries) baselineCalls.push(baselineCallToOutput(entry, "recheck", runId, orderedClaimIds, parsed.checkVersion));
 
-    // 「再点検なし」：記録した応答・停止を、ハッシュの一致で返す記録の口へ流し直す。**止まっても流す**（F7）
+    // 「再点検なし」：記録した応答・停止を、ハッシュの一致で返す記録の口へ流し直す。**止まっても流す**（F7）。
+    // 再点検 1 回だけの指定（Issue #1059）では、この経路を流さない。
     let partialB: SurfaceCheckResult | null = null;
-    try {
-      partialB = await runSurfaceCheck({
-        surface,
-        documents,
-        judge: createRecordedJudge(recorder.entries),
-        threshold: DEFAULT_PLAN_JUDGE_THRESHOLD,
-        requirements,
-        docVersion: loaded.docVersion,
-        checkVersion: parsed.checkVersion,
-        onProgress: (entry) => {
-          partialB = entry;
-        },
-      });
-    } catch (error) {
-      if (isRecordedMiss(error)) {
-        log("基準の経路（再点検なし）で記録の口の欠落により止まりました");
-        return JUDGE_CLAIMS_EXIT_STOPPED;
+    if (!parsed.recheckOnly) {
+      try {
+        partialB = await runSurfaceCheck({
+          surface,
+          documents,
+          judge: createRecordedJudge(recorder.entries),
+          threshold: DEFAULT_PLAN_JUDGE_THRESHOLD,
+          requirements,
+          ...materialOptions,
+          docVersion: loaded.docVersion,
+          checkVersion: parsed.checkVersion,
+          onProgress: (entry) => {
+            partialB = entry;
+          },
+        });
+      } catch (error) {
+        if (isRecordedMiss(error)) {
+          log("基準の経路（再点検なし）で記録の口の欠落により止まりました");
+          return JUDGE_CLAIMS_EXIT_STOPPED;
+        }
+        if (isStopError(error)) baselineStopped = true;
+        else throw error;
       }
-      if (isStopError(error)) baselineStopped = true;
-      else throw error;
     }
     // 「再点検なし」は Luna を呼ばないので、実回付は**空**（N3 の残り）
     if (partialB !== null) withoutRecheckParts.push(summarizeSurface(surface, partialB, []));
   }
-  for (const group of bundleClaims(contextInsufficientClaims)) {
-    // 要件の文が無い申告は、再点検の口なしで流し（空文字を送らない）、文脈不足の層とする
-    const surface = surfaceOf(group);
-    const requirements = new Map(group.map((claim) => [claim.requirementId, ""]));
-    try {
-      await runSurfaceCheck({
-        surface,
-        documents,
-        judge: budgeted,
-        threshold: DEFAULT_PLAN_JUDGE_THRESHOLD,
-        requirements,
-        docVersion: loaded.docVersion,
-        checkVersion: parsed.checkVersion,
-      });
-    } catch (error) {
-      if (isRecordedMiss(error)) {
-        log("文脈不足の経路で記録の口の欠落により止まりました");
-        return JUDGE_CLAIMS_EXIT_STOPPED;
+  if (!parsed.recheckOnly) {
+    for (const group of bundleClaims(contextInsufficientClaims, claimTextOf)) {
+      // 要件の文が無い申告は、再点検の口なしで流し（空文字を送らない）、文脈不足の層とする
+      const surface = surfaceOf(group);
+      const requirements = new Map(group.map((claim) => [claim.requirementId, ""]));
+      try {
+        await runSurfaceCheck({
+          surface,
+          documents,
+          judge: budgeted,
+          threshold: DEFAULT_PLAN_JUDGE_THRESHOLD,
+          requirements,
+          docVersion: loaded.docVersion,
+          checkVersion: parsed.checkVersion,
+        });
+      } catch (error) {
+        if (isRecordedMiss(error)) {
+          log("文脈不足の経路で記録の口の欠落により止まりました");
+          return JUDGE_CLAIMS_EXIT_STOPPED;
+        }
+        if (isStopError(error)) baselineStopped = true;
+        else throw error;
       }
-      if (isStopError(error)) baselineStopped = true;
-      else throw error;
     }
   }
   const withRecheck = mergeSummaries(withRecheckParts);
@@ -875,7 +963,8 @@ export async function runJudgeClaims(deps: JudgeClaimsDeps): Promise<number> {
   if (baselineStopped) log("基準の経路で門に止まりました（途中までを残します）");
 
   // ── 5. 全申告 × 選んだ形 × 操作 ──────────────────────────────
-  const operations: readonly ClaimOperation[] = buildOperations(parsed.repeat, parsed.reverseOptions);
+  // 再点検 1 回だけの指定（Issue #1059）では、形を変えた問いを流さない。
+  const operations: readonly ClaimOperation[] = parsed.recheckOnly ? [] : buildOperations(parsed.repeat, parsed.reverseOptions);
   const allVotes: FormVoteRecord[] = [];
   const allCalls: FormCallRecord[] = [];
   for (const operation of operations) {
@@ -940,6 +1029,10 @@ export async function runJudgeClaims(deps: JudgeClaimsDeps): Promise<number> {
     surface_check_version: parsed.checkVersion,
     // 材料に載せた実行環境の能力の定義の版（Issue #953）。点検の版と取り違えない
     host_capabilities_version: HOST_CAPABILITIES_VERSION,
+    // 材料に載せた語彙の事実の定義の版（Issue #1059）。v1〜v3 では載せないので null
+    vocabulary_facts_version: parsed.checkVersion === "v4" ? VOCABULARY_FACTS_VERSION : null,
+    recheck_only: parsed.recheckOnly,
+    effort: parsed.effort,
     doc_version: loaded.docVersion,
     doc_hash: actualHash,
     source: loaded.source,

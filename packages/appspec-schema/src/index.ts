@@ -14,6 +14,7 @@ export * from "./delivery.js";
 export * from "./host-capabilities.js";
 export * from "./plan.js";
 export * from "./spec.js";
+export * from "./vocabulary-facts.js";
 // 契約のハッシュは**純粋な計算だけ**を根から出す。ファイルから読む側（contractDirectory・
 // contractFiles・contractHash）は Node 側だけのもので、読み込みに node:fs を使う（contract.ts の注記）
 export {

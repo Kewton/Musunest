@@ -9,7 +9,7 @@
 //   6. 段ごとの記録が結果に入る
 //   7. 判定の包みが、共有の門を Jev の内部の再送へ届ける（Issue #469）
 import { describe, expect, it, vi } from "vitest";
-import { checkConfirmedPlan, HOST_CAPABILITIES, isConfirmationValid, planDigest, type ConfirmedPlan, type PlanAcceptedUnwritable, type PlanOpenIssue, type PlanPart, type PlanRequirement } from "@musunest/appspec-schema";
+import { checkConfirmedPlan, HOST_CAPABILITIES, VOCABULARY_FACTS, isConfirmationValid, planDigest, type ConfirmedPlan, type PlanAcceptedUnwritable, type PlanOpenIssue, type PlanPart, type PlanRequirement } from "@musunest/appspec-schema";
 import { sha256Hex } from "@musunest/spec-engine";
 import { buildCatalogTraceDiagnostic, buildDiffInputTraceDiagnostic, buildPlanCliRecord, buildPlanOnlyResult, buildSurfaceCheckDiagnostic, buildSurfaceRelationTraceDiagnostic, createPlanTranscript, planStopReasonLine, writeConfirmationBody } from "../cli-plan.js";
 import { createFakeJudge } from "../judge-fake.js";
@@ -8654,9 +8654,15 @@ describe("申告の独立点検の材料（Issue #910）", () => {
       expect(material).not.toContain("accepted_removal");
       // 過去の判断（代わりの案の文）は材料に載らない
       expect(material).not.toContain("代案");
-      expect(Object.keys(request.state)).toEqual(["documents", "requirements", "host_capabilities"]);
-      // 能力の定義は 1 件だけ（Issue #953。v3 の材料）
+      expect(Object.keys(request.state)).toEqual([
+        "documents",
+        "requirements",
+        "host_capabilities",
+        "vocabulary_facts",
+      ]);
+      // 能力と語彙の事実の定義は 1 件ずつ（Issue #953・#1059。v4 の材料）
       expect((request.state as { host_capabilities?: unknown }).host_capabilities).toEqual(HOST_CAPABILITIES);
+      expect((request.state as { vocabulary_facts?: unknown }).vocabulary_facts).toEqual(VOCABULARY_FACTS);
     }
     // 要件の文は id と text だけ（出典・部分は載せない）
     const diffState = (checks[2]?.state ?? {}) as { requirements?: readonly Record<string, unknown>[] };
@@ -8664,7 +8670,7 @@ describe("申告の独立点検の材料（Issue #910）", () => {
     expect(Object.keys(firstRequirement ?? {})).toEqual(["id", "text"]);
   });
 
-  it("実行環境の能力と申告の点検：v3 は生成の段の要求を変えず、申告の点検の材料だけを 1 件変える", async () => {
+  it("実行環境の能力と語彙の事実と申告の点検：v4 は生成の段の要求を変えず、申告の点検の材料だけを変える", async () => {
     // 変更前（main）の、同じ台本・同じ偽物・同じ入力で流した要求のハッシュ。生成の段（P1・P2・洗い出し・
     // 問い）の要求は byte で変わらず、申告の点検の要求だけが材料の 1 件の分だけ違う（Issue #953）。
     const GENERATION_BASELINE_HASHES = [
@@ -8751,17 +8757,80 @@ describe("申告の独立点検の材料（Issue #910）", () => {
     const stripped = await Promise.all(
       checks.map((request) => {
         const state = request.state as { documents: unknown; requirements: unknown };
-        // 能力の定義の欄だけを外す（残る材料は v2 と同じ形・同じ順）
+        // 能力と語彙の事実の定義の欄を外す（残る材料は v2 と同じ形・同じ順）
         return createCallHash({ state: { documents: state.documents, requirements: state.requirements }, questions: request.questions });
       }),
     );
     expect(stripped).toEqual(CLAIM_BASELINE_HASHES);
     for (const request of checks) {
-      expect(Object.keys(request.state)).toEqual(["documents", "requirements", "host_capabilities"]);
+      expect(Object.keys(request.state)).toEqual([
+        "documents",
+        "requirements",
+        "host_capabilities",
+        "vocabulary_facts",
+      ]);
       expect((request.state as { host_capabilities?: unknown }).host_capabilities).toEqual(HOST_CAPABILITIES);
+      expect((request.state as { vocabulary_facts?: unknown }).vocabulary_facts).toEqual(VOCABULARY_FACTS);
     }
     // 申告は偽の判定の下で今までどおり受理される（点検の結論は変わらない）
     expect(result.kind).toBe("confirmed");
+  });
+
+  it("語彙の事実と申告の点検：Plan の再点検の要求は、比較の入口の再点検 1 回だけの要求と同じバイト列", async () => {
+    const claimOnR1 = {
+      ambiguities: [],
+      unwritable: [
+        { id: "U-0", requirementId: "R-1", part: "部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+      ],
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(claimOnR1),
+    ]);
+    const recheckRequests: JudgeRequest[] = [];
+    const recheckInner = createFakeJudge(
+      {
+        [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+        [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
+      },
+      { model: "fake-luna" },
+    );
+    const recheckJudge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        recheckRequests.push(request);
+        return recheckInner.judge(request);
+      },
+    };
+    const result = await runPlan(
+      makePlanInput(
+        recording.client,
+        createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) }),
+        ANSWER_NONE,
+        { recheckJudge },
+      ),
+    );
+
+    expect(result.kind).toBe("confirmed");
+    expect(recheckRequests).toHaveLength(1);
+    const request = recheckRequests[0];
+    if (request === undefined) throw new Error("要求が無い");
+    expect(Object.keys(request.questions)).toEqual(["plan-recheck-kind:0", "plan-recheck-evidence:0"]);
+    expect(Object.keys(request.state)).toEqual([
+      "documents",
+      "requirements",
+      "host_capabilities",
+      "vocabulary_facts",
+    ]);
+    expect((request.state as { requirements?: unknown }).requirements).toEqual([
+      { id: "R-1", text: "タスクを記録できる" },
+      { id: "R-2", text: "件数を合計できる" },
+    ]);
+    expect((request.state as { vocabulary_facts?: unknown }).vocabulary_facts).toEqual(VOCABULARY_FACTS);
+    // 比較の入口（cli-claims.test.ts）の同じ固定値と照らす
+    expect(await createCallHash(request)).toBe(
+      "b43286261658f44fb14ce9f2ff02872140fab1ea437d2934ee5ec08d090280d9",
+    );
   });
 });
 
@@ -10442,7 +10511,7 @@ const BASE_190F550: Readonly<Record<string, {
       "7268b00da8ac7e18ebffe675491a91777c339958ff940cad84a431de024dcf65",
       "0d299f38666a704cc52837b487f24903f783a6cd593896fa4b2d29f025a0f5fe",
     ],
-    judgeRequests: ["4e1a5ac8cfe50393f710192670d8348fc452c86234ac12fbc41076b935ef8709","ba6320ab7e9ba530250fd780268893302dfcf8e12e0bfaf831ea9e055a948f1d"],
+    judgeRequests: ["4e1a5ac8cfe50393f710192670d8348fc452c86234ac12fbc41076b935ef8709","7735b0f70a33b8571aa5546de1f8bd94e3eac94aa965b5d66c8c43f60f456307"],
     kind: "cannot-confirm",
     stop: ["surface-check:unknown:unwritable[0]"],
     failure: null,
@@ -10489,7 +10558,7 @@ const BASE_190F550: Readonly<Record<string, {
       "0d299f38666a704cc52837b487f24903f783a6cd593896fa4b2d29f025a0f5fe",
     ],
     // Issue #1006：束が例外で返ったので、申告ごとの聞き直し（同じ 1 問なので同じハッシュ）が 1 回増える
-    judgeRequests: ["4e1a5ac8cfe50393f710192670d8348fc452c86234ac12fbc41076b935ef8709","ba6320ab7e9ba530250fd780268893302dfcf8e12e0bfaf831ea9e055a948f1d","ba6320ab7e9ba530250fd780268893302dfcf8e12e0bfaf831ea9e055a948f1d"],
+    judgeRequests: ["4e1a5ac8cfe50393f710192670d8348fc452c86234ac12fbc41076b935ef8709","7735b0f70a33b8571aa5546de1f8bd94e3eac94aa965b5d66c8c43f60f456307","7735b0f70a33b8571aa5546de1f8bd94e3eac94aa965b5d66c8c43f60f456307"],
     kind: "cannot-confirm",
     // 例外で未点検にした符号は、判定の「不明」ではなく呼び出しの失敗（Issue #1006）
     stop: ["surface-check:judge-call-failed:unwritable[0]"],
@@ -13270,13 +13339,13 @@ describe("受理した「書けない」の申告の部分 ID と代わりの案
       "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
       "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
       "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
-      "4eae7a58cb906d2aaf796c5fcc439052a1fc903359dbec772777b2715018dcfc",
-      "3a83ee3a5e089f5700ee0dcfbcd3d7f414389267f89441581c6ced9976bafa10",
+      "bb31c8138486f73c0c4a0b2979713c9467eb757eef940950442b05e18d46e843",
+      "46d62a3880f75181e32339c7f558fdad6c0e8099e0c7bc4913bcd7c166b58384",
       "ee06509d7ea099d80f83221cc0aa252df01279cfb1e4a15bdae68356a9622dc1",
       "7547d5bb6cf12e1dc9733aeb99dbb27abbc90337a03a9ccbd4d37cbec8041224",
       "8075f055409f7f328d051aea48a2c25f736a3b27cf662d49fe8892292998dbf4",
-      "5bf4a6fb75a5709c4035f9ffe644f1ca4816a79bf336db61c002026890d89886",
-      "2a1d6d62a9783703597bf02f406b8014e4a0a9c163d0e694c39907d862403002",
+      "684e453fe22ebf5b2fbf8ba96f056a843e58e2525a88f12c29eee276abc1265e",
+      "4eb21a5391bc28bf5bdbfc5ab41f62d054c4ad9d2ecde8e76c20998a6a63ea22",
       "e5d257b815c07fe70af8cf944a8f3f9476e7f2ac1f4429c55acd67cda64a4ea1",
     ]);
     // 差分の洗い出しの要求から facetId の欄と必須の 1 語を除いた写しは、変更前の固定値と同じ（Issue #1051）
@@ -13285,13 +13354,13 @@ describe("受理した「書けない」の申告の部分 ID と代わりの案
       "514843d364d0edaa6c1c4bf198b4e1e24a7c1174c895e86c87c3df104b29db45",
       "c07e083f2ad6a1bccb2291266862b43b6bafb87b8930b23d0ba97f4c0b42fac0",
       "d53656099965ee19ddd3dbc4a351a711a037662361aaa0f74e09cd41043b3dab",
-      "4eae7a58cb906d2aaf796c5fcc439052a1fc903359dbec772777b2715018dcfc",
-      "3a83ee3a5e089f5700ee0dcfbcd3d7f414389267f89441581c6ced9976bafa10",
+      "bb31c8138486f73c0c4a0b2979713c9467eb757eef940950442b05e18d46e843",
+      "46d62a3880f75181e32339c7f558fdad6c0e8099e0c7bc4913bcd7c166b58384",
       "ee06509d7ea099d80f83221cc0aa252df01279cfb1e4a15bdae68356a9622dc1",
       "7547d5bb6cf12e1dc9733aeb99dbb27abbc90337a03a9ccbd4d37cbec8041224",
       "7e4398269b69ef2ee5386068971d654bc1c039f9286468e3296318ee8b6febdd",
-      "5bf4a6fb75a5709c4035f9ffe644f1ca4816a79bf336db61c002026890d89886",
-      "2a1d6d62a9783703597bf02f406b8014e4a0a9c163d0e694c39907d862403002",
+      "684e453fe22ebf5b2fbf8ba96f056a843e58e2525a88f12c29eee276abc1265e",
+      "4eb21a5391bc28bf5bdbfc5ab41f62d054c4ad9d2ecde8e76c20998a6a63ea22",
       "e5d257b815c07fe70af8cf944a8f3f9476e7f2ac1f4429c55acd67cda64a4ea1",
     ]);
     expect(await sha256Hex(JSON.stringify(result))).toBe("82648dc701c1527ef69af35c348dfbb79b44b9c31b4bb8ef6e428e59ead4d22d");
