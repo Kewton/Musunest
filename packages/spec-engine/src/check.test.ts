@@ -12,6 +12,7 @@ import { describe, expect, it } from "vitest";
 import {
   APPSPEC_SECTIONS,
   ERROR_CODE_PATTERN,
+  RANKING_LIMIT_DEFAULT,
   enumKeys,
   readNegativeIndex,
   type AppSpecSection,
@@ -3080,6 +3081,65 @@ describe("順位の部品（ranking）（M1.4。Issue #182）", () => {
       ),
     );
     expect(codesOf(result)).toEqual(["SHAPE_KEY_UNKNOWN"]);
+  });
+});
+
+// ── 語彙の事実：順位の部品の決まり（Issue #1059）──────────────────────────
+// 事実の ID を**文字列で**試験の名前に置く（appspec-schema の vocabulary-facts.ts と 1 対 1 で当てる）。
+
+describe("語彙の事実：順位の部品の決まり（Issue #1059）", () => {
+  it("語彙の事実（ranking-order）：順位の基準の計算は、出す項目（show）にも含める", () => {
+    const result = failure(
+      checkSpec(
+        withDashboard([
+          widgets([rankingPart(["name: topExpenses", "entity: expense", "by: headcount", "show: [amount]"])]),
+        ]),
+      ),
+    );
+    expect(codesOf(result)).toEqual(["UI_RANKING_BY_NOT_SHOWN"]);
+  });
+
+  it("語彙の事実（ranking-limit）：件数の上限は 1 以上の整数で、最大値の決まりは無く、省ける（既定は 5）", () => {
+    expect(RANKING_LIMIT_DEFAULT).toBe(5);
+    const widgetOf = (lines: readonly string[]) => {
+      const result = checkSpec(withDashboard([widgets([rankingPart(lines)])]));
+      expect(result.diagnostics).toEqual([]);
+      if (!result.ok) throw new Error("ranking の宣言が通らない");
+      return result.spec.views[0]?.widgets?.[0];
+    };
+    const base = ["name: topExpenses", "entity: expense", "by: headcount", "show: [headcount]"];
+    expect(widgetOf([...base, "limit: 1"])).toEqual({
+      type: "ranking",
+      name: "topExpenses",
+      entity: "expense",
+      by: "headcount",
+      show: ["headcount"],
+      limit: 1,
+    });
+    // 最大値の決まりは無い（大きな値もそのまま写す）
+    expect(widgetOf([...base, "limit: 9999999999"])).toEqual({
+      type: "ranking",
+      name: "topExpenses",
+      entity: "expense",
+      by: "headcount",
+      show: ["headcount"],
+      limit: 9999999999,
+    });
+    const omitted = widgetOf(base);
+    expect(omitted).toEqual({
+      type: "ranking",
+      name: "topExpenses",
+      entity: "expense",
+      by: "headcount",
+      show: ["headcount"],
+    });
+    expect(omitted).not.toHaveProperty("limit");
+    for (const limit of ["0", "x", "1.5"]) {
+      const invalid = failure(
+        checkSpec(withDashboard([widgets([rankingPart([...base, `limit: ${limit}`])])])),
+      );
+      expect(codesOf(invalid), limit).toEqual(["SHAPE_VALUE_INVALID"]);
+    }
   });
 });
 

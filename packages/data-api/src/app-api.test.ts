@@ -3242,6 +3242,198 @@ describe("dashboard の順位の部品（ranking）（M1.4。Issue #182）", () 
   });
 });
 
+// ── 語彙の事実：順位と件数の集計の決まりの固定（Issue #1059）────────────────────
+//
+// 事実の文（appspec-schema の vocabulary-facts.ts）の ID を、**文字列で**試験の名前に置く。
+// ここで固定するのは**今の挙動**である——事実の文は実装の試験に 1 対 1 で当たる。
+
+const RANKING_FACTS_INSTANCE = "inst-ranking-facts";
+const RANKING_FACTS_SOURCE = [
+  "entities:",
+  "  - name: activity",
+  "    fields:",
+  "      name: string",
+  "      amount: number",
+  "      divisor: number",
+  "  - name: note",
+  "    fields:",
+  "      activity:",
+  "        type: ref",
+  "        to: activity",
+  "views:",
+  "  - name: dashboard",
+  "    type: dashboard",
+  "    widgets:",
+  "      - type: ranking",
+  "        name: byCount",
+  "        entity: activity",
+  "        by: noteCount",
+  "        show: [name, noteCount]",
+  "        limit: 10",
+  "      - type: ranking",
+  "        name: ascendingByCount",
+  "        entity: activity",
+  "        by: reverseCount",
+  "        show: [name, reverseCount]",
+  "        limit: 10",
+  "      - type: ranking",
+  "        name: byScaled",
+  "        entity: activity",
+  "        by: scaled",
+  "        show: [name, scaled]",
+  "        limit: 10",
+  "      - type: ranking",
+  "        name: ascendingScaled",
+  "        entity: activity",
+  "        by: reverseScaled",
+  "        show: [name, reverseScaled]",
+  "        limit: 10",
+  "      - type: ranking",
+  "        name: defaultLimit",
+  "        entity: activity",
+  "        by: noteCount",
+  "        show: [name, noteCount]",
+  "  - name: activities",
+  "    entity: activity",
+  "actions: []",
+  "validations: []",
+  "computed:",
+  "  - name: noteCount",
+  "    entity: activity",
+  "    aggregate:",
+  "      count: note",
+  "      where:",
+  "        activity: this",
+  "    type: number",
+  "  - name: reverseCount",
+  "    entity: activity",
+  "    expression: 0 - noteCount",
+  "    type: number",
+  "  - name: scaled",
+  "    entity: activity",
+  "    expression: amount / divisor",
+  "    type: number",
+  "  - name: reverseScaled",
+  "    entity: activity",
+  "    expression: 0 - (amount / divisor)",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+const RANKING_FACTS_APP = await normalizeSpec(RANKING_FACTS_SOURCE);
+if (!RANKING_FACTS_APP.ok) throw new Error("語彙の事実の試験の宣言が静的チェックに通らない");
+const RANKING_FACTS_JSON = RANKING_FACTS_APP.json;
+
+const rankingFactsDeps = (records: RecordStore): DataApiDeps => ({
+  registry: {
+    resolve: async () => ({
+      sourceSha256: RANKING_FACTS_APP.app.sourceSha256,
+      schemaVersion: RANKING_FACTS_APP.app.schemaVersion,
+      sourceKey: `specs/${RANKING_FACTS_APP.app.sourceSha256}/app.spec.yaml`,
+      normalizedKey: `specs/${RANKING_FACTS_APP.app.sourceSha256}/normalized.json`,
+      createdAt: "2026-09-15T00:00:00.000Z",
+    }),
+  },
+  specs: { read: async () => RANKING_FACTS_JSON },
+  records,
+  clock: fixedClock("2026-09-15T12:00:00+09:00"),
+});
+
+/** 記録を登録順で 1 件足す（ID と項目だけを決める） */
+function addRankingFactRecord(store: FakeRecordStore, entity: string, id: string, data: RecordData): void {
+  store.rows.push({
+    entity,
+    id,
+    data,
+    createdAt: "2026-09-15T00:00:00.000Z",
+    updatedAt: "2026-09-15T00:00:00.000Z",
+    order: store.rows.length + 1,
+  });
+}
+
+/** 順位の行の項目と、行ごとの計算の値を並びで読む */
+function rankingFieldOf(view: ApiViewBody, name: string, field: string): readonly unknown[] {
+  return rankingOf(view, name).map((row) => (field in row.fields ? row.fields[field] : row.computed[field]));
+}
+
+describe("語彙の事実：順位の並びと件数の上限（Issue #1059）", () => {
+  it("語彙の事実（ranking-order）：値の大きい順、0 から引いた基準で元の数の小さい順、求まらない行はどちらの向きでも最後、同じ値は登録した順", async () => {
+    const store = new FakeRecordStore();
+    addRankingFactRecord(store, "activity", "a1", { name: "a1", amount: 10, divisor: 2 });
+    addRankingFactRecord(store, "activity", "a2", { name: "a2", amount: 6, divisor: 1 });
+    addRankingFactRecord(store, "activity", "a3", { name: "a3", amount: 4, divisor: 0 });
+    addRankingFactRecord(store, "activity", "a4", { name: "a4", amount: 2, divisor: 1 });
+    // noteCount は a2=2・a4=1・a1=0・a3=0（0 の行も含む）
+    addRankingFactRecord(store, "note", "n1", { activity: "a2" });
+    addRankingFactRecord(store, "note", "n2", { activity: "a2" });
+    addRankingFactRecord(store, "note", "n3", { activity: "a4" });
+    const result = await getView(rankingFactsDeps(store), RANKING_FACTS_INSTANCE, "dashboard");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const view = result.body;
+    // 大きい順（同値は登録した順: a1 → a3）
+    expect(rankingFieldOf(view, "byCount", "name")).toEqual(["a2", "a4", "a1", "a3"]);
+    expect(rankingFieldOf(view, "byCount", "noteCount")).toEqual([2, 1, 0, 0]);
+    // 0 から引いた計算を基準にすると、元の数の小さい順（同値は登録した順: a1 → a3）
+    expect(rankingFieldOf(view, "ascendingByCount", "name")).toEqual(["a1", "a3", "a4", "a2"]);
+    expect(rankingFieldOf(view, "ascendingByCount", "reverseCount")).toEqual([0, 0, -1, -2]);
+    // 値が求まらない行（scaled が null）は、どちらの向きでも最後（a3）
+    expect(rankingFieldOf(view, "byScaled", "name")).toEqual(["a2", "a1", "a4", "a3"]);
+    expect(rankingFieldOf(view, "byScaled", "scaled")).toEqual([6, 5, 2, null]);
+    expect(rankingFieldOf(view, "ascendingScaled", "name")).toEqual(["a4", "a1", "a2", "a3"]);
+    expect(rankingFieldOf(view, "ascendingScaled", "reverseScaled")).toEqual([-2, -5, -6, null]);
+  });
+
+  it("語彙の事実（ranking-limit）：上限が行の数以上なら全部の行が出て、省くと 5 件で切れる", async () => {
+    const store = new FakeRecordStore();
+    for (let index = 1; index <= 6; index += 1) {
+      addRankingFactRecord(store, "activity", `a${String(index)}`, {
+        name: `a${String(index)}`,
+        amount: index,
+        divisor: 1,
+      });
+    }
+    // a1=3・a2=2・a3=1・a4/a5/a6=0 件
+    for (const activity of ["a1", "a1", "a1", "a2", "a2", "a3"]) {
+      addRankingFactRecord(store, "note", `n${String(store.rows.length + 1)}`, { activity });
+    }
+    const result = await getView(rankingFactsDeps(store), RANKING_FACTS_INSTANCE, "dashboard");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const view = result.body;
+    // 上限 10 は行の数 6 以上なので、全部の行が出る（0 の行も含む）
+    expect(rankingFieldOf(view, "byCount", "name")).toEqual(["a1", "a2", "a3", "a4", "a5", "a6"]);
+    expect(rankingFieldOf(view, "byCount", "noteCount")).toEqual([3, 2, 1, 0, 0, 0]);
+    // 上限を省くと既定の 5 件で切れる（6 件目は落ちる）
+    expect(rankingFieldOf(view, "defaultLimit", "name")).toEqual(["a1", "a2", "a3", "a4", "a5"]);
+  });
+
+  it("語彙の事実（count-empty-zero）：値が 0 の行も順位の対象に入り、件数の上限で切られる", async () => {
+    const store = new FakeRecordStore();
+    for (let index = 1; index <= 6; index += 1) {
+      addRankingFactRecord(store, "activity", `a${String(index)}`, {
+        name: `a${String(index)}`,
+        amount: index,
+        divisor: 1,
+      });
+    }
+    const result = await getView(rankingFactsDeps(store), RANKING_FACTS_INSTANCE, "dashboard");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const view = result.body;
+    // 合う note が 1 件も無い activity の noteCount は 0 である（空の並びではない）
+    expect(rankingFieldOf(view, "byCount", "noteCount")).toEqual([0, 0, 0, 0, 0, 0]);
+    // 値が 0 の行も順位の対象に入る。上限を省くと 5 件で切られ、6 件目が落ちる
+    expect(rankingFieldOf(view, "defaultLimit", "name")).toEqual(["a1", "a2", "a3", "a4", "a5"]);
+    expect(rankingFieldOf(view, "byCount", "name")).toEqual(["a1", "a2", "a3", "a4", "a5", "a6"]);
+  });
+});
+
 // ── 所属の検査（M2.1。Issue #262） ──────────────────────────────────
 //
 // **production だけ**に掛ける（決定 2026-10-08。dev と staging は M1 のまま開けておく）。属さない
