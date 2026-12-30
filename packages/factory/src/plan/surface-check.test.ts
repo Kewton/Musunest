@@ -808,8 +808,8 @@ describe("v2：主の 2 問と再点検に、文書の全体と全要件を渡�
     expect(requests).toHaveLength(1);
   });
 
-  it("本番の版は v4（v1〜v3 は再生のために残る）", () => {
-    expect(SURFACE_CHECK_VERSION).toBe("v4");
+  it("本番の版は v3（v1・v2・v4 は再生のために残る）", () => {
+    expect(SURFACE_CHECK_VERSION).toBe("v3");
     expect(SURFACE_CHECK_VERSIONS).toEqual(["v1", "v2", "v3", "v4"]);
   });
 });
@@ -862,7 +862,7 @@ const CAPABILITY_TEXTS = [
 
 describe("実行環境の能力と申告の点検：v3 の材料（Issue #953）", () => {
   it("仕分け・裏付け・再点検（2 問）の全要求の材料に、能力の定義が 1 回ずつ載る", async () => {
-    const { run, requests } = check(surface(GENERIC), ALL_THREE, { checkVersion: "v3" });
+    const { run, requests } = check(surface(GENERIC), ALL_THREE);
     await run;
 
     expect(requests.map((request) => Object.keys(request.questions))).toEqual([
@@ -1001,7 +1001,7 @@ const VOCABULARY_FACT_TEXTS = VOCABULARY_FACTS.facts.flatMap((fact) => [fact.id,
 
 describe("語彙の事実と申告の点検：v4 の材料（Issue #1059）", () => {
   it("仕分け・裏付け・再点検（2 問）の全要求の材料に、語彙の事実の定義が 1 回だけ載る", async () => {
-    const { run, requests } = check(surface(GENERIC), ALL_THREE);
+    const { run, requests } = check(surface(GENERIC), ALL_THREE, { checkVersion: "v4" });
     await run;
 
     expect(requests.map((request) => Object.keys(request.questions))).toEqual([
@@ -2000,7 +2000,7 @@ describe("束が例外で返らない経路の要求と記録は変更前とバ�
     const result = await run;
 
     const bytes = JSON.stringify({ requests: requests.map(callHashMaterial), result });
-    expect(await sha256Hex(bytes)).toBe("35f434cdac23747ae6a1aafcd344dadded07136b1bcb581c9df56fb9151b9eee");
+    expect(await sha256Hex(bytes)).toBe("a0421a2c3d6393f0f37684e1306406d3a120e81bf91e0aa373936c26fa021e5b");
   });
 });
 

@@ -848,20 +848,43 @@ describe("基準の経路の点検の版（Issue #910）", () => {
     expect(calls.every((call) => call.check_version === "v1")).toBe(true);
   });
 
-  it("既定は本番の版（v4）。材料に能力と語彙の事実の定義が 1 件ずつ載り、出力に定義の版を残す", async () => {
+  it("既定は本番の版（v3）。材料に能力の定義が 1 件載り、出力に点検の版と能力の定義の版を残す", async () => {
     const harness = await run(BASE_ARGS);
 
     expect(harness.code).toBe(JUDGE_CLAIMS_EXIT_OK);
-    expect(harness.output.surface_check_version).toBe("v4");
+    expect(harness.output.surface_check_version).toBe("v3");
     expect(harness.output.host_capabilities_version).toBe(HOST_CAPABILITIES_VERSION);
-    expect(harness.output.vocabulary_facts_version).toBe(VOCABULARY_FACTS_VERSION);
     const calls = harness.output.baseline_calls as Record<string, unknown>[];
     expect(calls).toHaveLength(3);
     for (const call of calls) {
       expect(V1_BASELINE_HASHES).not.toContain(call.request_hash);
-      expect(call.check_version).toBe("v4");
+      expect(call.check_version).toBe("v3");
     }
-    // v4 の基準の要求には、文書の全体と要件に加えて能力と語彙の事実の定義が材料として載る
+    // v3 の基準の要求には、文書の全体と要件に加えて能力の定義が材料として載る
+    const baseline = harness.requests.filter((request) =>
+      Object.keys(request.questions).some((name) => name.startsWith("plan-")),
+    );
+    expect(baseline.length).toBeGreaterThan(0);
+    for (const request of baseline) {
+      expect(Object.keys(request.state)).toEqual(["documents", "requirements", "host_capabilities"]);
+      expect((request.state as { host_capabilities?: unknown }).host_capabilities).toEqual(HOST_CAPABILITIES);
+    }
+  });
+
+  it("語彙の事実と申告の点検：--check-version v4 は、統合 branch（876937a）の v4 の要求をそのまま再生する", async () => {
+    const harness = await run([...BASE_ARGS, "--check-version", "v4"]);
+
+    expect(harness.code).toBe(JUDGE_CLAIMS_EXIT_OK);
+    expect(harness.output.surface_check_version).toBe("v4");
+    expect(harness.output.vocabulary_facts_version).toBe(VOCABULARY_FACTS_VERSION);
+    const calls = harness.output.baseline_calls as Record<string, unknown>[];
+    // 統合 branch（876937a）の同じ組で流した v4 の要求のハッシュ
+    expect(calls.map((call) => call.request_hash)).toEqual([
+      "917f946be224d817d319a95a3bbfd8d36d7f7ada38405b2034c2a5efc7283b43",
+      "31aced7d04256fb8448fd46b3952ea6f55d2ae94459e4fa0effdadc72b81090f",
+      "3c37a93f52ff265694de5969b9d3a605686d4c9f665e1400bac0ad2c2cde517e",
+    ]);
+    expect(calls.every((call) => call.check_version === "v4")).toBe(true);
     const baseline = harness.requests.filter((request) =>
       Object.keys(request.questions).some((name) => name.startsWith("plan-")),
     );
@@ -957,7 +980,7 @@ describe("基準の経路の点検の版（Issue #910）", () => {
     expect(parseJudgeClaimsArguments([...BASE_ARGS, "--check-version", "v9"])).toEqual({
       error: "--check-version は v1 か v2 か v3 か v4 です",
     });
-    expect(parseJudgeClaimsArguments(BASE_ARGS)).toMatchObject({ checkVersion: "v4" });
+    expect(parseJudgeClaimsArguments(BASE_ARGS)).toMatchObject({ checkVersion: "v3" });
   });
 });
 
@@ -1034,44 +1057,61 @@ describe("語彙の事実と申告の点検の入口（Issue #1059）", () => {
       "plan-recheck-kind:0": choice("vocabulary-hole"),
       "plan-recheck-evidence:0": choice("記録"),
     };
-    const harness = await run([...BASE_ARGS, "--recheck-only"], {
-      files: { "claims.json": text },
-      judge: {
-        async judge(request: JudgeRequest) {
-          const out: Record<string, JudgeAnswer> = {};
-          for (const name of Object.keys(request.questions)) {
-            const answer = answers[name];
-            if (answer === undefined) throw new Error(`答えが無い: ${name}`);
-            out[name] = answer;
-          }
-          return { answers: out, inputTokens: 0, model: "fake-judge", answeredBy: "fake" };
-        },
+    const judge: Judge = {
+      async judge(request: JudgeRequest) {
+        const out: Record<string, JudgeAnswer> = {};
+        for (const name of Object.keys(request.questions)) {
+          const answer = answers[name];
+          if (answer === undefined) throw new Error(`答えが無い: ${name}`);
+          out[name] = answer;
+        }
+        return { answers: out, inputTokens: 0, model: "fake-judge", answeredBy: "fake" };
       },
-    });
-    expect(harness.code).toBe(JUDGE_CLAIMS_EXIT_OK);
-    // 再点検の 1 回だけ（仕分け・裏付け・再点検なし・形を変えた問いを流さない）
-    expect(harness.requests).toHaveLength(1);
-    const request = harness.requests[0];
-    if (request === undefined) throw new Error("要求が無い");
-    expect(Object.keys(request.questions)).toEqual(["plan-recheck-kind:0", "plan-recheck-evidence:0"]);
-    expect(Object.keys(request.state)).toEqual([
-      "documents",
-      "requirements",
-      "host_capabilities",
-      "vocabulary_facts",
-    ]);
-    expect((request.state as { requirements?: unknown }).requirements).toEqual(requirements);
-    expect((request.state as { vocabulary_facts?: unknown }).vocabulary_facts).toEqual(VOCABULARY_FACTS);
-    // Plan の再点検の要求と同じバイト列（run-plan.test.ts の同じ固定値と照らす）
-    expect(await createCallHash(request)).toBe("b43286261658f44fb14ce9f2ff02872140fab1ea437d2934ee5ec08d090280d9");
-    expect(harness.output["calls"]).toEqual([]);
-    expect(harness.output["operations"]).toEqual([]);
-    const baselines = harness.output["baselines"] as {
-      readonly with_recheck: { readonly claims: readonly unknown[] };
-      readonly without_recheck: { readonly claims: readonly unknown[] };
     };
-    expect(baselines.with_recheck.claims).toHaveLength(1);
-    expect(baselines.without_recheck.claims).toEqual([]);
-    expect(harness.output["baseline_calls"]).toHaveLength(1);
+    const cases = [
+      {
+        version: "v3",
+        stateKeys: ["documents", "requirements", "host_capabilities"],
+        vocabulary: false,
+        // 本番の Plan の再点検の要求と同じバイト列（run-plan.test.ts の同じ固定値と照らす）
+        hash: "a84d216f51009305d8d51390e047bbac1e29ab08c4c9039ccf4fb403d03e53e4",
+      },
+      {
+        version: "v4",
+        stateKeys: ["documents", "requirements", "host_capabilities", "vocabulary_facts"],
+        vocabulary: true,
+        // 統合 branch（876937a）の Plan の再点検の要求と同じバイト列（run-plan.test.ts の同じ固定値と照らす）
+        hash: "b43286261658f44fb14ce9f2ff02872140fab1ea437d2934ee5ec08d090280d9",
+      },
+    ] as const;
+    for (const testCase of cases) {
+      const harness = await run([...BASE_ARGS, "--recheck-only", "--check-version", testCase.version], {
+        files: { "claims.json": text },
+        judge,
+      });
+      expect(harness.code, testCase.version).toBe(JUDGE_CLAIMS_EXIT_OK);
+      // 再点検の 1 回だけ（仕分け・裏付け・再点検なし・形を変えた問いを流さない）
+      expect(harness.requests, testCase.version).toHaveLength(1);
+      const request = harness.requests[0];
+      if (request === undefined) throw new Error("要求が無い");
+      expect(Object.keys(request.questions)).toEqual(["plan-recheck-kind:0", "plan-recheck-evidence:0"]);
+      expect(Object.keys(request.state)).toEqual(testCase.stateKeys);
+      expect((request.state as { requirements?: unknown }).requirements).toEqual(requirements);
+      if (testCase.vocabulary) {
+        expect((request.state as { vocabulary_facts?: unknown }).vocabulary_facts).toEqual(VOCABULARY_FACTS);
+      } else {
+        expect(JSON.stringify(request.state)).not.toContain("vocabulary_facts");
+      }
+      expect(await createCallHash(request)).toBe(testCase.hash);
+      expect(harness.output["calls"]).toEqual([]);
+      expect(harness.output["operations"]).toEqual([]);
+      const baselines = harness.output["baselines"] as {
+        readonly with_recheck: { readonly claims: readonly unknown[] };
+        readonly without_recheck: { readonly claims: readonly unknown[] };
+      };
+      expect(baselines.with_recheck.claims).toHaveLength(1);
+      expect(baselines.without_recheck.claims).toEqual([]);
+      expect(harness.output["baseline_calls"]).toHaveLength(1);
+    }
   });
 });

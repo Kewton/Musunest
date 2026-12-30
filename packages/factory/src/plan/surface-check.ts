@@ -18,11 +18,11 @@
 // 申告を、要件全体を照らす材料を持たないまま判定していた。**v2** は、主の 2 問と再点検の**全部の要求**に、
 // 呼ぶ側が渡した**文書の全体と全要件の id・text**を同じ形で載せ（`surfaceCheckMaterial`）、問いを「対象の
 // 要件が、渡した文書の許す表現の**どれでも**書けないか」に直す。材料は申告の制約 ID・題材名・要件 ID・
-// P 番号で選ばない（呼ぶ側が P3 に渡したのと同じ正本をそのまま載せる）。**v3** は、その材料に実行環境の
-// 能力の定義を 1 件だけ足す（`surfaceCheckMaterialV3`）。**v4（本番）** は、その v3 の材料に語彙の事実の
+// P 番号で選ばない（呼ぶ側が P3 に渡したのと同じ正本をそのまま載せる）。**v3（本番）** は、その材料に実行環境の
+// 能力の定義を 1 件だけ足す（`surfaceCheckMaterialV3`）。**v4** は、その v3 の材料に語彙の事実の
 // 定義を 1 件だけ足す（`surfaceCheckMaterialV4`）——文書の並びにも問いの文にも足さない。答えの有限の
 // 集合（仕分け 3 値・裏付け 3 値・再点検 4 値）・根拠の候補（申告の制約 ID と none）・受理の条件は v1 と
-// 同じである。v1〜v3 の組み立ては、比較の道具が過去の要求を再生できるよう**そのまま残す**。
+// 同じである。v1〜v4 の組み立ては、比較の道具が過去や計測用の要求を再生できるよう**そのまま残す**。
 //   3. **再点検**（Choice 2 問／未確定の申告。**Luna の別の会話**）… 主の点検で**確信度が閾値未満・
 //      確信度が返らない（不明）・裏付けが「書いていない」**だった申告を、独立の会話で点検し直す
 //      （05 §3「確信度が低いものは Luna の別の会話に回す」「『書いていない』なら Luna に回す」）。
@@ -80,14 +80,14 @@ const RECHECK_KINDS: ReadonlySet<string> = new Set(SURFACE_RECHECK_KINDS);
 /**
  * 点検の要求の版（Issue #910・#953・#1059）。**v1** は今までの要求（state は空・主の 2 問に要件も文書の全体も
  * 無い）で、比較の道具が過去の記録を再生するためにだけ残す。**v2** は、全部の要求に文書の全体と全要件を載せ、
- * 要件が書けるかを問う。**v3** は v2 の材料に、実行環境の能力の定義（`HOST_CAPABILITIES`）を 1 件足す。
- * **v4（本番）** は v3 の材料に、語彙の事実の定義（`VOCABULARY_FACTS`）を 1 件足す。版が違えば要求の中身が
- * 違うので、記録のハッシュも当たらない。v1〜v3 の要求は今までどおりである。
+ * 要件が書けるかを問う。**v3（本番）** は v2 の材料に、実行環境の能力の定義（`HOST_CAPABILITIES`）を 1 件足す。
+ * **v4** は v3 の材料に、語彙の事実の定義（`VOCABULARY_FACTS`）を 1 件足す。版が違えば要求の中身が
+ * 違うので、記録のハッシュも当たらない。v1〜v4 の要求は今までどおりである。
  */
 export const SURFACE_CHECK_VERSIONS = ["v1", "v2", "v3", "v4"] as const;
 export type SurfaceCheckVersion = (typeof SURFACE_CHECK_VERSIONS)[number];
-/** 本番の点検が使う版（Issue #1059） */
-export const SURFACE_CHECK_VERSION: SurfaceCheckVersion = "v4";
+/** 本番の点検が使う版（Issue #953） */
+export const SURFACE_CHECK_VERSION: SurfaceCheckVersion = "v3";
 
 /** 点検の材料に載せる要件 1 件（id と text だけ。了承除外の印・代わりの案・出典は載せない。Issue #910） */
 export interface SurfaceCheckRequirement {
