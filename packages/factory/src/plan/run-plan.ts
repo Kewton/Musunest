@@ -47,6 +47,7 @@ import {
   type AttemptCounts,
   type CallCounts,
   type RetryCounts,
+  type StageOutputLimits,
 } from "../call.js";
 import type { Judge, JudgeAttemptSource } from "../judge.js";
 import { JudgeBudgetExceededError, JudgeCallLimitExceededError, JudgeDeadlineExceededError, createBudgetedJudge, type BudgetedJudge } from "../judge-budget.js";
@@ -204,7 +205,7 @@ export const PLAN_DIAGNOSIS_CODES = [
   // 制約 ID の裏付け（P3 洗い出し）
   "constraint-id-missing",
   "constraint-id-unknown",
-  // 差分の洗い出しが指す要件 ID が、点検の対象（その往復の差分）に無い（Issue #434）
+  // 洗い出しが指す要件 ID が、渡した要件の一覧（初回）か点検の対象（その往復の差分）に無い（Issue #434・#1058）
   "requirement-id-unknown",
   // P3 が、データで見せた事項 ID を新しい事項の ID に使った（形の検査で断る。Issue #464）
   "issue-id-reused",
@@ -1748,6 +1749,11 @@ export interface PlanRunInput {
   readonly freeTextMax?: number;
   /** 判定の呼び出しの出力の上界（予約に使う。既定は判定の adapter の既定） */
   readonly judgeMaxOutputTokens?: number;
+  /**
+   * 段の出力の上限の上書きの表（段 → 値。Issue #1060）。**共通の口の任意の引数**として渡す——段の
+   * コードに provider やモデルの分岐を足さない。表に無い段は今の値のまま（確かめ役は 8,192 のまま）。
+   */
+  readonly stageOutputLimits?: StageOutputLimits;
 }
 
 /**
@@ -2323,6 +2329,7 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     // 形の誤りの種類を段の記録に残す（Issue #783・#1049）。確かめ役の口（findingCheckGateway）には渡さない
     recordMalformedKinds: true,
     ...(input.callTimeoutMs === undefined ? {} : { callTimeoutMs: input.callTimeoutMs }),
+    ...(input.stageOutputLimits === undefined ? {} : { stageOutputLimits: input.stageOutputLimits }),
   });
   // 確かめ役の口（Issue #967）。**総呼び出しの門を持たない**——確かめの試行は `findingCheckAttempts` で
   // 別に数え、総呼び出し（24）には数えない（所有者の決定）。予算・締切・単価・effort は Plan の口と同じ。
@@ -2335,6 +2342,7 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
     limits,
     effort: input.effort,
     ...(input.callTimeoutMs === undefined ? {} : { callTimeoutMs: input.callTimeoutMs }),
+    ...(input.stageOutputLimits === undefined ? {} : { stageOutputLimits: input.stageOutputLimits }),
   });
   // 判定の主が落ちて落とし先へ切り替わった理由（Issue #1049）。同じ組は最初に出た順の 1 行にまとめる。
   const judgePrimaryFallbacks: {
@@ -3510,8 +3518,8 @@ export async function runPlan(input: PlanRunInput): Promise<PlanResult> {
       let added = 0;
       for (const item of items) {
         const index = requirements.findIndex((requirement) => requirement.id === item.requirementId);
-        const target = requirements[index];
-        if (target === undefined) continue;
+        // 先頭で全部の要件 ID が一覧に在ることを確かめているので、ここで見つからないことはない
+        const target = requirements[index] as PlanRequirement;
         const { partId, alternativeId } = acceptedUnwritableIdsOf({
           claimId: item.id,
           usedPartIds,
