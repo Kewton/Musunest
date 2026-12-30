@@ -1014,6 +1014,11 @@ export interface PlanCliRecord {
   /** P6 の文ごとの覆い（文番号と分類。値は入れない。P6 まで届かなければ空。Issue #488） */
   readonly confirm_coverage: readonly PlanCliConfirmCoverageRecord[];
   readonly confirmation: "build" | "stop" | null;
+  /**
+   * 表を使った走りだけ（Issue #1060）：使った段の上限・判定の上限・待ち時間。`plan-result.json` の
+   * `conditions` にも同じ形の同じ欄を置く。表を使わない走りは欄を持たない。
+   */
+  readonly openrouter_model_limits?: PlanCliOpenRouterModelLimits;
   /** 台本の照合の記録（`--script` のときだけ。内容の SHA-256・当て方の版・問いごとの結果。Issue #444） */
   readonly script?: PlanCliScriptRecord;
   readonly stages: readonly PlanStageRecord[];
@@ -1562,6 +1567,8 @@ export function buildPlanCliRecord(input: {
   readonly planId: string;
   /** 台本を使ったときだけ、その内容の SHA-256（Issue #444） */
   readonly script?: { readonly sha256: string };
+  /** 表を使った走りだけ、使った段の上限・判定の上限・待ち時間（Issue #1060） */
+  readonly openrouterModelLimits?: PlanCliOpenRouterModelLimits;
 }): PlanCliRecord {
   return {
     schema_version: PLAN_CLI_RECORD_SCHEMA,
@@ -1767,6 +1774,8 @@ export function buildPlanCliRecord(input: {
       meets_threshold: sentence.meetsThreshold,
     })),
     confirmation: input.transcript.confirmation,
+    // 表を使った走りだけ、使った値の 1 欄を残す（Issue #1060）
+    ...(input.openrouterModelLimits === undefined ? {} : { openrouter_model_limits: input.openrouterModelLimits }),
     // 台本の照合の記録（台本を使ったときだけ。内容の SHA-256・当て方の版・問いごとの結果。Issue #444）
     ...(input.script === undefined
       ? {}
@@ -1869,6 +1878,19 @@ export function planBuildCostLine(planUsd: number, buildUsd: number): string {
 //
 // 値を持たない分類（止まり方・検査の符号）だけを書き、原文の文・答え・誤りの文は写さない（02 §1）。
 
+/**
+ * 表を使った走りの、使った段の上限・判定の上限・待ち時間（Issue #1060）。`plan-result.json` の条件と
+ * `plan-record.json` に、同じ任意の 1 欄として残す。表を使わない走りは欄を持たない。
+ */
+export interface PlanCliOpenRouterModelLimits {
+  /** 使った段の出力の上限の上書き（表の値） */
+  readonly stage_output_limits: StageOutputLimits;
+  /** 使った判定の出力の上限（表の値） */
+  readonly judge_max_output_tokens: number;
+  /** 使った呼び出し 1 回の待ち時間（ミリ秒。`--timeout` があればその値） */
+  readonly timeout_ms: number;
+}
+
 /** Plan だけ／Build だけの実行条件（実際に使った値。Issue #495） */
 export interface PlanCliConditions {
   readonly model: string;
@@ -1892,6 +1914,11 @@ export interface PlanCliConditions {
    * OpenAI の走り・Ollama の v1・v1.1a・Plan だけの走りは欄を持たない。
    */
   readonly ollama_stage_output_limits?: StageOutputLimits;
+  /**
+   * 表を使った走りだけ：使った段の上限・判定の上限・待ち時間（Issue #1060）。**必須の欄ではない**——
+   * `parsePlanFile` の必須の条件の照合には足さない。表を使わない走りは欄を持たない。
+   */
+  readonly openrouter_model_limits?: PlanCliOpenRouterModelLimits;
 }
 
 /** Plan だけの結果を置くファイルの名前（`--out` の直下。納品物には入れない。Issue #495） */

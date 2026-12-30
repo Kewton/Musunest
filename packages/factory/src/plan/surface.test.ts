@@ -2125,6 +2125,31 @@ describe("初回の洗い出しでも、応答が指す要件 ID を要件の一
     expect(result.failure.problems.some((problem) => problem.code === "requirement-id-unknown")).toBe(false);
   });
 
+  it("1 試行目が形で落ち 2 試行目が一覧に無い ID なら、unmet・試行 2（最後の試行で決まる。Issue #1060）", async () => {
+    const { outcome } = runListCheck([BAD_SHAPE, UNKNOWN_CLAIM]);
+    const result = await outcome;
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.failure.kind).toBe("unmet");
+    if (result.failure.kind !== "unmet") return;
+    expect(result.failure.attempts).toBe(2);
+    expect(result.failure.problems).toEqual([
+      { field: "unwritable[0].requirementId", code: "requirement-id-unknown", message: LIST_MESSAGE },
+    ]);
+  });
+
+  it("1 試行目が一覧に無い ID で 2 試行目が制約の誤りなら、unmet・試行 2・制約の誤り（最後の試行で決まる。Issue #1060）", async () => {
+    const { outcome } = runListCheck([UNKNOWN_CLAIM, MIXED_CONSTRAINT]);
+    const result = await outcome;
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.failure.kind).toBe("unmet");
+    if (result.failure.kind !== "unmet") return;
+    expect(result.failure.attempts).toBe(2);
+    expect(result.failure.problems.map((problem) => problem.code)).toEqual(["constraint-id-missing"]);
+    expect(result.failure.problems.some((problem) => problem.code === "requirement-id-unknown")).toBe(false);
+  });
+
   it("新しい入力を渡さなければ、一覧に無い ID でも照合せず 1 回で通る（既存の経路を変えない）", async () => {
     const recording = createRecordingClient([
       { kind: "structured" as const, output: UNKNOWN_CLAIM, usage: undefined },

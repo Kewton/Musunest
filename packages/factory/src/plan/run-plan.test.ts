@@ -13,6 +13,9 @@ import { checkConfirmedPlan, HOST_CAPABILITIES, VOCABULARY_FACTS, isConfirmation
 import { sha256Hex } from "@musunest/spec-engine";
 import { buildCatalogTraceDiagnostic, buildDiffInputTraceDiagnostic, buildPlanCliRecord, buildPlanOnlyResult, buildSurfaceCheckDiagnostic, buildSurfaceRelationTraceDiagnostic, createPlanTranscript, planStopReasonLine, writeConfirmationBody } from "../cli-plan.js";
 import { createFakeJudge } from "../judge-fake.js";
+import { DEFAULT_LLM_JUDGE_MAX_OUTPUT_TOKENS } from "../judge-llm.js";
+import { JEV_RATES, JobBudget } from "../budget.js";
+import { estimateJudgeMaxCostUsd } from "../judge-budget.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "../judge.js";
 import { createJevJudge, DEFAULT_JEV_MAX_ATTEMPTS, JevAdapterError, type JevFetch } from "../judge-jev.js";
 import { JudgeBudgetExceededError, JudgeCallLimitExceededError } from "../judge-budget.js";
@@ -15343,3 +15346,114 @@ describe("初回の洗い出しでも、応答が指す要件 ID を要件の一
   });
 });
 
+
+
+// ── Issue #1060：Plan の段の上限の上書きと、判定の上限の予約 ─────────────────────
+
+describe("Plan の段の上限の上書きと、判定の上限の予約（Issue #1060）", () => {
+  const FC_SOURCE = "タスクを記録する。件数を合計する。印を出す。";
+  const FC_LIST = {
+    requirements: [
+      { id: "R-1", text: "記録できる", quote: "タスクを記録する。", position: { start: 0, end: 9 } },
+      {
+        id: "R-2",
+        text: "合計して印を出せる",
+        quote: "件数を合計する。印を出す。",
+        position: { start: 9, end: 24 },
+      },
+    ],
+    framing: [],
+    decisions: [],
+    unresolved: [],
+  };
+  it("段の上限の表を渡すと、要件・逆照合・洗い出し・質問の要求の上限が表の値になり、確かめ役は 8,192 のまま", async () => {
+    const recording = createRecordingClient([
+      structured(FC_LIST),
+      structured({ uncovered: [{ start: 0, end: 9 }] }),
+      structured(findingCarried("R-2")),
+      structured(findingCarried("R-2")),
+      structured(findingCarried("R-2")),
+      structured(SURFACE_OUTPUT),
+      structured(QUESTIONS_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswersFor(["R-1", "R-2", "R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+      [confirmQuestionName("S-3")]: noul(0.95),
+    });
+    const result = await runPlan(
+      makePlanInput(recording.client, judge, ANSWER_FIRST, {
+        source: FC_SOURCE,
+        stageOutputLimits: {
+          surface: 65_536,
+          questions: 65_536,
+          requirements: 65_536,
+          "reverse-check": 32_768,
+        },
+      }),
+    );
+    expect(result.kind).toBe("confirmed");
+    const requestsOfSchema = (schemaName: string) =>
+      recording.structured.filter((request) => request.schemaName === schemaName);
+    expect(requestsOfSchema(REQUIREMENTS_SCHEMA_NAME).length).toBeGreaterThan(0);
+    for (const request of requestsOfSchema(REQUIREMENTS_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(65_536);
+    expect(requestsOfSchema(REVERSE_CHECK_SCHEMA_NAME).length).toBeGreaterThan(0);
+    for (const request of requestsOfSchema(REVERSE_CHECK_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(32_768);
+    expect(requestsOfSchema(SURFACE_SCHEMA_NAME).length).toBeGreaterThan(0);
+    for (const request of requestsOfSchema(SURFACE_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(65_536);
+    for (const request of requestsOfSchema(SURFACE_DIFF_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(65_536);
+    expect(requestsOfSchema(QUESTIONS_SCHEMA_NAME).length).toBeGreaterThan(0);
+    for (const request of requestsOfSchema(QUESTIONS_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(65_536);
+    // 確かめ役の上限は表に含めず、8,192 のまま
+    expect(requestsOfSchema(FINDING_CHECK_SCHEMA_NAME)).toHaveLength(3);
+    for (const request of requestsOfSchema(FINDING_CHECK_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(8_192);
+  });
+
+  it("judgeMaxOutputTokens を渡すと、判定の予約の額がその上限から計算した値になる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judgeRequests: JudgeRequest[] = [];
+    const inner = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        judgeRequests.push(request);
+        return inner.judge(request);
+      },
+    };
+    const reserves: number[] = [];
+    const originalReserve = JobBudget.prototype.reserve;
+    const spy = vi.spyOn(JobBudget.prototype, "reserve").mockImplementation(function (this: JobBudget, maxCostUsd: number) {
+      reserves.push(maxCostUsd);
+      return originalReserve.call(this, maxCostUsd);
+    });
+    const result = await runPlan(
+      makePlanInput(recording.client, judge, ANSWER_NONE, { judgeMaxOutputTokens: 16_384 }),
+    );
+    spy.mockRestore();
+    expect(result.kind).toBe("confirmed");
+    const firstRequest = judgeRequests[0];
+    expect(firstRequest).toBeDefined();
+    if (firstRequest === undefined) return;
+    // 予約は包みが付ける signal・gate・onRetryStarted を足す前の要求の長さで計算する
+    const { signal: _signal, gate: _gate, onRetryStarted: _onRetryStarted, ...baseRequest } = firstRequest;
+    const expected = estimateJudgeMaxCostUsd({
+      request: baseRequest,
+      rates: RATES,
+      jevRates: JEV_RATES,
+      maxOutputTokens: 16_384,
+    });
+    const expectedDefault = estimateJudgeMaxCostUsd({
+      request: baseRequest,
+      rates: RATES,
+      jevRates: JEV_RATES,
+      maxOutputTokens: DEFAULT_LLM_JUDGE_MAX_OUTPUT_TOKENS,
+    });
+    expect(expected).not.toBe(expectedDefault);
+    expect(reserves.some((value) => Math.abs(value - expected) < 1e-12)).toBe(true);
+    expect(reserves.some((value) => Math.abs(value - expectedDefault) < 1e-12)).toBe(false);
+  });
+});

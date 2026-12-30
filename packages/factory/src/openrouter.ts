@@ -15,8 +15,52 @@
 //     （`cost`・`is_byok`・`cost_details`）は読まずに捨てる。schema の検査は手元の `validateSchema` のまま。
 //   * `fetch` だけを使う。環境変数を読まない。
 import type { LlmClient } from "./llm.js";
+import type { StageOutputLimits } from "./call.js";
 import { createResponsesLlmClient, type FetchLike } from "./openai.js";
 import type { EnvelopeId } from "./schema-envelope.js";
+
+
+/**
+ * OpenRouter のモデルごとの表（Issue #1060）。**表を引くのは入口（CLI）だけ**で、adapter の中では引かない。
+ * 推論が長いモデルが出力の上限や呼び出しの待ち時間で途中から切れないように、Plan の走りにだけ渡す。
+ *
+ *   - `stageOutputLimits` … 段の出力の上限の上書き（#776 の共通の口へ渡す）。確かめ役は 8,192 のまま
+ *   - `judgeMaxOutputTokens` … 判定の上限（判定の adapter と費用の予約の両方へ同じ値を渡す）
+ *   - `callTimeoutMs` … 呼び出し 1 回の待ち時間（Plan の口と確かめ役の口へ渡す。`--timeout` があればそちらを優先）
+ *   - `efforts` … このモデルが受ける推論の強さ（受けない値を `--plan`・`--plan-only` の `--effort` に指定したら断る）
+ */
+export interface OpenRouterModelLimits {
+  readonly stageOutputLimits: StageOutputLimits;
+  readonly judgeMaxOutputTokens: number;
+  readonly callTimeoutMs: number;
+  readonly efforts: readonly string[];
+}
+
+/** OpenRouter のモデルごとの表（Issue #1060）。最初の行は DeepSeek V4.1 Flash 1214 */
+export const OPENROUTER_MODEL_LIMITS: Readonly<Record<string, OpenRouterModelLimits>> = {
+  "deepseek/deepseek-v4.1-flash-1214": {
+    stageOutputLimits: {
+      surface: 65_536,
+      questions: 65_536,
+      requirements: 65_536,
+      "reverse-check": 32_768,
+    },
+    judgeMaxOutputTokens: 16_384,
+    callTimeoutMs: 600_000,
+    efforts: ["low", "high"],
+  },
+};
+
+/**
+ * モデル名から OpenRouter のモデルごとの表を引く（Issue #1060）。**表が自分で持つ名前だけ**を引き、
+ * 継承の名前（`constructor` など）を拾わない。表に無ければ `undefined`（今の値のまま）。
+ */
+export function openRouterModelLimitsOf(
+  model: string,
+  table: Readonly<Record<string, OpenRouterModelLimits>> = OPENROUTER_MODEL_LIMITS,
+): OpenRouterModelLimits | undefined {
+  return Object.prototype.hasOwnProperty.call(table, model) ? table[model] : undefined;
+}
 
 /** OpenRouter の Responses API の宛先（1 か所に固定する。環境変数からは読まない） */
 export const OPENROUTER_RESPONSES_URL = "https://openrouter.ai/api/v1/responses";

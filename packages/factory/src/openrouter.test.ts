@@ -20,10 +20,13 @@ import { describe, expect, it } from "vitest";
 import type { LlmClient, LlmStructuredRequest, LlmToolRequest } from "./llm.js";
 import {
   DEFAULT_OPENROUTER_MODEL,
+  OPENROUTER_MODEL_LIMITS,
   OPENROUTER_PROVIDER_ROUTING,
   OPENROUTER_RESPONSES_URL,
   createOpenRouterLlmClient,
+  openRouterModelLimitsOf,
   type OpenRouterAdapterOptions,
+  type OpenRouterModelLimits,
 } from "./openrouter.js";
 import {
   OpenAiAdapterError,
@@ -645,5 +648,42 @@ describe("封筒の段の応答の扱いは今のまま（wrong-stage と schema
     const error = await captureError(() => openrouterClient(fetch, { envelope: "v1.2" }).callStructured(semanticRequest));
     expect(error.kind).toBe("malformed");
     expect(error.malformedKind).toBe("schema");
+  });
+});
+
+
+// ── Issue #1060：OpenRouter のモデルごとの表 ─────────────────────────────
+
+describe("OpenRouter のモデルごとの表（Issue #1060）", () => {
+  it("deepseek/deepseek-v4.1-flash-1214 の行は、段の上限・判定の上限・待ち時間・受ける強さを持つ", () => {
+    expect(openRouterModelLimitsOf("deepseek/deepseek-v4.1-flash-1214")).toEqual({
+      stageOutputLimits: {
+        surface: 65_536,
+        questions: 65_536,
+        requirements: 65_536,
+        "reverse-check": 32_768,
+      },
+      judgeMaxOutputTokens: 16_384,
+      callTimeoutMs: 600_000,
+      efforts: ["low", "high"],
+    });
+    // 既定のモデル（z-ai/glm-5.3-flash）は表に無い（今の値のまま）
+    expect(openRouterModelLimitsOf(DEFAULT_OPENROUTER_MODEL)).toBeUndefined();
+  });
+
+  it("表が自分で持つ名前だけを引き、継承の名前（constructor など）を拾わない", () => {
+    expect(openRouterModelLimitsOf("constructor")).toBeUndefined();
+    expect(openRouterModelLimitsOf("toString")).toBeUndefined();
+    const inherited = Object.create(OPENROUTER_MODEL_LIMITS) as Record<string, OpenRouterModelLimits>;
+    expect(openRouterModelLimitsOf("deepseek/deepseek-v4.1-flash-1214", inherited)).toBeUndefined();
+    const own: Record<string, OpenRouterModelLimits> = {
+      "own-model": {
+        stageOutputLimits: { requirements: 1 },
+        judgeMaxOutputTokens: 2,
+        callTimeoutMs: 3,
+        efforts: ["high"],
+      },
+    };
+    expect(openRouterModelLimitsOf("own-model", own)?.judgeMaxOutputTokens).toBe(2);
   });
 });

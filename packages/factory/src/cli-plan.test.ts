@@ -18,6 +18,9 @@ import {
   DEFAULT_RATES,
   FACTORY_VERSION,
   JEV_API_KEY_ENV,
+  OLLAMA_API_KEY_ENV,
+  OPENROUTER_API_KEY_ENV,
+  OPENROUTER_RATES,
   PROMPT_VERSION,
   SPEC_ENGINE_VERSION,
   TERRA_RATES,
@@ -25,7 +28,8 @@ import {
   parseCliArguments,
   runCli,
 } from "./cli.js";
-import { costOfUsageUsd, type TokenRates } from "./budget.js";
+import { JEV_RATES, JobBudget, costOfUsageUsd, type TokenRates } from "./budget.js";
+import { estimateJudgeMaxCostUsd } from "./judge-budget.js";
 import { AGENT_LIMITS, type AgentLimits } from "./limits.js";
 import * as runModule from "./run.js";
 import * as planRunModule from "./plan/run-plan.js";
@@ -66,7 +70,14 @@ import {
 import { createFakeJudge } from "./judge-fake.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "./judge.js";
 import { JevAdapterError } from "./judge-jev.js";
-import { OpenAiAdapterError } from "./openai.js";
+import { createLlmJudge, DEFAULT_LLM_JUDGE_MAX_OUTPUT_TOKENS } from "./judge-llm.js";
+import { OpenAiAdapterError, DEFAULT_OPENAI_MODEL } from "./openai.js";
+import { DEFAULT_OLLAMA_MODEL } from "./ollama.js";
+import { DEFAULT_OPENROUTER_MODEL } from "./openrouter.js";
+import { REQUIREMENTS_SCHEMA_NAME } from "./stages/requirements.js";
+import { REVERSE_CHECK_SCHEMA_NAME } from "./stages/reverse-check.js";
+import { SURFACE_DIFF_SCHEMA_NAME, SURFACE_SCHEMA_NAME } from "./plan/surface.js";
+import { QUESTIONS_SCHEMA_NAME } from "./plan/questions.js";
 import type {
   LlmClient,
   LlmStructuredRequest,
@@ -6796,3 +6807,724 @@ describe("系統の祖先で既定が閉じた観点を既定で閉じた記録�
   });
 });
 
+
+
+// ── Issue #1060：OpenRouter の Plan のモデルごとの表 ──────────────────────────
+
+const OPENROUTER_TABLE_MODEL = "deepseek/deepseek-v4.1-flash-1214";
+const OPENROUTER_TABLE_LIMITS = {
+  stage_output_limits: {
+    surface: 65_536,
+    questions: 65_536,
+    requirements: 65_536,
+    "reverse-check": 32_768,
+  },
+  judge_max_output_tokens: 16_384,
+  timeout_ms: 600_000,
+} as const;
+
+/** 判定の adapter（本物の LLM の判定）に返す、問いの形に合った答えを組み立てる */
+function dynamicJudgeOutput(request: LlmStructuredRequest): { readonly answers: Record<string, unknown> } {
+  const parsed = JSON.parse(request.input) as {
+    readonly questions: Record<
+      string,
+      { readonly kind: string; readonly criteria?: Readonly<Record<string, string>> | readonly string[] }
+    >;
+  };
+  const answers: Record<string, unknown> = {};
+  for (const [name, question] of Object.entries(parsed.questions)) {
+    if (question.kind === "noul") {
+      answers[name] = { noul: 1 };
+    } else if (question.kind === "choice") {
+      const criteria = question.criteria;
+      const first = typeof criteria === "object" && criteria !== null && !Array.isArray(criteria)
+        ? Object.keys(criteria)[0]
+        : undefined;
+      answers[name] = { choice: first ?? "x" };
+    } else {
+      const criteria = Array.isArray(question.criteria) ? question.criteria : [];
+      answers[name] = { score: criteria[0] ?? "x" };
+    }
+  }
+  return { answers };
+}
+
+/** 判定の要求（schemaName が judge-answers のもの）は本物の判定の adapter へ、ほかは台本の client へ回す */
+function createJudgeRoutingClient(stageCalls: readonly RecordedCall[]) {
+  const recording = createRecordingClient(stageCalls);
+  const judgeRequests: LlmStructuredRequest[] = [];
+  const client: LlmClient = {
+    async callStructured<T>(request: LlmStructuredRequest) {
+      if (request.schemaName === "judge-answers") {
+        judgeRequests.push(request);
+        return { output: dynamicJudgeOutput(request) as T, usage: undefined };
+      }
+      return recording.client.callStructured<T>(request);
+    },
+    callWithTools: (request: LlmToolRequest) => recording.client.callWithTools(request),
+  };
+  return { client, recording, judgeRequests };
+}
+
+/** 表のモデルの `--plan-only` を 1 回流す（本物の判定の adapter を既定で使う） */
+async function runTablePlanOnly(input: {
+  readonly dir: string;
+  readonly stageCalls: readonly RecordedCall[];
+  readonly extraArgs?: readonly string[];
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly client?: LlmClient;
+  readonly makeLlmJudge?: (options: {
+    readonly client: LlmClient;
+    readonly model: string;
+    readonly maxOutputTokens?: number;
+  }) => Judge;
+}): Promise<{ readonly code: number; readonly lines: readonly string[]; readonly routing: ReturnType<typeof createJudgeRoutingClient> }> {
+  const routing = createJudgeRoutingClient(input.stageCalls);
+  const lines: string[] = [];
+  const code = await runCli({
+    argv: [
+      "--",
+      "request.txt",
+      "--out",
+      input.dir,
+      "--plan-only",
+      "--answers",
+      "answers.json",
+      "--provider",
+      "openrouter",
+      "--model",
+      OPENROUTER_TABLE_MODEL,
+      ...(input.extraArgs ?? []),
+    ],
+    env: input.env ?? { [OPENROUTER_API_KEY_ENV]: "or-FAKE" },
+    readFile: async (path) => (path === "answers.json" ? "{}" : SOURCE_TEXT),
+    writeFile: async (path, text) => {
+      await fs.writeFile(path, text, "utf8");
+    },
+    makeDirectory: async (path) => {
+      await fs.mkdir(path, { recursive: true });
+    },
+    loadDocuments: async () => [],
+    makeClient: () => input.client ?? routing.client,
+    ...(input.makeLlmJudge === undefined ? {} : { makeLlmJudge: input.makeLlmJudge }),
+    now: () => 0,
+    log: (line) => lines.push(line),
+  });
+  return { code, lines, routing };
+}
+
+/** 1 回目の構造化呼び出しだけを delayMs 遅らせる client（偽の時計で待ち時間を測る） */
+function delayedFirstStructuredClient(stageCalls: readonly RecordedCall[], delayMs: number) {
+  const recording = createRecordingClient(stageCalls);
+  let first = true;
+  let onStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    onStarted = resolve;
+  });
+  const client: LlmClient = {
+    async callStructured<T>(request: LlmStructuredRequest) {
+      if (first) {
+        first = false;
+        onStarted();
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => resolve(), delayMs);
+          request.signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+            },
+            { once: true },
+          );
+        });
+      }
+      return recording.client.callStructured<T>(request);
+    },
+    callWithTools: (request: LlmToolRequest) => recording.client.callWithTools(request),
+  };
+  return { client, recording, started };
+}
+
+function cleanPlanOnlyCalls(): RecordedCall[] {
+  return [
+    structured(REQUIREMENT_LIST_OUTPUT),
+    structured(REVERSE_CHECK_OUTPUT),
+    structured(SURFACE_CLEAR),
+  ];
+}
+
+function tablePlanOnlyCalls(): RecordedCall[] {
+  return [
+    structured(REQUIREMENT_LIST_OUTPUT),
+    structured(REVERSE_CHECK_OUTPUT),
+    structured(SURFACE_THREE),
+    structured(QUESTIONS_THREE),
+    structured(SURFACE_CLEAR),
+  ];
+}
+
+describe("OpenRouter の Plan のモデルごとの表（Issue #1060）", () => {
+  it("表のモデルの Plan で、偽の client が受け取る 5 種類の要求の上限が表の値になり、判定は本物の LLM の判定の adapter を通る", async () => {
+    const dir = `${directory}/issue-1060-table-plan-only`;
+    const run = await runTablePlanOnly({ dir, stageCalls: tablePlanOnlyCalls() });
+    expect(run.code, run.lines.join("\n")).toBe(EXIT_OK);
+    const requestsOf = (schemaName: string) =>
+      run.routing.recording.structured.filter((request) => request.schemaName === schemaName);
+    // 洗い出し
+    expect(requestsOf(SURFACE_SCHEMA_NAME).length).toBeGreaterThan(0);
+    for (const request of requestsOf(SURFACE_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(65_536);
+    for (const request of requestsOf(SURFACE_DIFF_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(65_536);
+    // 質問
+    expect(requestsOf(QUESTIONS_SCHEMA_NAME).length).toBeGreaterThan(0);
+    for (const request of requestsOf(QUESTIONS_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(65_536);
+    // 要件
+    expect(requestsOf(REQUIREMENTS_SCHEMA_NAME).length).toBeGreaterThan(0);
+    for (const request of requestsOf(REQUIREMENTS_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(65_536);
+    // 逆照合
+    expect(requestsOf(REVERSE_CHECK_SCHEMA_NAME).length).toBeGreaterThan(0);
+    for (const request of requestsOf(REVERSE_CHECK_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(32_768);
+    // 判定（本物の LLM の判定の adapter が client へ送った要求）
+    expect(run.routing.judgeRequests.length).toBeGreaterThan(0);
+    for (const request of run.routing.judgeRequests) expect(request.maxOutputTokens).toBe(16_384);
+
+    // 表を使った走りだけ、plan-result.json の条件と plan-record.json の両方に、同じ 1 欄で残す
+    const result = JSON.parse(await fs.readFile(`${dir}/${PLAN_ONLY_RESULT_FILE}`, "utf8")) as {
+      readonly conditions: Record<string, unknown>;
+    };
+    const record = JSON.parse(await fs.readFile(`${dir}/${PLAN_CLI_RECORD_FILE}`, "utf8")) as Record<string, unknown>;
+    expect(result.conditions["openrouter_model_limits"]).toEqual(OPENROUTER_TABLE_LIMITS);
+    expect(record["openrouter_model_limits"]).toEqual(OPENROUTER_TABLE_LIMITS);
+    // timeout_ms の意味は変えない（--timeout を付けない走りでは null）
+    expect(result.conditions["timeout_ms"]).toBeNull();
+  });
+
+  it("表のモデルの Plan で、判定の予約の額が表の上限（16,384）から計算した値になる", async () => {
+    const reserves: number[] = [];
+    const originalReserve = JobBudget.prototype.reserve;
+    const spy = vi.spyOn(JobBudget.prototype, "reserve").mockImplementation(function (this: JobBudget, maxCostUsd: number) {
+      reserves.push(maxCostUsd);
+      return originalReserve.call(this, maxCostUsd);
+    });
+    const judgeCalls: { readonly maxOutputTokens?: number; readonly request: JudgeRequest }[] = [];
+    const makeLlmJudge = (options: {
+      readonly client: LlmClient;
+      readonly model: string;
+      readonly maxOutputTokens?: number;
+    }): Judge => {
+      const inner = createLlmJudge(options);
+      return {
+        ...inner,
+        async judge(request: JudgeRequest): Promise<JudgeResponse> {
+          judgeCalls.push({
+            ...(options.maxOutputTokens === undefined ? {} : { maxOutputTokens: options.maxOutputTokens }),
+            request,
+          });
+          return inner.judge(request);
+        },
+      };
+    };
+    try {
+      const dir = `${directory}/issue-1060-table-reservation`;
+      const run = await runTablePlanOnly({ dir, stageCalls: tablePlanOnlyCalls(), makeLlmJudge });
+      expect(run.code, run.lines.join("\n")).toBe(EXIT_OK);
+      const tableJudgeCall = judgeCalls.find((call) => call.maxOutputTokens === 16_384);
+      expect(tableJudgeCall).toBeDefined();
+      if (tableJudgeCall === undefined) return;
+      // 予約は包みが付ける signal・gate・onRetryStarted を足す前の要求の長さで計算する
+      const { signal: _signal, gate: _gate, onRetryStarted: _onRetryStarted, ...baseRequest } = tableJudgeCall.request;
+      const expected = estimateJudgeMaxCostUsd({
+        request: baseRequest,
+        rates: OPENROUTER_RATES,
+        jevRates: JEV_RATES,
+        maxOutputTokens: 16_384,
+      });
+      const expectedDefault = estimateJudgeMaxCostUsd({
+        request: baseRequest,
+        rates: OPENROUTER_RATES,
+        jevRates: JEV_RATES,
+        maxOutputTokens: DEFAULT_LLM_JUDGE_MAX_OUTPUT_TOKENS,
+      });
+      expect(expected).not.toBe(expectedDefault);
+      expect(reserves.some((value) => Math.abs(value - expected) < 1e-12)).toBe(true);
+      expect(reserves.some((value) => Math.abs(value - expectedDefault) < 1e-12)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("待ち時間：high は 300 秒・low は 60 秒を超え、600 秒より前に返る応答を受け取れる", async () => {
+    for (const c of [
+      { effort: "high", delay: 301_000 },
+      { effort: "low", delay: 61_000 },
+    ] as const) {
+      vi.useFakeTimers();
+      try {
+        const delayed = delayedFirstStructuredClient(cleanPlanOnlyCalls(), c.delay);
+        const dir = `${directory}/issue-1060-timeout-${c.effort}`;
+        const promise = runTablePlanOnly({
+          dir,
+          stageCalls: [],
+          client: delayed.client,
+          makeLlmJudge: () => cleanJudge(),
+          extraArgs: ["--effort", c.effort],
+        });
+        await delayed.started;
+        await vi.advanceTimersByTimeAsync(c.delay);
+        const run = await promise;
+        expect(run.code, `${c.effort}: ${run.lines.join("\n")}`).toBe(EXIT_OK);
+        expect(delayed.recording.structured).toHaveLength(3);
+        const record = JSON.parse(await fs.readFile(`${dir}/${PLAN_CLI_RECORD_FILE}`, "utf8")) as {
+          readonly stages: readonly {
+            readonly stage: string;
+            readonly attempts: { readonly started: number; readonly cancelled_timeout: number; readonly responded: number };
+          }[];
+        };
+        const requirements = record.stages.find((stage) => stage.stage === "requirements");
+        // 要件の段は P1（要件）と P2（逆照合）の 2 呼び出しで、どちらも打ち切られずに返る
+        expect(requirements?.attempts).toMatchObject({ started: 2, cancelled_timeout: 0, responded: 2 });
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  it("待ち時間：`--timeout` を付けた走りは、その値で切れる（表の 600 秒より優先する）", async () => {
+    vi.useFakeTimers();
+    try {
+      const delayed = delayedFirstStructuredClient(cleanPlanOnlyCalls(), 4_000);
+      const dir = `${directory}/issue-1060-timeout-explicit`;
+      const promise = runTablePlanOnly({
+        dir,
+        stageCalls: [],
+        client: delayed.client,
+        makeLlmJudge: () => cleanJudge(),
+        extraArgs: ["--effort", "high", "--timeout", "0.05"],
+      });
+      await delayed.started;
+      await vi.advanceTimersByTimeAsync(10_000);
+      const run = await promise;
+      expect(run.code, run.lines.join("\n")).toBe(EXIT_OK);
+      const record = JSON.parse(await fs.readFile(`${dir}/${PLAN_CLI_RECORD_FILE}`, "utf8")) as {
+        readonly stages: readonly {
+          readonly stage: string;
+          readonly attempts: { readonly started: number; readonly cancelled_timeout: number; readonly responded: number };
+        }[];
+        readonly openrouter_model_limits?: { readonly timeout_ms: number };
+      };
+      const requirements = record.stages.find((stage) => stage.stage === "requirements");
+      expect(requirements?.attempts.cancelled_timeout).toBe(1);
+      // 1 回目の打ち切り → やり直し（1）→ 逆照合（1）
+      expect(requirements?.attempts.started).toBe(3);
+      expect(record.openrouter_model_limits?.timeout_ms).toBe(3_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("表のモデルの `--plan` の通しで、Build の要求（段・判定）・予約の額・待ち時間が変更前と同じ", async () => {
+    interface PhaseCapture {
+      readonly requests: readonly { readonly phase: "plan" | "build"; readonly request: LlmStructuredRequest }[];
+      readonly reserves: readonly { readonly phase: "plan" | "build"; readonly maxCostUsd: number }[];
+      readonly judgeOptions: readonly { readonly maxOutputTokens?: number; readonly judge: Judge }[];
+      readonly planInput: Parameters<typeof planRunModule.runPlan>[0];
+      readonly buildInput: Parameters<typeof runModule.runGeneration>[0];
+      readonly code: number;
+      readonly lines: readonly string[];
+    }
+    async function runCase(model: string): Promise<PhaseCapture> {
+      let phase: "plan" | "build" = "plan";
+      const requests: { phase: "plan" | "build"; request: LlmStructuredRequest }[] = [];
+      const reserves: { phase: "plan" | "build"; maxCostUsd: number }[] = [];
+      const judgeOptions: { maxOutputTokens?: number; judge: Judge }[] = [];
+      const stageCalls = [
+        structured(REQUIREMENT_LIST_OUTPUT),
+        structured(REVERSE_CHECK_OUTPUT),
+        structured(SURFACE_CLEAR),
+        ...recordedRunFromPlan(),
+      ];
+      const routing = createJudgeRoutingClient(stageCalls);
+      const client: LlmClient = {
+        callStructured: <T>(request: LlmStructuredRequest) => {
+          requests.push({ phase, request });
+          return routing.client.callStructured<T>(request);
+        },
+        callWithTools: (request: LlmToolRequest) => {
+          requests.push({ phase, request: request as unknown as LlmStructuredRequest });
+          return routing.client.callWithTools(request);
+        },
+      };
+      const makeLlmJudge = (options: {
+        readonly client: LlmClient;
+        readonly model: string;
+        readonly maxOutputTokens?: number;
+      }): Judge => {
+        const judge = createLlmJudge(options);
+        judgeOptions.push({
+          ...(options.maxOutputTokens === undefined ? {} : { maxOutputTokens: options.maxOutputTokens }),
+          judge,
+        });
+        return judge;
+      };
+      const originalReserve = JobBudget.prototype.reserve;
+      const reserveSpy = vi.spyOn(JobBudget.prototype, "reserve").mockImplementation(function (
+        this: JobBudget,
+        maxCostUsd: number,
+      ) {
+        reserves.push({ phase, maxCostUsd });
+        return originalReserve.call(this, maxCostUsd);
+      });
+      const originalRunPlan = planRunModule.runPlan;
+      const planSpy = vi.spyOn(planRunModule, "runPlan").mockImplementation(async (input) => {
+        phase = "plan";
+        try {
+          return await originalRunPlan(input);
+        } finally {
+          phase = "build";
+        }
+      });
+      const genSpy = vi.spyOn(runModule, "runGeneration");
+      const dir = `${directory}/issue-1060-plan-build-${model.replaceAll("/", "_")}`;
+      const lines: string[] = [];
+      try {
+        const code = await runCli({
+          argv: [
+            "--",
+            "request.txt",
+            "--out",
+            dir,
+            "--plan",
+            "--provider",
+            "openrouter",
+            "--model",
+            model,
+          ],
+          env: { [OPENROUTER_API_KEY_ENV]: "or-FAKE" },
+          ...realFileDeps(),
+          loadDocuments: async () => [],
+          makeClient: () => client,
+          makeLlmJudge,
+          now: () => 0,
+          terminal: fakeTerminal([...CONFIRM_ONLY_TERMINAL_LINES]),
+          log: (line) => lines.push(line),
+        });
+        const planInput = planSpy.mock.calls[0]?.[0];
+        const buildInput = genSpy.mock.calls[0]?.[0];
+        if (planInput === undefined || buildInput === undefined) throw new Error("Plan または Build が流れていません");
+        return {
+          requests,
+          reserves,
+          judgeOptions,
+          planInput,
+          buildInput,
+          code,
+          lines,
+        };
+      } finally {
+        reserveSpy.mockRestore();
+        planSpy.mockRestore();
+        genSpy.mockRestore();
+      }
+    }
+    const table = await runCase(OPENROUTER_TABLE_MODEL);
+    const base = await runCase(DEFAULT_OPENROUTER_MODEL);
+    expect(table.code, table.lines.join("\n")).toBe(EXIT_OK);
+    expect(base.code, base.lines.join("\n")).toBe(EXIT_OK);
+
+    expect(
+      table.requests
+        .filter((entry) => entry.phase === "build")
+        .map((entry) => withoutPlanCallSignal(entry.request)),
+    ).toEqual(
+      base.requests
+        .filter((entry) => entry.phase === "build")
+        .map((entry) => withoutPlanCallSignal(entry.request)),
+    );
+    expect(
+      table.reserves.filter((entry) => entry.phase === "build").map((entry) => entry.maxCostUsd),
+    ).toEqual(base.reserves.filter((entry) => entry.phase === "build").map((entry) => entry.maxCostUsd));
+    // Build の判定の要求の上限は、既定の 2,048 のまま（表の 16,384 を使わない）
+    const buildJudgeRequests = table.requests
+      .filter((entry) => entry.phase === "build" && entry.request.schemaName === "judge-answers")
+      .map((entry) => entry.request.maxOutputTokens);
+    for (const max of buildJudgeRequests) expect(max).toBe(DEFAULT_LLM_JUDGE_MAX_OUTPUT_TOKENS);
+    // Build に渡された判定の adapter を実際に呼んでも、要求の上限は既定の 2,048
+    const buildJudge = table.buildInput.judge;
+    expect(buildJudge).toBeDefined();
+    if (buildJudge === undefined) return;
+    await buildJudge.judge({
+      state: { probe: true },
+      questions: { q: { kind: "noul", instructions: "?" } },
+    });
+    const probedJudgeRequest = table.requests.at(-1)?.request;
+    expect(probedJudgeRequest?.schemaName).toBe("judge-answers");
+    expect(probedJudgeRequest?.maxOutputTokens).toBe(DEFAULT_LLM_JUDGE_MAX_OUTPUT_TOKENS);
+    // Build の段の要求の上限も、基準の走り（表を使わない）とバイト列で同じ（既定の値のまま）
+    // Build の待ち時間は指定なしのまま、Plan には表の待ち時間と上限・別の判定が渡る
+    expect(table.buildInput.callTimeoutMs).toBeUndefined();
+    expect(table.planInput.callTimeoutMs).toBe(600_000);
+    expect(table.planInput.stageOutputLimits).toEqual(OPENROUTER_TABLE_LIMITS.stage_output_limits);
+    expect(table.planInput.judgeMaxOutputTokens).toBe(16_384);
+    // 判定の adapter は Plan 用に別に作り、Build には今の判定を渡す
+    const tableBaseJudge = table.judgeOptions.find((entry) => entry.maxOutputTokens === undefined)?.judge;
+    const tablePlanJudge = table.judgeOptions.find((entry) => entry.maxOutputTokens === 16_384)?.judge;
+    expect(tableBaseJudge).toBeDefined();
+    expect(tablePlanJudge).toBeDefined();
+    expect(table.buildInput.judge).toBe(tableBaseJudge);
+    expect(table.planInput.judge).toBe(tablePlanJudge);
+    expect(table.planInput.judge).not.toBe(table.buildInput.judge);
+    expect(table.planInput.recheckJudge).toBe(tablePlanJudge);
+    // --plan の走りでも、表を使った側の plan-record.json に同じ 1 欄が載る
+    const tableRecord = JSON.parse(
+      await fs.readFile(`${directory}/issue-1060-plan-build-${OPENROUTER_TABLE_MODEL.replaceAll("/", "_")}/${PLAN_CLI_RECORD_FILE}`, "utf8"),
+    ) as Record<string, unknown>;
+    expect(tableRecord["openrouter_model_limits"]).toEqual(OPENROUTER_TABLE_LIMITS);
+    // 表のモデルでなければ、判定の adapter は 1 つだけ（今のまま）
+    expect(base.judgeOptions).toHaveLength(1);
+    expect(base.planInput.judgeMaxOutputTokens).toBeUndefined();
+    expect(base.planInput.stageOutputLimits).toBeUndefined();
+    expect(base.planInput.callTimeoutMs).toBeUndefined();
+  });
+
+  it("表のモデルに受けない強さ medium の `--plan`・`--plan-only` は LLM を呼ばず終了コード 2、`--plan-file` と `--stage-effort` は今のまま", async () => {
+    for (const planFlag of ["--plan", "--plan-only"] as const) {
+      const makeClient = vi.fn(() => {
+        throw new Error("LLM の client を作らない");
+      });
+      const readFile = vi.fn(async () => SOURCE_TEXT);
+      const lines: string[] = [];
+      const code = await runCli({
+        argv: [
+          "--",
+          "request.txt",
+          "--out",
+          `${directory}/issue-1060-medium-${planFlag.slice(2)}`,
+          planFlag,
+          "--provider",
+          "openrouter",
+          "--model",
+          OPENROUTER_TABLE_MODEL,
+          "--effort",
+          "medium",
+          "--answers",
+          "answers.json",
+        ],
+        env: { [OPENROUTER_API_KEY_ENV]: "or-FAKE" },
+        readFile,
+        writeFile: async () => {},
+        makeDirectory: async () => {},
+        loadDocuments: async () => {
+          throw new Error("文書を読まない");
+        },
+        makeClient,
+        now: () => 0,
+        log: (line) => lines.push(line),
+      });
+      expect(code, planFlag).toBe(EXIT_USAGE);
+      expect(makeClient, planFlag).not.toHaveBeenCalled();
+      expect(readFile, planFlag).not.toHaveBeenCalled();
+      expect(lines.some((line) => line.includes("使い方の誤り") && line.includes("medium"))).toBe(true);
+    }
+
+    // `--plan-file` の medium は今のまま通る（条件に表の欄を出さず、表の上限も使わない）
+    const plan = await confirmedPlan();
+    const envelope = await envelopeOf(plan);
+    const dir = `${directory}/issue-1060-medium-plan-file`;
+    const planPath = `${dir}-plan.json`;
+    const recording = createRecordingClient(recordedRunFromPlan());
+    const writes: Record<string, string> = {};
+    const code = await runCli({
+      argv: [
+        "--",
+        "request.txt",
+        "--out",
+        dir,
+        "--plan-file",
+        planPath,
+        "--provider",
+        "openrouter",
+        "--model",
+        OPENROUTER_TABLE_MODEL,
+        "--effort",
+        "medium",
+      ],
+      env: { [OPENROUTER_API_KEY_ENV]: "or-FAKE" },
+      readFile: async (path) => (path === planPath ? JSON.stringify(envelope) : SOURCE_TEXT),
+      writeFile: async (path, text) => {
+        writes[path] = text;
+      },
+      makeDirectory: async () => {},
+      loadDocuments: async () => [],
+      makeClient: () => recording.client,
+      makeLlmJudge: () => createFakeJudge({}),
+      now: () => 0,
+      log: () => {},
+    });
+    expect(code).toBe(EXIT_OK);
+    const buildRecord = JSON.parse(writes[`${dir}/${BUILD_CLI_RECORD_FILE}`] ?? "{}") as {
+      readonly conditions?: Record<string, unknown>;
+    };
+    expect(buildRecord.conditions?.["effort"]).toBe("medium");
+    expect(buildRecord.conditions?.["openrouter_model_limits"]).toBeUndefined();
+    expect(buildRecord.conditions?.["timeout_ms"]).toBeNull();
+    for (const request of recording.structured) expect(request.maxOutputTokens).not.toBe(65_536);
+
+    // --stage-effort（v1.2 の段の走り）は medium を今のまま受ける
+    const parsed = parseCliArguments([
+      "--",
+      "request.txt",
+      "--out",
+      dir,
+      "--plan-file",
+      planPath,
+      "--pipeline",
+      "v1.2",
+      "--stage-effort",
+      "repair=medium",
+      "--provider",
+      "openrouter",
+      "--model",
+      OPENROUTER_TABLE_MODEL,
+      "--effort",
+      "medium",
+    ]);
+    expect("error" in parsed).toBe(false);
+    if ("error" in parsed) return;
+    expect(parsed.effort).toBe("medium");
+    expect(parsed.stageEfforts).toEqual({ repair: "medium" });
+  });
+
+  it("表を使わない走り（OpenAI・Ollama・表に無い OpenRouter・名前が constructor のモデル）は要求・記録・予約の額が基準の走りとバイト列で同じ", async () => {
+    async function runComparison(input: {
+      readonly label: string;
+      readonly provider: "openai" | "ollama" | "openrouter";
+      readonly model: string;
+      readonly keyEnv: string;
+      readonly key: string;
+    }) {
+      const recording = createRecordingClient(cleanPlanOnlyCalls());
+      const reserves: number[] = [];
+      const originalReserve = JobBudget.prototype.reserve;
+      const reserveSpy = vi.spyOn(JobBudget.prototype, "reserve").mockImplementation(function (
+        this: JobBudget,
+        maxCostUsd: number,
+      ) {
+        reserves.push(maxCostUsd);
+        return originalReserve.call(this, maxCostUsd);
+      });
+      const judgeOptions: { readonly maxOutputTokens?: number }[] = [];
+      const lines: string[] = [];
+      const dir = `${directory}/issue-1060-nontable-${input.label}`;
+      try {
+        const code = await runCli({
+          argv: [
+            "--",
+            "request.txt",
+            "--out",
+            dir,
+            "--plan-only",
+            "--answers",
+            "answers.json",
+            "--provider",
+            input.provider,
+            "--model",
+            input.model,
+          ],
+          env: { [input.keyEnv]: input.key },
+          readFile: async (path) => (path === "answers.json" ? "{}" : SOURCE_TEXT),
+          writeFile: async (path, text) => {
+            await fs.writeFile(path, text, "utf8");
+          },
+          makeDirectory: async (path) => {
+            await fs.mkdir(path, { recursive: true });
+          },
+          loadDocuments: async () => [],
+          makeClient: () => recording.client,
+          makeLlmJudge: (options) => {
+            judgeOptions.push(options.maxOutputTokens === undefined ? {} : { maxOutputTokens: options.maxOutputTokens });
+            return cleanJudge();
+          },
+          now: () => 0,
+          log: (line) => lines.push(line),
+        });
+        const result = JSON.parse(await fs.readFile(`${dir}/${PLAN_ONLY_RESULT_FILE}`, "utf8")) as {
+          readonly conditions: Record<string, unknown>;
+        };
+        const recordText = await fs.readFile(`${dir}/${PLAN_CLI_RECORD_FILE}`, "utf8");
+        const { model: _model, ...conditionsWithoutModel } = result.conditions;
+        return {
+          code,
+          lines,
+          requests: recording.structured.map((request) => {
+            const { signal: _signal, ...rest } = request;
+            return rest;
+          }),
+          reserves,
+          recordText,
+          resultWithoutModel: JSON.stringify({ ...result, conditions: conditionsWithoutModel }),
+          resultConditions: result.conditions,
+          judgeOptions,
+        };
+      } finally {
+        reserveSpy.mockRestore();
+      }
+    }
+    const cases = [
+      {
+        label: "openai-table-model",
+        provider: "openai" as const,
+        model: OPENROUTER_TABLE_MODEL,
+        controlModel: DEFAULT_OPENAI_MODEL,
+        keyEnv: API_KEY_ENV,
+        key: "sk-FAKE",
+      },
+      {
+        label: "ollama-table-model",
+        provider: "ollama" as const,
+        model: OPENROUTER_TABLE_MODEL,
+        controlModel: DEFAULT_OLLAMA_MODEL,
+        keyEnv: OLLAMA_API_KEY_ENV,
+        key: "ol-FAKE",
+      },
+      {
+        label: "openrouter-unknown-model",
+        provider: "openrouter" as const,
+        model: "openrouter/not-in-table",
+        controlModel: DEFAULT_OPENROUTER_MODEL,
+        keyEnv: OPENROUTER_API_KEY_ENV,
+        key: "or-FAKE",
+      },
+      {
+        label: "openrouter-constructor-model",
+        provider: "openrouter" as const,
+        model: "constructor",
+        controlModel: DEFAULT_OPENROUTER_MODEL,
+        keyEnv: OPENROUTER_API_KEY_ENV,
+        key: "or-FAKE",
+      },
+    ];
+    for (const c of cases) {
+      const checked = await runComparison({
+        label: `${c.label}-checked`,
+        provider: c.provider,
+        model: c.model,
+        keyEnv: c.keyEnv,
+        key: c.key,
+      });
+      const control = await runComparison({
+        label: `${c.label}-control`,
+        provider: c.provider,
+        model: c.controlModel,
+        keyEnv: c.keyEnv,
+        key: c.key,
+      });
+      expect(checked.code, c.label).toBe(EXIT_OK);
+      expect(control.code, c.label).toBe(EXIT_OK);
+      expect(checked.requests, c.label).toEqual(control.requests);
+      expect(checked.reserves, c.label).toEqual(control.reserves);
+      expect(checked.recordText, c.label).toBe(control.recordText);
+      expect(checked.resultWithoutModel, c.label).toBe(control.resultWithoutModel);
+      expect(checked.resultConditions, c.label).not.toHaveProperty("openrouter_model_limits");
+      expect(checked.judgeOptions, c.label).toEqual(control.judgeOptions);
+      for (const options of checked.judgeOptions) expect("maxOutputTokens" in options).toBe(false);
+    }
+  });
+});
