@@ -230,6 +230,17 @@ describe("count の集計（M1.2）", () => {
   });
 });
 
+// ── 語彙の事実：合う行が 1 件も無い件数の集計（Issue #1059）───────────────────
+
+describe("語彙の事実：合う行が 1 件も無い件数の集計は 0（count-empty-zero）", () => {
+  it("語彙の事実（count-empty-zero）：合う行が 1 件も無い count の集計は、空ではなく 0 になる", () => {
+    const computed = evaluateMember(COUNT_APP, C, []).computed;
+    expect(computed).toEqual({ paidCount: 0, shareCount: 0 });
+    expect(computed["paidCount"]).toBe(0);
+    expect(computed["shareCount"]).toBe(0);
+  });
+});
+
 // ── 宣言順と null（受入条件の残り） ───────────────────────────────
 
 /** メンバーの集計 1 つ（sum か count）を組み立てる */

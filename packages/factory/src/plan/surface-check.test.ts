@@ -10,7 +10,11 @@
 //   4. 仕分けが未確定の申告を、裏付けだけで通さない
 //   5. 診断に、申告の添字・要件 ID・部分・理由・制約 ID・文書の版・段階・分類・adapter・確信度・根拠 ID を残す
 import { describe, expect, it } from "vitest";
-import { HOST_CAPABILITIES, HOST_CAPABILITY_FIRST_VIEW } from "@musunest/appspec-schema";
+import {
+  HOST_CAPABILITIES,
+  HOST_CAPABILITY_FIRST_VIEW,
+  VOCABULARY_FACTS,
+} from "@musunest/appspec-schema";
 import { sha256Hex } from "@musunest/spec-engine";
 import { createFakeJudge } from "../judge-fake.js";
 import {
@@ -804,9 +808,9 @@ describe("v2：主の 2 問と再点検に、文書の全体と全要件を渡�
     expect(requests).toHaveLength(1);
   });
 
-  it("本番の版は v3（v1・v2 は再生のために残る）", () => {
+  it("本番の版は v3（v1・v2・v4 は再生のために残る）", () => {
     expect(SURFACE_CHECK_VERSION).toBe("v3");
-    expect(SURFACE_CHECK_VERSIONS).toEqual(["v1", "v2", "v3"]);
+    expect(SURFACE_CHECK_VERSIONS).toEqual(["v1", "v2", "v3", "v4"]);
   });
 });
 
@@ -943,6 +947,26 @@ describe("実行環境の能力と申告の点検：v3 の材料（Issue #953）
     expect(uncheckedByAnswer.unchecked.map((entry) => entry.code)).toEqual(["judge-call-failed"]);
   });
 
+  it("v3 を選んだ要求は、変更前（c5f6337）の同じ申告・文書・要件の要求とハッシュが一致する", async () => {
+    const { run, requests } = check(surface(HOLE), ALL_THREE, { checkVersion: "v3" });
+    await run;
+
+    // 変更前（c5f6337）のコードが v3 で組んだ同じ 3 要求のハッシュ
+    expect(await Promise.all(requests.map((request) => createCallHash(request)))).toEqual([
+      "9cf485ebc7e60d4d07c34ec4a3f31cb96c072dad5f50806cd641440b26ce1fac",
+      "3c21d6eecb2ad6789baff8a488c430ddce9031da81a84f1c7226d05de1f2dada",
+      "10753fb352d53e9d361091b21b8b17006430ce11bcaf7d9dda76b4450fbd61ec",
+    ]);
+    for (const request of requests) {
+      expect(Object.keys(request.state)).toEqual(["documents", "requirements", "host_capabilities"]);
+      expect(JSON.stringify(request.state)).not.toContain("vocabulary_facts");
+      for (const fact of VOCABULARY_FACTS.facts) {
+        expect(JSON.stringify(request)).not.toContain(fact.fact);
+        expect(JSON.stringify(request)).not.toContain(fact.id);
+      }
+    }
+  });
+
   it("裏付けの抜粋と再点検の根拠の候補に、能力が現れない（文書の名前が能力と同じ合成の例でも）", async () => {
     // 文書の名前を能力の ID と同じにしても、抜粋と候補は**制約 ID の節**から取り出す
     const documents = [{ name: HOST_CAPABILITY_FIRST_VIEW, text: "### 記録\n記録の節の説明。" }];
@@ -964,6 +988,135 @@ describe("実行環境の能力と申告の点検：v3 の材料（Issue #953）
       HOST_CAPABILITIES,
     );
     expect(JSON.stringify(requests[0]?.state)).toContain(JSON.stringify(HOST_CAPABILITY_FIRST_VIEW).slice(1, -1));
+  });
+});
+
+// ── v4：語彙の事実の定義を、点検の材料にだけ 1 件足す（Issue #1059）──────────────────────
+//
+// **変えるのは材料だけである。** 問いの文・答えの集合・根拠の候補・抜粋・受理の条件・閾値は v3 と同じ。
+// 語彙の事実の文は事実の材料（データ）で、判定への指示を含まない。
+
+/** 語彙の事実の定義の文と ID（抜粋・候補に現れないことの確認に使う） */
+const VOCABULARY_FACT_TEXTS = VOCABULARY_FACTS.facts.flatMap((fact) => [fact.id, fact.fact, fact.scope]);
+
+describe("語彙の事実と申告の点検：v4 の材料（Issue #1059）", () => {
+  it("仕分け・裏付け・再点検（2 問）の全要求の材料に、語彙の事実の定義が 1 回だけ載る", async () => {
+    const { run, requests } = check(surface(GENERIC), ALL_THREE, { checkVersion: "v4" });
+    await run;
+
+    expect(requests.map((request) => Object.keys(request.questions))).toEqual([
+      ["plan-triage:0"],
+      ["plan-support:0"],
+      ["plan-recheck-kind:0", "plan-recheck-evidence:0"],
+    ]);
+    for (const request of requests) {
+      expect(Object.keys(request.state)).toEqual([
+        "documents",
+        "requirements",
+        "host_capabilities",
+        "vocabulary_facts",
+      ]);
+      expect((request.state as { host_capabilities?: unknown }).host_capabilities).toEqual(HOST_CAPABILITIES);
+      expect((request.state as { vocabulary_facts?: unknown }).vocabulary_facts).toEqual(VOCABULARY_FACTS);
+      // 定義は 1 回だけ（問いの数だけ複製しない）
+      const sent = JSON.stringify(request.state);
+      for (const text of VOCABULARY_FACT_TEXTS) {
+        expect(sent.split(JSON.stringify(text).slice(1, -1)).length - 1).toBe(1);
+      }
+      // 文書の並びには足さない（抜粋と根拠の候補の取り出し元を汚さない）
+      const documents = (request.state as { documents?: readonly { name: string; text: string }[] }).documents ?? [];
+      for (const text of VOCABULARY_FACT_TEXTS) expect(JSON.stringify(documents)).not.toContain(text);
+    }
+    // 裏付けの抜粋と再点検の根拠の候補に、定義が現れない
+    const support = instructionsOf(requests[1]?.questions[surfaceSupportQuestionName(0)]);
+    for (const text of VOCABULARY_FACT_TEXTS) expect(String(support?.excerpt)).not.toContain(text);
+    const evidence = requests[2]?.questions[surfaceRecheckEvidenceQuestionName(0)];
+    const candidates = (instructionsOf(evidence)?.candidates ?? []) as readonly { id: string; section: string }[];
+    expect(candidates.map((candidate) => candidate.id)).toEqual(["記録"]);
+    for (const text of VOCABULARY_FACT_TEXTS) expect(JSON.stringify(candidates)).not.toContain(text);
+  });
+
+  it("v4 の要求は、材料から語彙の事実の定義を外すと v3 の要求とバイト列が同じになる", async () => {
+    const v3 = check(surface(HOLE), ALL_THREE, { checkVersion: "v3" });
+    await v3.run;
+    const v4 = check(surface(HOLE), ALL_THREE, { checkVersion: "v4" });
+    await v4.run;
+    expect(v3.requests).toHaveLength(3);
+    expect(v4.requests).toHaveLength(3);
+    for (let index = 0; index < 3; index += 1) {
+      const v4Request = v4.requests[index];
+      const v3Request = v3.requests[index];
+      if (v4Request === undefined || v3Request === undefined) throw new Error("要求が無い");
+      const state = v4Request.state as { documents: unknown; requirements: unknown; host_capabilities: unknown };
+      const stripped = await createCallHash({
+        state: {
+          documents: state.documents,
+          requirements: state.requirements,
+          host_capabilities: state.host_capabilities,
+        },
+        questions: v4Request.questions,
+      });
+      expect(stripped).toBe(await createCallHash(v3Request));
+    }
+    expect(await Promise.all(v4.requests.map((request) => createCallHash(request)))).not.toEqual(
+      await Promise.all(v3.requests.map((request) => createCallHash(request))),
+    );
+  });
+
+  it("v4 でも、偽の判定の下の受理・却下・未点検の決まり方は v3 と同じ", async () => {
+    const outcomeOf = async (version: "v3" | "v4", answers: Readonly<Record<string, JudgeAnswer>>) => {
+      const result = await check(surface(GENERIC), answers, { checkVersion: version }).run;
+      return {
+        accepted: result.accepted.map((entry) => entry.id),
+        dropped: result.dropped.map((entry) => [entry.index, entry.code]),
+        ambiguities: result.ambiguities.map((entry) => entry.index),
+        unchecked: result.unchecked.map((entry) => [entry.index, entry.code]),
+      };
+    };
+    const cases = [
+      {
+        name: "語彙の穴＋裏付けあり",
+        answers: {
+          [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+          [surfaceSupportQuestionName(0)]: choice("supports", 0.9),
+        },
+      },
+      { name: "問題ではない", answers: { [surfaceTriageQuestionName(0)]: choice("not-a-problem", 0.9) } },
+      {
+        name: "裏付けが反する",
+        answers: {
+          [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+          [surfaceSupportQuestionName(0)]: choice("contradicts", 0.9),
+        },
+      },
+      {
+        name: "根拠なし",
+        answers: { ...ALL_THREE, [surfaceRecheckEvidenceQuestionName(0)]: choice(SURFACE_RECHECK_NO_EVIDENCE, 0.9) },
+      },
+      { name: "答えなし", answers: {} },
+    ];
+    for (const testCase of cases) {
+      expect(await outcomeOf("v4", testCase.answers), testCase.name).toEqual(
+        await outcomeOf("v3", testCase.answers),
+      );
+    }
+  });
+
+  it("根拠の候補と抜粋に、語彙の事実も能力も現れない（文書の名前が定義の ID と同じでも）", async () => {
+    const documents = [
+      { name: VOCABULARY_FACTS.facts[0]?.id ?? "", text: "### 記録\n記録の節の説明。" },
+      { name: HOST_CAPABILITY_FIRST_VIEW, text: "### 合計\n合計の節の説明。" },
+    ];
+    const { run, requests } = check(surface(GENERIC), ALL_THREE, { checkVersion: "v4", documents });
+    await run;
+    const support = instructionsOf(requests[1]?.questions[surfaceSupportQuestionName(0)]);
+    for (const text of VOCABULARY_FACT_TEXTS) {
+      expect(String(support?.excerpt)).not.toContain(text);
+      expect(JSON.stringify(requests[2]?.questions[surfaceRecheckEvidenceQuestionName(0)])).not.toContain(text);
+    }
+    expect(new Set(criteriaKeys(requests[2]?.questions[surfaceRecheckEvidenceQuestionName(0)]))).toEqual(
+      new Set(["記録", SURFACE_RECHECK_NO_EVIDENCE]),
+    );
   });
 });
 

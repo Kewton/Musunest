@@ -86,6 +86,7 @@ import {
   validatePlanFile,
   BUILD_CLI_RECORD_FILE,
   type PlanCliConditions,
+  type PlanCliOpenRouterModelLimits,
   type PlanTranscript,
   type Terminal,
 } from "./cli-plan.js";
@@ -106,7 +107,12 @@ import {
 import type { LlmClient } from "./llm.js";
 import { createOllamaLlmClient, DEFAULT_OLLAMA_MODEL, OLLAMA_STAGE_OUTPUT_LIMITS } from "./ollama.js";
 import { createOpenAiLlmClient, DEFAULT_OPENAI_MODEL } from "./openai.js";
-import { createOpenRouterLlmClient, DEFAULT_OPENROUTER_MODEL } from "./openrouter.js";
+import {
+  createOpenRouterLlmClient,
+  DEFAULT_OPENROUTER_MODEL,
+  openRouterModelLimitsOf,
+  type OpenRouterModelLimits,
+} from "./openrouter.js";
 import type { FailureAttribution } from "./record.js";
 import type { EnvelopeId } from "./schema-envelope.js";
 import { runPlan, type PlanResponder, type PlanResult } from "./plan/run-plan.js";
@@ -747,6 +753,16 @@ export function parseCliArguments(argv: readonly string[]): CliArguments | { rea
       : provider === "openrouter"
         ? DEFAULT_OPENROUTER_MODEL
         : DEFAULT_OPENAI_MODEL);
+  // `--plan`・`--plan-only` で、表のモデルが受けない推論の強さを指定したら、LLM を呼ぶ前に断る（Issue #1060）。
+  // `--plan-file` の走りと `--stage-effort` は今のまま（表は Plan の走りにだけ効く）。
+  if ((plan || planOnly) && provider === "openrouter") {
+    const planModelLimits = openRouterModelLimitsOf(model);
+    if (planModelLimits !== undefined && !planModelLimits.efforts.includes(effort)) {
+      return {
+        error: `--effort ${effort} は --provider openrouter のモデル ${model} では受けない強さです（受ける強さ: ${planModelLimits.efforts.join("・")}）`,
+      };
+    }
+  }
   let stageModels: StageModels | undefined;
   if (stageModelValues.length > 0) {
     if (pipeline !== "v1.2") return { error: `stage-model:pipeline（${STAGE_MODEL_USAGE_MESSAGES["stage-model:pipeline"]}）` };
@@ -812,7 +828,7 @@ export interface CliDeps {
    */
   readonly makeJevJudge?: (options: { apiKey: string }) => Judge;
   /** LLM の判定の adapter を作る（05 §4）。試験は偽物を差し込む。既定は本物（`judge-llm.ts`） */
-  readonly makeLlmJudge?: (options: { client: LlmClient; model: string }) => Judge;
+  readonly makeLlmJudge?: (options: { client: LlmClient; model: string; maxOutputTokens?: number }) => Judge;
   readonly now?: () => number;
   readonly log?: (line: string) => void;
   /** 標準エラーに 1 行出す（判定を落としたときの注意。既定は何もしない） */
@@ -858,24 +874,47 @@ export interface AssembleJudgeInput {
   readonly model: string;
   readonly client: LlmClient;
   readonly makeJevJudge?: (options: { apiKey: string }) => Judge;
-  readonly makeLlmJudge?: (options: { client: LlmClient; model: string }) => Judge;
+  readonly makeLlmJudge?: (options: { client: LlmClient; model: string; maxOutputTokens?: number }) => Judge;
   readonly logError: (line: string) => void;
+  /**
+   * Plan 用に別に作る LLM 判定の出力の上限（Issue #1060。表を使った走りのときだけ渡す）。
+   * 主の落とし先と再点検の口の両方を、この上限を持つ別の判定にする。渡さなければ Plan 用は作らない
+   * （Build には今の判定を渡す）。
+   */
+  readonly planLlmMaxOutputTokens?: number;
 }
 
 export function assembleJudge(
   input: AssembleJudgeInput,
-): { readonly judge: Judge; readonly recheckJudge: Judge } {
-  const llmJudge = (input.makeLlmJudge ?? createLlmJudge)({ client: input.client, model: input.model });
-  const jevApiKey = input.env[JEV_API_KEY_ENV];
-  if (jevApiKey !== undefined && jevApiKey !== "") {
-    const judge = createFallbackJudge({
-      primary: (input.makeJevJudge ?? createJevJudge)({ apiKey: jevApiKey }),
-      fallback: llmJudge,
+): {
+  readonly judge: Judge;
+  readonly recheckJudge: Judge;
+  /** 表を使った走りだけ、Plan 用に別に作った判定（主の落とし先と再点検の口の両方） */
+  readonly planJudge?: Judge;
+  readonly planRecheckJudge?: Judge;
+} {
+  const makeLlmJudge = (maxOutputTokens: number | undefined): Judge =>
+    (input.makeLlmJudge ?? createLlmJudge)({
+      client: input.client,
+      model: input.model,
+      ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     });
-    return { judge, recheckJudge: llmJudge };
+  const jevApiKey = input.env[JEV_API_KEY_ENV];
+  const primary =
+    jevApiKey !== undefined && jevApiKey !== ""
+      ? (input.makeJevJudge ?? createJevJudge)({ apiKey: jevApiKey })
+      : undefined;
+  if (primary === undefined) {
+    input.logError(`環境変数 ${JEV_API_KEY_ENV} が無いので、判定は LLM（${input.model}）だけを使います`);
   }
-  input.logError(`環境変数 ${JEV_API_KEY_ENV} が無いので、判定は LLM（${input.model}）だけを使います`);
-  return { judge: llmJudge, recheckJudge: llmJudge };
+  const buildJudges = (llmJudge: Judge): { readonly judge: Judge; readonly recheckJudge: Judge } =>
+    primary === undefined
+      ? { judge: llmJudge, recheckJudge: llmJudge }
+      : { judge: createFallbackJudge({ primary, fallback: llmJudge }), recheckJudge: llmJudge };
+  const base = buildJudges(makeLlmJudge(undefined));
+  if (input.planLlmMaxOutputTokens === undefined) return base;
+  const plan = buildJudges(makeLlmJudge(input.planLlmMaxOutputTokens));
+  return { ...base, planJudge: plan.judge, planRecheckJudge: plan.recheckJudge };
 }
 
 /** LLM の adapter を作る関数の組（`makeLlmClient` の差し替え口。Issue #956） */
@@ -1105,6 +1144,14 @@ async function createPlanResponder(
   return { responder: createInteractivePlanResponder(terminal, transcript) };
 }
 
+/** 表を使った Plan の走りにだけ渡すもの（Issue #1060。Build には漏らさない） */
+interface PlanModelRun {
+  readonly limits: OpenRouterModelLimits;
+  readonly recordLimits: PlanCliOpenRouterModelLimits;
+  readonly judge: Judge;
+  readonly recheckJudge: Judge;
+}
+
 /** Plan の往復の記録と、点検の診断を `--out` に置く（納品物には入れない。§7・Issue #432） */
 async function writePlanRecords(
   deps: CliDeps,
@@ -1115,6 +1162,7 @@ async function writePlanRecords(
     readonly budgetUsd: number;
     readonly planId: string;
     readonly scriptSha256?: string;
+    readonly openrouterModelLimits?: PlanCliOpenRouterModelLimits;
   },
 ): Promise<void> {
   await deps.makeDirectory(outDir);
@@ -1127,6 +1175,7 @@ async function writePlanRecords(
         budgetUsd: input.budgetUsd,
         planId: input.planId,
         ...(input.scriptSha256 === undefined ? {} : { script: { sha256: input.scriptSha256 } }),
+        ...(input.openrouterModelLimits === undefined ? {} : { openrouterModelLimits: input.openrouterModelLimits }),
       }),
     ),
   );
@@ -1165,17 +1214,20 @@ async function runPlanOnce(
   parsed: CliArguments,
   job: BuildJob,
   log: (line: string) => void,
+  modelRun?: PlanModelRun,
 ): Promise<{ readonly result: PlanResult; readonly planId: string } | null> {
   const transcript = createPlanTranscript();
   const setup = await createPlanResponder(deps, parsed, transcript, log);
   if (setup === null) return null;
   const planId = `local-plan-${String(job.now())}`;
+  const callTimeoutMs =
+    modelRun === undefined ? job.timeoutMs : (job.timeoutMs ?? modelRun.limits.callTimeoutMs);
   const result = await runPlan({
     source: job.source,
     documents: job.documents,
     client: job.client,
-    judge: job.judge,
-    recheckJudge: job.recheckJudge,
+    judge: modelRun?.judge ?? job.judge,
+    recheckJudge: modelRun?.recheckJudge ?? job.recheckJudge,
     responder: setup.responder,
     budgetUsd: job.budgetUsd,
     rates: job.rates,
@@ -1186,7 +1238,13 @@ async function runPlanOnce(
     vocabularyVersion: VOCABULARY_VERSION,
     confirmedBy: "local",
     ...(deps.limits === undefined ? {} : { limits: deps.limits }),
-    ...(job.timeoutMs === undefined ? {} : { callTimeoutMs: job.timeoutMs }),
+    ...(callTimeoutMs === undefined ? {} : { callTimeoutMs }),
+    ...(modelRun === undefined
+      ? {}
+      : {
+          stageOutputLimits: modelRun.limits.stageOutputLimits,
+          judgeMaxOutputTokens: modelRun.limits.judgeMaxOutputTokens,
+        }),
   });
   await writePlanRecords(deps, job.outDir, {
     result,
@@ -1194,6 +1252,7 @@ async function runPlanOnce(
     budgetUsd: job.budgetUsd,
     planId,
     ...(setup.scriptSha256 === undefined ? {} : { scriptSha256: setup.scriptSha256 }),
+    ...(modelRun === undefined ? {} : { openrouterModelLimits: modelRun.recordLimits }),
   });
   return { result, planId };
 }
@@ -1208,8 +1267,9 @@ async function runPlanThenBuild(
   parsed: CliArguments,
   job: BuildJob,
   log: (line: string) => void,
+  modelRun?: PlanModelRun,
 ): Promise<number> {
-  const planned = await runPlanOnce(deps, parsed, job, log);
+  const planned = await runPlanOnce(deps, parsed, job, log, modelRun);
   if (planned === null) return EXIT_USAGE;
   const { result } = planned;
 
@@ -1241,8 +1301,9 @@ async function runPlanOnly(
   job: BuildJob,
   conditions: PlanCliConditions,
   log: (line: string) => void,
+  modelRun?: PlanModelRun,
 ): Promise<number> {
-  const planned = await runPlanOnce(deps, parsed, job, log);
+  const planned = await runPlanOnce(deps, parsed, job, log, modelRun);
   if (planned === null) return EXIT_USAGE;
   const { result } = planned;
 
@@ -1726,6 +1787,20 @@ export async function runCli(deps: CliDeps): Promise<number> {
   const now = deps.now ?? ((): number => Date.now());
   const budgetUsd = parsed.budgetUsd ?? deps.budgetUsd ?? DEFAULT_BUDGET_USD;
   const deadlineMs = parsed.deadlineMs ?? deps.deadlineMs ?? DEFAULT_DEADLINE_MS;
+  const provider = parsed.provider ?? "openai";
+  // 表を引くのは入口だけ。表は `--plan`・`--plan-only` の走りにだけ効かせる（Issue #1060）。
+  // `--plan-file` の走りと Build には渡さない。
+  const isPlanRun = parsed.plan === true || parsed.planOnly === true;
+  const planModelLimits = isPlanRun && provider === "openrouter" ? openRouterModelLimitsOf(parsed.model) : undefined;
+  const planRecordLimits: PlanCliOpenRouterModelLimits | undefined =
+    planModelLimits === undefined
+      ? undefined
+      : {
+          stage_output_limits: planModelLimits.stageOutputLimits,
+          judge_max_output_tokens: planModelLimits.judgeMaxOutputTokens,
+          // 使った待ち時間を残す。`--timeout` があればそれを優先する（Issue #1060）
+          timeout_ms: parsed.timeoutMs ?? planModelLimits.callTimeoutMs,
+        };
   const conditions: PlanCliConditions = {
     model: parsed.model,
     effort: parsed.effort,
@@ -1737,6 +1812,7 @@ export async function runCli(deps: CliDeps): Promise<number> {
     contract_version: CONTRACT_VERSION,
     factory_version: FACTORY_VERSION,
     spec_engine_version: SPEC_ENGINE_VERSION,
+    ...(planRecordLimits === undefined ? {} : { openrouter_model_limits: planRecordLimits }),
   };
   // v1.2 の走りだけ、条件の記録に経路と実効の旗の組を足す（v1・v1.1α の記録には新しい欄を出さない。Issue #547）
   const v12Flags = v12FlagsOf(parsed.pipeline);
@@ -1773,7 +1849,6 @@ export async function runCli(deps: CliDeps): Promise<number> {
     );
   }
 
-  const provider = parsed.provider ?? "openai";
   const apiKeyEnv = apiKeyEnvOf(provider);
   const apiKey = deps.env[apiKeyEnv];
   if (apiKey === undefined || apiKey === "") {
@@ -1790,14 +1865,16 @@ export async function runCli(deps: CliDeps): Promise<number> {
     effort: parsed.effort,
     ...(parsed.provider === undefined ? {} : { provider: parsed.provider }),
   });
-  const { judge, recheckJudge } = assembleJudge({
+  const assembled = assembleJudge({
     env: deps.env,
     model: parsed.model,
     client,
     ...(deps.makeJevJudge === undefined ? {} : { makeJevJudge: deps.makeJevJudge }),
     ...(deps.makeLlmJudge === undefined ? {} : { makeLlmJudge: deps.makeLlmJudge }),
     logError,
+    ...(planModelLimits === undefined ? {} : { planLlmMaxOutputTokens: planModelLimits.judgeMaxOutputTokens }),
   });
+  const { judge, recheckJudge } = assembled;
 
   const deadline = now() + deadlineMs;
   const job: BuildJob = {
@@ -1817,8 +1894,17 @@ export async function runCli(deps: CliDeps): Promise<number> {
     ...(parsed.timeoutMs === undefined ? {} : { timeoutMs: parsed.timeoutMs }),
   };
 
-  if (parsed.planOnly === true) return runPlanOnly(deps, parsed, job, conditions, log);
-  if (parsed.plan === true) return runPlanThenBuild(deps, parsed, job, log);
+  const planModelRun: PlanModelRun | undefined =
+    planModelLimits === undefined || planRecordLimits === undefined
+      ? undefined
+      : {
+          limits: planModelLimits,
+          recordLimits: planRecordLimits,
+          judge: assembled.planJudge ?? judge,
+          recheckJudge: assembled.planRecheckJudge ?? recheckJudge,
+        };
+  if (parsed.planOnly === true) return runPlanOnly(deps, parsed, job, conditions, log, planModelRun);
+  if (parsed.plan === true) return runPlanThenBuild(deps, parsed, job, log, planModelRun);
   const build = await runBuild(deps, job, log);
   return build.code;
 }

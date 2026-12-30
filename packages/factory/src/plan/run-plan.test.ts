@@ -13,6 +13,9 @@ import { checkConfirmedPlan, HOST_CAPABILITIES, isConfirmationValid, planDigest,
 import { sha256Hex } from "@musunest/spec-engine";
 import { buildCatalogTraceDiagnostic, buildDiffInputTraceDiagnostic, buildPlanCliRecord, buildPlanOnlyResult, buildSurfaceCheckDiagnostic, buildSurfaceRelationTraceDiagnostic, createPlanTranscript, planStopReasonLine, writeConfirmationBody } from "../cli-plan.js";
 import { createFakeJudge } from "../judge-fake.js";
+import { DEFAULT_LLM_JUDGE_MAX_OUTPUT_TOKENS } from "../judge-llm.js";
+import { JEV_RATES, JobBudget } from "../budget.js";
+import { estimateJudgeMaxCostUsd } from "../judge-budget.js";
 import type { Judge, JudgeAnswer, JudgeRequest, JudgeResponse } from "../judge.js";
 import { createJevJudge, DEFAULT_JEV_MAX_ATTEMPTS, JevAdapterError, type JevFetch } from "../judge-jev.js";
 import { JudgeBudgetExceededError, JudgeCallLimitExceededError } from "../judge-budget.js";
@@ -88,6 +91,7 @@ import {
   surfaceSupportQuestionName,
   surfaceTriageQuestionName,
 } from "./surface-check.js";
+import * as surfaceCheckModule from "./surface-check.js";
 import {
   createRecordingClient,
   REQUIREMENT_LIST_OUTPUT,
@@ -137,6 +141,11 @@ function withSurfaceRelations(output: unknown): unknown {
 
 function structured(output: unknown, usage: LlmUsage | undefined = USAGE): RecordedCall {
   return rawStructured(withSurfaceRelations(output), usage);
+}
+
+/** 初回の洗い出しの要求だけを抜き出す（schema の名前で見分ける。Issue #1058） */
+function initialSurfaceRequests(recording: ReturnType<typeof createRecordingClient>) {
+  return recording.structured.filter((request) => request.schemaName === SURFACE_SCHEMA_NAME);
 }
 
 /** 条件を本文へ残す原則の 4 文（Issue #964。順序も見る） */
@@ -8757,6 +8766,58 @@ describe("申告の独立点検の材料（Issue #910）", () => {
     // 申告は偽の判定の下で今までどおり受理される（点検の結論は変わらない）
     expect(result.kind).toBe("confirmed");
   });
+
+  it("申告の点検：Plan の再点検の要求は、比較の入口の再点検 1 回だけ（v3）の要求と同じバイト列", async () => {
+    const claimOnR1 = {
+      ambiguities: [],
+      unwritable: [
+        { id: "U-0", requirementId: "R-1", part: "部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+      ],
+    };
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(claimOnR1),
+    ]);
+    const recheckRequests: JudgeRequest[] = [];
+    const recheckInner = createFakeJudge(
+      {
+        [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+        [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
+      },
+      { model: "fake-luna" },
+    );
+    const recheckJudge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        recheckRequests.push(request);
+        return recheckInner.judge(request);
+      },
+    };
+    const result = await runPlan(
+      makePlanInput(
+        recording.client,
+        createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) }),
+        ANSWER_NONE,
+        { recheckJudge },
+      ),
+    );
+
+    expect(result.kind).toBe("confirmed");
+    expect(recheckRequests).toHaveLength(1);
+    const request = recheckRequests[0];
+    if (request === undefined) throw new Error("要求が無い");
+    expect(Object.keys(request.questions)).toEqual(["plan-recheck-kind:0", "plan-recheck-evidence:0"]);
+    expect(Object.keys(request.state)).toEqual(["documents", "requirements", "host_capabilities"]);
+    expect((request.state as { requirements?: unknown }).requirements).toEqual([
+      { id: "R-1", text: "タスクを記録できる" },
+      { id: "R-2", text: "件数を合計できる" },
+    ]);
+    expect(JSON.stringify(request.state)).not.toContain("vocabulary_facts");
+    // 比較の入口（cli-claims.test.ts）の同じ固定値と照らす
+    expect(await createCallHash(request)).toBe(
+      "a84d216f51009305d8d51390e047bbac1e29ab08c4c9039ccf4fb403d03e53e4",
+    );
+  });
 });
 
 // ── Issue #917：来歴だけの落ちは引用の修復で直し、ほかの要件を保つ ─────────────────
@@ -15000,3 +15061,382 @@ describe("祖先で既定が閉じた観点を、答えの要件の上で聞き�
   });
 });
 
+// ── Issue #1058：初回の洗い出しでも、応答が指す要件 ID を要件の一覧へ照合する ──────────
+
+describe("初回の洗い出しでも、応答が指す要件 ID を要件の一覧へ照合する（Issue #1058）", () => {
+  /** 要件の一覧に無い要件 ID を指す「書けない」の申告 */
+  const UNKNOWN_CLAIM = {
+    id: "U-1",
+    requirementId: "R-11",
+    part: "部分 1",
+    constraintIds: ["記録"],
+    reason: "理由 1",
+    alternative: "代案 1",
+  };
+  /** 要件の一覧に在る要件 ID を指す「書けない」の申告 */
+  const KNOWN_CLAIM = { ...UNKNOWN_CLAIM, requirementId: "R-1" };
+  /** 要件の一覧に無い要件 ID を指す未解決の事項 */
+  const UNKNOWN_AMBIGUITY = { id: "OI-1", requirementId: "R-11", text: "未解決", critical: true };
+  /** 要件の一覧に在る要件 ID を指す未解決の事項 */
+  const KNOWN_AMBIGUITY = { ...UNKNOWN_AMBIGUITY, requirementId: "R-1" };
+  const LIST_MESSAGE = "要件の一覧に無い要件を指している";
+
+  it("1. 初回の 1 回目が一覧に無い ID の申告、2 回目が正しい ID：呼び出し 2 回で進み、申告が点検に届く", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [], unwritable: [UNKNOWN_CLAIM] }),
+      structured({ ambiguities: [], unwritable: [KNOWN_CLAIM] }),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...coverAnswersFor([]),
+      [surfaceTriageQuestionName(0)]: choice("vocabulary-hole", 0.9),
+      [surfaceSupportQuestionName(0)]: choice("supports", 0.95),
+    });
+    const spy = vi.spyOn(surfaceCheckModule, "runSurfaceCheck");
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE));
+    const reviewedSurfaces = spy.mock.calls.map((call) => call[0].surface);
+    spy.mockRestore();
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    // 初回の洗い出しの要求は 2 回（1 回目のやり直し）
+    expect(initialSurfaceRequests(recording)).toHaveLength(2);
+    // 2 回目の申告が点検に届いた
+    expect(reviewedSurfaces).toHaveLength(1);
+    expect(reviewedSurfaces[0]?.unwritable.map((claim) => claim.requirementId)).toEqual(["R-1"]);
+    // 受理した申告が了承除外になる
+    expect(result.plan.accepted_unwritable.map((entry) => entry.part_id)).toEqual(["P:U-1"]);
+    // 断った試行は shape_retries に残り、surface_target_attempts には足さない
+    expect(result.shapeRetries).toEqual([
+      {
+        stage: "surface",
+        check: 1,
+        round: 1,
+        attempt: 1,
+        problems: [{ field: "unwritable[0].requirementId", code: "requirement-id-unknown" }],
+      },
+    ]);
+    expect(result.surfaceTargetAttempts).toEqual([]);
+  });
+
+  it("2. 2 回とも一覧に無い：unmet・requirement-id-unknown で止まり、申告の点検を呼ばない", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [], unwritable: [UNKNOWN_CLAIM] }),
+      structured({ ambiguities: [], unwritable: [UNKNOWN_CLAIM] }),
+    ]);
+    let answerCalls = 0;
+    let confirmCalls = 0;
+    const responder: PlanResponder = {
+      async answer() {
+        answerCalls += 1;
+        return { kind: "answers", answers: [] };
+      },
+      async confirm() {
+        confirmCalls += 1;
+        return "build";
+      },
+    };
+    const judge = createFakeJudge({ ...catalogAnswers() });
+    const spy = vi.spyOn(surfaceCheckModule, "runSurfaceCheck");
+    const result = await runPlan(makePlanInput(recording.client, judge, responder));
+    const reviewCalls = spy.mock.calls.length;
+    spy.mockRestore();
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.failure?.stage).toBe("surface");
+    expect(result.failure?.kind).toBe("unmet");
+    expect(result.failure?.problems).toContainEqual({
+      field: "unwritable[0].requirementId",
+      code: "requirement-id-unknown",
+    });
+    expect(initialSurfaceRequests(recording)).toHaveLength(2);
+    expect(reviewCalls).toBe(0);
+    expect(answerCalls).toBe(0);
+    expect(confirmCalls).toBe(0);
+    expect(result.shapeRetries.map((row) => [row.check, row.attempt])).toEqual([
+      [1, 1],
+      [1, 2],
+    ]);
+    expect(result.surfaceTargetAttempts).toEqual([]);
+    // 聞き直しの文は初回のもの（ID の値を入れない）
+    const secondInput = initialSurfaceRequests(recording)[1]?.input ?? "";
+    const problemsBlock = secondInput.split('<data name="前回の形の問題">')[1]?.split("</data>")[0] ?? "";
+    expect(problemsBlock).toContain(LIST_MESSAGE);
+    expect(problemsBlock).not.toContain("R-11");
+  });
+
+  it("3. 未解決の事項の要件 ID でも、1 回目が一覧に無く 2 回目が正しい ID：呼び出し 2 回で進み点検に届く", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [UNKNOWN_AMBIGUITY], unwritable: [] }),
+      structured({ ambiguities: [KNOWN_AMBIGUITY], unwritable: [] }),
+      structured(questionsFor("OI-1")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    expect(result.kind).toBe("confirmed");
+    if (result.kind !== "confirmed") return;
+    expect(initialSurfaceRequests(recording)).toHaveLength(2);
+    expect(result.plan.open_issues.find((issue) => issue.id === "OI-1")?.status).toBe("resolved");
+    // 断った試行は shape_retries に残り、surface_target_attempts には初回の分を足さない
+    expect(result.shapeRetries.map((row) => [row.stage, row.check, row.attempt])).toEqual([["surface", 1, 1]]);
+    expect(result.surfaceTargetAttempts.map((row) => row.check)).not.toContain(1);
+    expect(result.surfaceTargetAttempts.every((row) => row.check === 2)).toBe(true);
+  });
+
+  it("3. 未解決の事項の要件 ID でも、2 回とも一覧に無い：unmet・requirement-id-unknown で止まる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({ ambiguities: [UNKNOWN_AMBIGUITY], unwritable: [] }),
+      structured({ ambiguities: [UNKNOWN_AMBIGUITY], unwritable: [] }),
+    ]);
+    const judge = createFakeJudge({ ...catalogAnswers() });
+    const spy = vi.spyOn(surfaceCheckModule, "runSurfaceCheck");
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE));
+    const reviewCalls = spy.mock.calls.length;
+    spy.mockRestore();
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.failure?.stage).toBe("surface");
+    expect(result.failure?.kind).toBe("unmet");
+    expect(result.failure?.problems).toContainEqual({
+      field: "ambiguities[0].requirementId",
+      code: "requirement-id-unknown",
+    });
+    expect(initialSurfaceRequests(recording)).toHaveLength(2);
+    expect(reviewCalls).toBe(0);
+  });
+
+  it("4. 制約 ID の誤りと同時なら、呼び出し 1 回で、制約の誤りで止まる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured({
+        ambiguities: [],
+        unwritable: [
+          {
+            id: "U-1",
+            requirementId: "R-11",
+            part: "部分 1",
+            constraintIds: [],
+            reason: "理由 1",
+            alternative: "代案 1",
+          },
+        ],
+      }),
+    ]);
+    const judge = createFakeJudge({ ...catalogAnswers() });
+    const spy = vi.spyOn(surfaceCheckModule, "runSurfaceCheck");
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE));
+    const reviewCalls = spy.mock.calls.length;
+    spy.mockRestore();
+    expect(result.kind).toBe("stopped");
+    if (result.kind !== "stopped") return;
+    expect(result.failure?.stage).toBe("surface");
+    expect(result.failure?.kind).toBe("unmet");
+    expect(result.failure?.problems).toContainEqual({
+      field: "unwritable[0].constraintIds",
+      code: "constraint-id-missing",
+    });
+    expect(result.failure?.problems?.some((problem) => problem.code === "requirement-id-unknown")).toBe(false);
+    expect(initialSurfaceRequests(recording)).toHaveLength(1);
+    expect(reviewCalls).toBe(0);
+    expect(result.shapeRetries).toEqual([]);
+    expect(result.surfaceTargetAttempts).toEqual([]);
+  });
+
+  it("5. 写す関数：初回で一覧に無い ID の受理済みの申告が届いたら、1 件も写さず cannot-confirm（plan-check・unknown_reference）", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    const accepted = [
+      { id: "U-1", requirementId: "R-1", part: "部分 1", constraintIds: ["記録"], reason: "理由 1", alternative: "代案 1" },
+      { id: "U-2", requirementId: "R-404", part: "部分 2", constraintIds: ["記録"], reason: "理由 2", alternative: "代案 2" },
+    ];
+    const spy = vi.spyOn(surfaceCheckModule, "runSurfaceCheck").mockResolvedValue({
+      accepted,
+      dropped: [],
+      ambiguities: [],
+      unchecked: [],
+      judgments: [],
+      diagnostics: [],
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_NONE));
+    spy.mockRestore();
+    expect(result.kind).toBe("cannot-confirm");
+    if (result.kind !== "cannot-confirm") return;
+    expect(result.reasons).toEqual([{ source: "plan-check", code: "unknown_reference", path: "requirements" }]);
+    // 1 件目（R-1）も含めて、1 件も写さない
+    const unfinished = result.unfinished;
+    expect(unfinished?.requirements.map((requirement) => requirement.id)).toEqual(["R-1", "R-2"]);
+    expect(unfinished?.requirements.every((requirement) => (requirement.parts ?? []).length === 0)).toBe(true);
+    expect(unfinished?.acceptedUnwritable).toEqual([]);
+  });
+
+  it("5. 写す関数：差分でも一覧に無い ID の受理済みの申告が届いたら、1 件も写さず cannot-confirm", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT),
+      structured(questionsFor("OI-extra")),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswers(),
+      ...catalogAnswersFor(["R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+    });
+    const accepted = [
+      { id: "U-1", requirementId: "R-1", part: "部分 1", constraintIds: ["記録"], reason: "理由 1", alternative: "代案 1" },
+      { id: "U-2", requirementId: "R-404", part: "部分 2", constraintIds: ["記録"], reason: "理由 2", alternative: "代案 2" },
+    ];
+    let calls = 0;
+    const spy = vi.spyOn(surfaceCheckModule, "runSurfaceCheck").mockImplementation(async () => {
+      calls += 1;
+      return {
+        accepted: calls === 2 ? accepted : [],
+        dropped: [],
+        ambiguities: [],
+        unchecked: [],
+        judgments: [],
+        diagnostics: [],
+      };
+    });
+    const result = await runPlan(makePlanInput(recording.client, judge, ANSWER_FIRST));
+    spy.mockRestore();
+    expect(result.kind).toBe("cannot-confirm");
+    if (result.kind !== "cannot-confirm") return;
+    expect(result.reasons).toEqual([{ source: "plan-check", code: "unknown_reference", path: "requirements" }]);
+    expect(result.diffReviews[0]?.acceptedUnwritable).toBe(0);
+    // 差分で増えた R:A:Q1-1 も含め、1 件も写さない（1 件目の R-1 の申告も写さない）
+    const unfinished = result.unfinished;
+    expect(unfinished?.requirements.every((requirement) => (requirement.parts ?? []).length === 0)).toBe(true);
+    expect(unfinished?.requirements.some((requirement) => requirement.id.startsWith("R:alt:"))).toBe(false);
+    expect(unfinished?.acceptedUnwritable).toEqual([]);
+  });
+});
+
+
+
+// ── Issue #1060：Plan の段の上限の上書きと、判定の上限の予約 ─────────────────────
+
+describe("Plan の段の上限の上書きと、判定の上限の予約（Issue #1060）", () => {
+  const FC_SOURCE = "タスクを記録する。件数を合計する。印を出す。";
+  const FC_LIST = {
+    requirements: [
+      { id: "R-1", text: "記録できる", quote: "タスクを記録する。", position: { start: 0, end: 9 } },
+      {
+        id: "R-2",
+        text: "合計して印を出せる",
+        quote: "件数を合計する。印を出す。",
+        position: { start: 9, end: 24 },
+      },
+    ],
+    framing: [],
+    decisions: [],
+    unresolved: [],
+  };
+  it("段の上限の表を渡すと、要件・逆照合・洗い出し・質問の要求の上限が表の値になり、確かめ役は 8,192 のまま", async () => {
+    const recording = createRecordingClient([
+      structured(FC_LIST),
+      structured({ uncovered: [{ start: 0, end: 9 }] }),
+      structured(findingCarried("R-2")),
+      structured(findingCarried("R-2")),
+      structured(findingCarried("R-2")),
+      structured(SURFACE_OUTPUT),
+      structured(QUESTIONS_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judge = createFakeJudge({
+      ...catalogAnswersFor(["R-1", "R-2", "R:A:Q1-1"]),
+      ...coverAnswers("A:Q1-1"),
+      [confirmQuestionName("S-3")]: noul(0.95),
+    });
+    const result = await runPlan(
+      makePlanInput(recording.client, judge, ANSWER_FIRST, {
+        source: FC_SOURCE,
+        stageOutputLimits: {
+          surface: 65_536,
+          questions: 65_536,
+          requirements: 65_536,
+          "reverse-check": 32_768,
+        },
+      }),
+    );
+    expect(result.kind).toBe("confirmed");
+    const requestsOfSchema = (schemaName: string) =>
+      recording.structured.filter((request) => request.schemaName === schemaName);
+    expect(requestsOfSchema(REQUIREMENTS_SCHEMA_NAME).length).toBeGreaterThan(0);
+    for (const request of requestsOfSchema(REQUIREMENTS_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(65_536);
+    expect(requestsOfSchema(REVERSE_CHECK_SCHEMA_NAME).length).toBeGreaterThan(0);
+    for (const request of requestsOfSchema(REVERSE_CHECK_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(32_768);
+    expect(requestsOfSchema(SURFACE_SCHEMA_NAME).length).toBeGreaterThan(0);
+    for (const request of requestsOfSchema(SURFACE_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(65_536);
+    for (const request of requestsOfSchema(SURFACE_DIFF_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(65_536);
+    expect(requestsOfSchema(QUESTIONS_SCHEMA_NAME).length).toBeGreaterThan(0);
+    for (const request of requestsOfSchema(QUESTIONS_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(65_536);
+    // 確かめ役の上限は表に含めず、8,192 のまま
+    expect(requestsOfSchema(FINDING_CHECK_SCHEMA_NAME)).toHaveLength(3);
+    for (const request of requestsOfSchema(FINDING_CHECK_SCHEMA_NAME)) expect(request.maxOutputTokens).toBe(8_192);
+  });
+
+  it("judgeMaxOutputTokens を渡すと、判定の予約の額がその上限から計算した値になる", async () => {
+    const recording = createRecordingClient([
+      structured(REQUIREMENT_LIST_OUTPUT),
+      structured(REVERSE_CHECK_OUTPUT),
+      structured(SURFACE_OUTPUT_CLEAR),
+    ]);
+    const judgeRequests: JudgeRequest[] = [];
+    const inner = createFakeJudge({ ...catalogAnswers(), ...coverAnswersFor([]) });
+    const judge: Judge = {
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        judgeRequests.push(request);
+        return inner.judge(request);
+      },
+    };
+    const reserves: number[] = [];
+    const originalReserve = JobBudget.prototype.reserve;
+    const spy = vi.spyOn(JobBudget.prototype, "reserve").mockImplementation(function (this: JobBudget, maxCostUsd: number) {
+      reserves.push(maxCostUsd);
+      return originalReserve.call(this, maxCostUsd);
+    });
+    const result = await runPlan(
+      makePlanInput(recording.client, judge, ANSWER_NONE, { judgeMaxOutputTokens: 16_384 }),
+    );
+    spy.mockRestore();
+    expect(result.kind).toBe("confirmed");
+    const firstRequest = judgeRequests[0];
+    expect(firstRequest).toBeDefined();
+    if (firstRequest === undefined) return;
+    // 予約は包みが付ける signal・gate・onRetryStarted を足す前の要求の長さで計算する
+    const { signal: _signal, gate: _gate, onRetryStarted: _onRetryStarted, ...baseRequest } = firstRequest;
+    const expected = estimateJudgeMaxCostUsd({
+      request: baseRequest,
+      rates: RATES,
+      jevRates: JEV_RATES,
+      maxOutputTokens: 16_384,
+    });
+    const expectedDefault = estimateJudgeMaxCostUsd({
+      request: baseRequest,
+      rates: RATES,
+      jevRates: JEV_RATES,
+      maxOutputTokens: DEFAULT_LLM_JUDGE_MAX_OUTPUT_TOKENS,
+    });
+    expect(expected).not.toBe(expectedDefault);
+    expect(reserves.some((value) => Math.abs(value - expected) < 1e-12)).toBe(true);
+    expect(reserves.some((value) => Math.abs(value - expectedDefault) < 1e-12)).toBe(false);
+  });
+});
