@@ -1997,3 +1997,721 @@ describe("試験 ID で引く結び付けの表（v1.1α・D11・Issue #506）",
     expect(route?.location).toEqual({ kind: "field", entity: "record", name: "amount" });
   });
 });
+
+// ── 検査の試験の集計の元（Issue #1078） ──────────────────────────────────
+//
+// 検査の試験の評価で、集計の元に「これから書く行」を本番（data-api の checkInput）と同じ姿で反映する。
+// 表の 4 つの形（入力の行の ID が無い古い形・同じ entity の参照の行の ID と同じ書き換え・評価の対象が
+// 参照の行を指す形・普通の新しい行）と、合計・平均・期間・2 段の集計、同じ ID で中身の違う行を見る。
+
+const COUNT_DECLARATION = [
+  "entities:",
+  "  - name: item",
+  "    fields:",
+  "      label: string",
+  "views:",
+  "  - name: itemList",
+  "    entity: item",
+  "actions:",
+  "  - name: addItem",
+  "    entity: item",
+  "validations:",
+  "  - name: countWithinLimit",
+  "    entity: item",
+  "    expression: itemCount <= 2",
+  "computed:",
+  "  - name: itemCount",
+  "    entity: item",
+  "    aggregate:",
+  "      count: item",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+  "",
+].join("\n");
+
+const COUNT_APP = await normalized(COUNT_DECLARATION);
+const countWithThreshold = (threshold: number): string =>
+  COUNT_DECLARATION.replace("expression: itemCount <= 2", `expression: itemCount <= ${String(threshold)}`);
+const COUNT_LOW_APP = await normalized(countWithThreshold(1));
+const COUNT_HIGH_APP = await normalized(countWithThreshold(3));
+
+const SUM_DECLARATION = [
+  "entities:",
+  "  - name: item",
+  "    fields:",
+  "      label: string",
+  "      weight: number",
+  "      limit: number",
+  "views:",
+  "  - name: itemList",
+  "    entity: item",
+  "actions:",
+  "  - name: addItem",
+  "    entity: item",
+  "validations:",
+  "  - name: totalWeightWithinLimit",
+  "    entity: item",
+  "    expression: totalWeight <= limit",
+  "computed:",
+  "  - name: totalWeight",
+  "    entity: item",
+  "    aggregate:",
+  "      sum: item.weight",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+  "",
+].join("\n");
+
+const SUM_APP = await normalized(SUM_DECLARATION);
+
+const AVG_DECLARATION = [
+  "entities:",
+  "  - name: item",
+  "    fields:",
+  "      label: string",
+  "      weight: number",
+  "      avgLimit: number",
+  "views:",
+  "  - name: itemList",
+  "    entity: item",
+  "actions:",
+  "  - name: addItem",
+  "    entity: item",
+  "validations:",
+  "  - name: avgWeightWithinLimit",
+  "    entity: item",
+  "    expression: averageWeight <= avgLimit",
+  "computed:",
+  "  - name: averageWeight",
+  "    entity: item",
+  "    aggregate:",
+  "      avg: item.weight",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+  "",
+].join("\n");
+
+const AVG_APP = await normalized(AVG_DECLARATION);
+
+const WITHIN_DECLARATION = [
+  "entities:",
+  "  - name: expense",
+  "    fields:",
+  "      label: string",
+  "      paidOn: date",
+  "      amount: number",
+  "      monthlyLimit: number",
+  "views:",
+  "  - name: expenseList",
+  "    entity: expense",
+  "actions:",
+  "  - name: addExpense",
+  "    entity: expense",
+  "validations:",
+  "  - name: thisMonthTotalWithinLimit",
+  "    entity: expense",
+  "    expression: thisMonthTotal <= monthlyLimit",
+  "computed:",
+  "  - name: thisMonthTotal",
+  "    entity: expense",
+  "    aggregate:",
+  "      sum: expense.amount",
+  "      where:",
+  "        paidOn:",
+  "          within: this_month",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+  "",
+].join("\n");
+
+const WITHIN_APP = await normalized(WITHIN_DECLARATION);
+
+const TWO_HOP_DECLARATION = [
+  "entities:",
+  "  - name: event",
+  "    fields:",
+  "      name: string",
+  "      capacity: number",
+  "      limit: number",
+  "  - name: entry",
+  "    fields:",
+  "      event:",
+  "        type: ref",
+  "        to: event",
+  "      weight: number",
+  "views:",
+  "  - name: eventList",
+  "    entity: event",
+  "  - name: entryList",
+  "    entity: entry",
+  "actions:",
+  "  - name: addEvent",
+  "    entity: event",
+  "  - name: addEntry",
+  "    entity: entry",
+  "validations:",
+  "  - name: propagatedWithinLimit",
+  "    entity: event",
+  "    expression: entryCapacityTotal <= limit",
+  "computed:",
+  "  - name: capacitySeenByEntry",
+  "    entity: entry",
+  "    aggregate:",
+  "      sum: event.capacity",
+  "    type: number",
+  "  - name: entryCapacityTotal",
+  "    entity: event",
+  "    aggregate:",
+  "      sum: entry.capacitySeenByEntry",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+  "",
+].join("\n");
+
+const TWO_HOP_APP = await normalized(TWO_HOP_DECLARATION);
+
+const OTHER_ENTITY_DECLARATION = [
+  "entities:",
+  "  - name: parent",
+  "    fields:",
+  "      label: string",
+  "  - name: child",
+  "    fields:",
+  "      label: string",
+  "views:",
+  "  - name: parentList",
+  "    entity: parent",
+  "  - name: childList",
+  "    entity: child",
+  "actions:",
+  "  - name: addParent",
+  "    entity: parent",
+  "validations:",
+  "  - name: childCountWithinLimit",
+  "    entity: parent",
+  "    expression: childCount <= 2",
+  "computed:",
+  "  - name: childCount",
+  "    entity: parent",
+  "    aggregate:",
+  "      count: child",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+  "",
+].join("\n");
+
+const OTHER_ENTITY_APP = await normalized(OTHER_ENTITY_DECLARATION);
+
+const SAME_ID_DECLARATION = [
+  "entities:",
+  "  - name: item",
+  "    fields:",
+  "      price: number",
+  "      qty: number",
+  "      limit: number",
+  "      status:",
+  "        type: enum",
+  "        options:",
+  "          open: 未処理",
+  "          closed: 完了",
+  "        default: open",
+  "views:",
+  "  - name: itemList",
+  "    entity: item",
+  "actions:",
+  "  - name: addItem",
+  "    entity: item",
+  "    kind: create",
+  "  - name: closeItem",
+  "    entity: item",
+  "    kind: update",
+  "    set:",
+  "      status: closed",
+  "    when: sub + total <= limit",
+  "validations:",
+  "  - name: totalWithinLimit",
+  "    entity: item",
+  "    expression: total <= limit",
+  "computed:",
+  "  - name: sub",
+  "    entity: item",
+  "    expression: price * qty",
+  "    type: number",
+  "  - name: total",
+  "    entity: item",
+  "    aggregate:",
+  "      sum: item.sub",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+  "",
+].join("\n");
+
+const SAME_ID_APP = await normalized(SAME_ID_DECLARATION);
+
+const simpleValidationCorrespondence = (
+  entity: string,
+  validation: string,
+): CorrespondenceResult => ({
+  entries: [
+    entry("R-1", [
+      { kind: "validation", entity, name: validation },
+      { kind: "entity", entity: null, name: entity },
+    ]),
+  ],
+  misses: [],
+});
+
+const countCorrespondence = simpleValidationCorrespondence("item", "countWithinLimit");
+const sumCorrespondence = simpleValidationCorrespondence("item", "totalWeightWithinLimit");
+const avgCorrespondence = simpleValidationCorrespondence("item", "avgWeightWithinLimit");
+const withinCorrespondence = simpleValidationCorrespondence("expense", "thisMonthTotalWithinLimit");
+
+const twoHopCorrespondence: CorrespondenceResult = {
+  entries: [
+    entry("R-1", [
+      { kind: "validation", entity: "event", name: "propagatedWithinLimit" },
+      { kind: "entity", entity: null, name: "event" },
+    ]),
+    entry("R-2", [{ kind: "entity", entity: null, name: "entry" }]),
+  ],
+  misses: [],
+};
+
+const otherEntityCorrespondence: CorrespondenceResult = {
+  entries: [
+    entry("R-1", [
+      { kind: "validation", entity: "parent", name: "childCountWithinLimit" },
+      { kind: "entity", entity: null, name: "parent" },
+    ]),
+    entry("R-2", [{ kind: "entity", entity: null, name: "child" }]),
+  ],
+  misses: [],
+};
+
+const sameIdCorrespondence: CorrespondenceResult = {
+  entries: [
+    entry("R-C", [
+      { kind: "computation", entity: "item", name: "total" },
+      { kind: "entity", entity: null, name: "item" },
+    ]),
+    entry("R-V", [
+      { kind: "validation", entity: "item", name: "totalWithinLimit" },
+      { kind: "entity", entity: null, name: "item" },
+    ]),
+    entry("R-A", [
+      { kind: "action", entity: "item", name: "closeItem" },
+      { kind: "entity", entity: null, name: "item" },
+    ]),
+  ],
+  misses: [],
+};
+
+const refWithId = (
+  requirementId: string,
+  role: string,
+  rowId: string,
+  values: Readonly<Record<string, unknown>>,
+): ReferenceRow => ({ target: target(requirementId, "entity", role), rowId, values });
+
+const runOn = (
+  app: NormalizedAppSpec,
+  resultCorrespondence: CorrespondenceResult,
+  tests: readonly Record<string, unknown>[],
+) => runTests({ app, suite: suiteOf(tests), correspondence: resultCorrespondence });
+
+const itemRow = (rowId: string, weight: number, limit: number): ReferenceRow =>
+  refWithId("R-1", "記録の行", rowId, { label: rowId, weight, limit });
+
+describe("検査の試験の集計の元（Issue #1078）", () => {
+  it("上限の検査: 2 件までの検査で、参照 2 件と入力 1 件（3 件）を断る試験と、参照 1 件と入力 1 件（2 件）を通す試験が一致する", () => {
+    const over = draft({
+      id: "count-over",
+      target: target("R-1", "entity", "件数の上限の検査"),
+      operation: "validate",
+      input: { label: "新しい行" },
+      inputContract: { rowId: "in-over", targetRowId: "in-over", emptyEntities: [] },
+      referenceData: [
+        refWithId("R-1", "記録の行", "r1", { label: "行1" }),
+        refWithId("R-1", "記録の行", "r2", { label: "行2" }),
+      ],
+      expected: { kind: "error", code: "countWithinLimit" },
+    });
+    const atLimit = draft({
+      id: "count-at",
+      target: target("R-1", "entity", "件数の上限の検査"),
+      operation: "validate",
+      input: { label: "新しい行" },
+      inputContract: { rowId: "in-at", targetRowId: "in-at", emptyEntities: [] },
+      referenceData: [refWithId("R-1", "記録の行", "r1", { label: "行1" })],
+      expected: { kind: "ok", value: null },
+    });
+    const result = runOn(COUNT_APP, countCorrespondence, [over, atLimit]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("1 つずれた宣言（件数 <= 1・件数 <= 3）は、同じ上限の試験で不一致になる", () => {
+    const atLimit = draft({
+      id: "count-at-low",
+      target: target("R-1", "entity", "件数の上限の検査"),
+      operation: "validate",
+      input: { label: "新しい行" },
+      inputContract: { rowId: "in-at", targetRowId: "in-at", emptyEntities: [] },
+      referenceData: [refWithId("R-1", "記録の行", "r1", { label: "行1" })],
+      expected: { kind: "ok", value: null },
+    });
+    const low = runOn(COUNT_LOW_APP, countCorrespondence, [atLimit]);
+    expect(low.mismatches.map((mismatch) => mismatch.testId)).toEqual(["count-at-low"]);
+
+    const over = draft({
+      id: "count-over-high",
+      target: target("R-1", "entity", "件数の上限の検査"),
+      operation: "validate",
+      input: { label: "新しい行" },
+      inputContract: { rowId: "in-over", targetRowId: "in-over", emptyEntities: [] },
+      referenceData: [
+        refWithId("R-1", "記録の行", "r1", { label: "行1" }),
+        refWithId("R-1", "記録の行", "r2", { label: "行2" }),
+      ],
+      expected: { kind: "error", code: "countWithinLimit" },
+    });
+    const high = runOn(COUNT_HIGH_APP, countCorrespondence, [over]);
+    expect(high.mismatches.map((mismatch) => mismatch.testId)).toEqual(["count-over-high"]);
+  });
+
+  it("表の形 1（入力の行の ID が無い古い形）: 集計の元を変えず、入力の行を足さない", () => {
+    const old = draft({
+      id: "shape-old",
+      target: target("R-1", "entity", "件数の上限の検査"),
+      operation: "validate",
+      input: { label: "新しい行" },
+      referenceData: [
+        refWithId("R-1", "記録の行", "r1", { label: "行1" }),
+        refWithId("R-1", "記録の行", "r2", { label: "行2" }),
+      ],
+      expected: { kind: "ok", value: null },
+    });
+    const result = runOn(COUNT_APP, countCorrespondence, [old]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("表の形 2（入力の行の ID が同じ entity の参照の行の ID と同じ）: その行を入力の中身に差し替え、古い中身と新しい中身を二重に数えない", () => {
+    const rewrite = draft({
+      id: "shape-rewrite-count",
+      target: target("R-1", "entity", "件数の上限の検査"),
+      operation: "validate",
+      input: { label: "書き換え後" },
+      inputContract: { rowId: "r1", targetRowId: null, emptyEntities: [] },
+      referenceData: [
+        refWithId("R-1", "記録の行", "r1", { label: "古い行1" }),
+        refWithId("R-1", "記録の行", "r2", { label: "行2" }),
+      ],
+      expected: { kind: "ok", value: null },
+    });
+    const result = runOn(COUNT_APP, countCorrespondence, [rewrite]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("表の形 2（書き換え）: 集計は古い中身ではなく入力の中身で数え、古い中身を二重に数えない", () => {
+    const rewrite = draft({
+      id: "shape-rewrite-sum",
+      target: target("R-1", "entity", "合計の上限の検査"),
+      operation: "validate",
+      input: { label: "書き換え後", weight: 2, limit: 5 },
+      inputContract: { rowId: "r1", targetRowId: null, emptyEntities: [] },
+      referenceData: [
+        itemRow("r1", 10, 5),
+        itemRow("r2", 0, 5),
+      ],
+      expected: { kind: "ok", value: null },
+    });
+    const result = runOn(SUM_APP, sumCorrespondence, [rewrite]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("表の形 3（評価の対象が参照の行を指す）: 参照の行を入力で差し替えず、入力を足さない", () => {
+    const targetReference = draft({
+      id: "shape-target-reference",
+      target: target("R-1", "entity", "合計の上限の検査"),
+      operation: "validate",
+      input: { label: "入力", weight: 100, limit: 12 },
+      inputContract: { rowId: "in-1", targetRowId: "r1", emptyEntities: [] },
+      referenceData: [itemRow("r1", 5, 12), itemRow("r2", 7, 12)],
+      expected: { kind: "ok", value: null },
+    });
+    const result = runOn(SUM_APP, sumCorrespondence, [targetReference]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("表の形 4（上のどれでもない普通の新しい行）: targetRowId が null でも入力を足す", () => {
+    const added = draft({
+      id: "shape-new-null",
+      target: target("R-1", "entity", "件数の上限の検査"),
+      operation: "validate",
+      input: { label: "新しい行" },
+      inputContract: { rowId: "in-1", targetRowId: null, emptyEntities: [] },
+      referenceData: [
+        refWithId("R-1", "記録の行", "r1", { label: "行1" }),
+        refWithId("R-1", "記録の行", "r2", { label: "行2" }),
+      ],
+      expected: { kind: "error", code: "countWithinLimit" },
+    });
+    const result = runOn(COUNT_APP, countCorrespondence, [added]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("表の形 4 の例外: 集計の元の行が読めていない（参照の行も空の明示も無い）ときは、入力を足さない", () => {
+    const unread = draft({
+      id: "shape-new-unread",
+      target: target("R-1", "entity", "件数の上限の検査"),
+      operation: "validate",
+      input: { label: "新しい行" },
+      inputContract: { rowId: "in-1", targetRowId: "in-1", emptyEntities: [] },
+      expected: { kind: "error", code: "countWithinLimit" },
+    });
+    const result = runOn(COUNT_APP, countCorrespondence, [unread]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("合計（sum）: 新しい行を足して上限を超えると断り、上限ちょうどなら通る", () => {
+    const over = draft({
+      id: "sum-over",
+      target: target("R-1", "entity", "合計の上限の検査"),
+      operation: "validate",
+      input: { label: "新しい行", weight: 3, limit: 10 },
+      inputContract: { rowId: "in-over", targetRowId: "in-over", emptyEntities: [] },
+      referenceData: [itemRow("r1", 4, 10), itemRow("r2", 5, 10)],
+      expected: { kind: "error", code: "totalWeightWithinLimit" },
+    });
+    const atLimit = draft({
+      id: "sum-at",
+      target: target("R-1", "entity", "合計の上限の検査"),
+      operation: "validate",
+      input: { label: "新しい行", weight: 1, limit: 10 },
+      inputContract: { rowId: "in-at", targetRowId: "in-at", emptyEntities: [] },
+      referenceData: [itemRow("r1", 4, 10), itemRow("r2", 5, 10)],
+      expected: { kind: "ok", value: null },
+    });
+    const result = runOn(SUM_APP, sumCorrespondence, [over, atLimit]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("平均（avg）: 新しい行を平均に含め、上限を超えると断り、満たせば通る", () => {
+    const averageRow = (rowId: string, weight: number): ReferenceRow =>
+      refWithId("R-1", "記録の行", rowId, { label: rowId, weight, avgLimit: 16 });
+    const over = draft({
+      id: "avg-over",
+      target: target("R-1", "entity", "平均の上限の検査"),
+      operation: "validate",
+      input: { label: "新しい行", weight: 40, avgLimit: 16 },
+      inputContract: { rowId: "in-40", targetRowId: "in-40", emptyEntities: [] },
+      referenceData: [averageRow("r1", 10), averageRow("r2", 20)],
+      expected: { kind: "error", code: "avgWeightWithinLimit" },
+    });
+    const ok = draft({
+      id: "avg-ok",
+      target: target("R-1", "entity", "平均の上限の検査"),
+      operation: "validate",
+      input: { label: "新しい行", weight: 17, avgLimit: 16 },
+      inputContract: { rowId: "in-17", targetRowId: "in-17", emptyEntities: [] },
+      referenceData: [averageRow("r1", 10), averageRow("r2", 20)],
+      expected: { kind: "ok", value: null },
+    });
+    const result = runOn(AVG_APP, avgCorrespondence, [over, ok]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("期間の条件（within: this_month）: 新しい行を今月の合計に含める", () => {
+    const expenseRow = (rowId: string, paidOn: string, amount: number): ReferenceRow =>
+      refWithId("R-1", "記録の行", rowId, { label: rowId, paidOn, amount, monthlyLimit: 10 });
+    const over = draft({
+      id: "within-over",
+      target: target("R-1", "entity", "今月の合計の検査"),
+      operation: "validate",
+      input: { label: "新しい行", paidOn: "2026-09-12", amount: 7, monthlyLimit: 10 },
+      inputContract: { rowId: "in-7", targetRowId: "in-7", emptyEntities: [] },
+      referenceData: [expenseRow("r-old", "2026-08-31", 100), expenseRow("r-cur", "2026-09-10", 5)],
+      expected: { kind: "error", code: "thisMonthTotalWithinLimit" },
+    });
+    const ok = draft({
+      id: "within-ok",
+      target: target("R-1", "entity", "今月の合計の検査"),
+      operation: "validate",
+      input: { label: "新しい行", paidOn: "2026-09-12", amount: 2, monthlyLimit: 10 },
+      inputContract: { rowId: "in-2", targetRowId: "in-2", emptyEntities: [] },
+      referenceData: [expenseRow("r-old", "2026-08-31", 100), expenseRow("r-cur", "2026-09-10", 5)],
+      expected: { kind: "ok", value: null },
+    });
+    const result = runOn(WITHIN_APP, withinCorrespondence, [over, ok]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("2 段で自分へ戻る集計: 新しい行を 2 段先の合計に含める", () => {
+    const entryRow = (rowId: string): ReferenceRow =>
+      refWithId("R-2", "参照の行", rowId, { event: "event-seed", weight: 1 });
+    const over = draft({
+      id: "two-hop-over",
+      target: target("R-1", "entity", "2 段先の合計の検査"),
+      operation: "validate",
+      input: { name: "大会", capacity: 3, limit: 5 },
+      inputContract: { rowId: "event-new-3", targetRowId: "event-new-3", emptyEntities: ["event"] },
+      referenceData: [entryRow("e1"), entryRow("e2")],
+      expected: { kind: "error", code: "propagatedWithinLimit" },
+    });
+    const ok = draft({
+      id: "two-hop-ok",
+      target: target("R-1", "entity", "2 段先の合計の検査"),
+      operation: "validate",
+      input: { name: "大会", capacity: 2, limit: 5 },
+      inputContract: { rowId: "event-new-2", targetRowId: "event-new-2", emptyEntities: ["event"] },
+      referenceData: [entryRow("e1"), entryRow("e2")],
+      expected: { kind: "ok", value: null },
+    });
+    const result = runOn(TWO_HOP_APP, twoHopCorrespondence, [over, ok]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("同じ ID で中身の違う行: 計算（合計）は控えを ID だけで引かず、参照の行の中身で数える", () => {
+    const compute = draft({
+      id: "same-id-compute",
+      target: target("R-C", "computation", "合計"),
+      operation: "compute",
+      input: {},
+      inputContract: { rowId: "in-1", targetRowId: "i1", emptyEntities: [] },
+      referenceData: [
+        refWithId("R-C", "記録の行", "i1", { price: 2, qty: 5, limit: 100, status: "open" }),
+        refWithId("R-C", "記録の行", "i2", { price: 3, qty: 10, limit: 100, status: "open" }),
+      ],
+      expected: { kind: "ok", value: 40 },
+    });
+    const result = runOn(SAME_ID_APP, sameIdCorrespondence, [compute]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("同じ ID で中身の違う行: 検査は評価の対象が参照の行を指す形で、入力の行と参照の行を取り違えない", () => {
+    const validation = draft({
+      id: "same-id-validation",
+      target: target("R-V", "entity", "合計の上限の検査"),
+      operation: "validate",
+      input: { price: 1, qty: 1, limit: 35, status: "open" },
+      inputContract: { rowId: "in-1", targetRowId: "i1", emptyEntities: [] },
+      referenceData: [
+        refWithId("R-V", "記録の行", "i1", { price: 2, qty: 5, limit: 35, status: "open" }),
+        refWithId("R-V", "記録の行", "i2", { price: 3, qty: 10, limit: 35, status: "open" }),
+      ],
+      expected: { kind: "error", code: "totalWithinLimit" },
+    });
+    const result = runOn(SAME_ID_APP, sameIdCorrespondence, [validation]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("同じ ID で中身の違う行: 操作の条件は入力の行と参照の行を取り違えない", () => {
+    const action = draft({
+      id: "same-id-action",
+      target: target("R-A", "operation", "閉じる操作"),
+      operation: "action",
+      input: { price: 1, qty: 1, limit: 35, status: "open" },
+      inputContract: { rowId: "in-1", targetRowId: "i1", emptyEntities: [] },
+      referenceData: [
+        refWithId("R-A", "記録の行", "i1", { price: 2, qty: 5, limit: 35, status: "open" }),
+        refWithId("R-A", "記録の行", "i2", { price: 3, qty: 10, limit: 35, status: "open" }),
+      ],
+      expected: { kind: "ok", value: false },
+    });
+    const result = runOn(SAME_ID_APP, sameIdCorrespondence, [action]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("集計を使わない検査は、入力の行を足しても判定が変わらない", () => {
+    const base: Draft = {
+      id: "plain-negative",
+      target: target("R-2", "entity", "正の額の検査"),
+      operation: "validate",
+      input: { amount: -1 },
+      inputContract: { rowId: "in-1", targetRowId: "in-1", emptyEntities: [] },
+      expected: { kind: "error", code: "positive" },
+    };
+    const result = runOn(APP, correspondence, [
+      draft(base),
+      draft({ ...base, id: "plain-positive", input: { amount: 5 }, expected: { kind: "ok", value: null } }),
+    ]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+
+  it("ほかの entity だけを集計する検査は、入力の行を足しても判定が変わらない", () => {
+    const childRow = (rowId: string): ReferenceRow =>
+      refWithId("R-2", "子の行", rowId, { label: rowId });
+    const parent = (id: string, rowIds: readonly string[], expected: TestExpected): Record<string, unknown> =>
+      draft({
+        id,
+        target: target("R-1", "entity", "子の件数の検査"),
+        operation: "validate",
+        input: { label: "親の新しい行" },
+        inputContract: { rowId: `${id}-in`, targetRowId: `${id}-in`, emptyEntities: ["parent"] },
+        referenceData: rowIds.map(childRow),
+        expected,
+      });
+    const result = runOn(OTHER_ENTITY_APP, otherEntityCorrespondence, [
+      parent("other-at-limit", ["c1", "c2"], { kind: "ok", value: null }),
+      parent("other-over-limit", ["c1", "c2", "c3"], { kind: "error", code: "childCountWithinLimit" }),
+    ]);
+    expect(result.mismatches).toEqual([]);
+    expect(result.unresolved).toEqual([]);
+  });
+});
