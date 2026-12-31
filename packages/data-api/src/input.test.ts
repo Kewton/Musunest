@@ -679,11 +679,161 @@ const UNUSED_AGGREGATE_INPUT_SOURCE = [
   "  mode: anonymous",
 ].join("\n");
 
+const SELF_COUNT_SOURCE = [
+  "entities:",
+  "  - name: item",
+  "    fields:",
+  "      label: string",
+  "      limit: number",
+  "views:",
+  "  - name: itemList",
+  "    entity: item",
+  "actions:",
+  "  - name: addItem",
+  "    entity: item",
+  "validations:",
+  "  - name: countWithinLimit",
+  "    entity: item",
+  "    expression: itemCount <= limit",
+  "computed:",
+  "  - name: itemCount",
+  "    entity: item",
+  "    aggregate:",
+  "      count: item",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const SELF_AVG_SOURCE = [
+  "entities:",
+  "  - name: item",
+  "    fields:",
+  "      label: string",
+  "      weight: number",
+  "      avgLimit: number",
+  "views:",
+  "  - name: itemList",
+  "    entity: item",
+  "actions:",
+  "  - name: addItem",
+  "    entity: item",
+  "validations:",
+  "  - name: avgWeightWithinLimit",
+  "    entity: item",
+  "    expression: averageWeight <= avgLimit",
+  "computed:",
+  "  - name: averageWeight",
+  "    entity: item",
+  "    aggregate:",
+  "      avg: item.weight",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const SELF_WITHIN_SOURCE = [
+  "entities:",
+  "  - name: expense",
+  "    fields:",
+  "      label: string",
+  "      paidOn: date",
+  "      amount: number",
+  "      monthlyLimit: number",
+  "views:",
+  "  - name: expenseList",
+  "    entity: expense",
+  "actions:",
+  "  - name: addExpense",
+  "    entity: expense",
+  "validations:",
+  "  - name: thisMonthTotalWithinLimit",
+  "    entity: expense",
+  "    expression: thisMonthTotal <= monthlyLimit",
+  "computed:",
+  "  - name: thisMonthTotal",
+  "    entity: expense",
+  "    aggregate:",
+  "      sum: expense.amount",
+  "      where:",
+  "        paidOn:",
+  "          within: this_month",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const TWO_HOP_CREATE_SOURCE = [
+  "entities:",
+  "  - name: event",
+  "    fields:",
+  "      name: string",
+  "      capacity: number",
+  "      limit: number",
+  "  - name: entry",
+  "    fields:",
+  "      event:",
+  "        type: ref",
+  "        to: event",
+  "      weight: number",
+  "views:",
+  "  - name: eventList",
+  "    entity: event",
+  "  - name: entryList",
+  "    entity: entry",
+  "actions:",
+  "  - name: addEvent",
+  "    entity: event",
+  "  - name: addEntry",
+  "    entity: entry",
+  "validations:",
+  "  - name: propagatedWithinLimit",
+  "    entity: event",
+  "    expression: entryCapacityTotal <= limit",
+  "computed:",
+  "  - name: capacitySeenByEntry",
+  "    entity: entry",
+  "    aggregate:",
+  "      sum: event.capacity",
+  "    type: number",
+  "  - name: entryCapacityTotal",
+  "    entity: event",
+  "    aggregate:",
+  "      sum: entry.capacitySeenByEntry",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
 const EVENT_COUNT_APP = checkedApp(EVENT_COUNT_SOURCE, "d");
 const EVENT_INDIRECT_APP = checkedApp(EVENT_INDIRECT_SOURCE, "e");
 const SELF_SUM_APP = checkedApp(SELF_SUM_SOURCE, "f");
 const TWO_HOP_INPUT_APP = checkedApp(TWO_HOP_INPUT_SOURCE, "0");
 const UNUSED_AGGREGATE_INPUT_APP = checkedApp(UNUSED_AGGREGATE_INPUT_SOURCE, "1");
+const SELF_COUNT_APP = checkedApp(SELF_COUNT_SOURCE, "2");
+const SELF_AVG_APP = checkedApp(SELF_AVG_SOURCE, "3");
+const SELF_WITHIN_APP = checkedApp(SELF_WITHIN_SOURCE, "4");
+const TWO_HOP_CREATE_APP = checkedApp(TWO_HOP_CREATE_SOURCE, "5");
 
 const entityFrom = (app: NormalizedAppSpec, name: string): Entity => {
   const found = app.spec.entities.find((candidate) => candidate.name === name);
@@ -779,6 +929,119 @@ describe("集計の元のレコードを渡す検査（Issue #1065）", () => {
     const accepted = checkInput({
       ...base,
       input: { label: "品物", weight: 8, limit: 10 },
+    });
+    expect(accepted.ok).toBe(true);
+  });
+});
+
+// ── 追加でこれから足す行を数える（#1065 の足りない試験。Issue #1073） ──────────
+//
+// 追加（ID がまだ無い）の検査では、これから足す行を集計の元に足した姿で数える。
+// `count`・`avg`・期間の条件（`within`）・2 段で自分へ戻る集計の 4 つの形で確かめる。
+
+describe("追加でこれから足す行を数える検査（Issue #1073）", () => {
+  it("count: 自分の entity の件数を数える検査は、追加で新しい行を数える", () => {
+    const item = entityFrom(SELF_COUNT_APP, "item");
+    const base = {
+      app: SELF_COUNT_APP,
+      entity: item,
+      clock: CLOCK,
+      recordId: null,
+      sources: { item: [] },
+    };
+    // 新しい行を足して数えると 1 <= 0 が偽。足さなければ 0 <= 0 で通ってしまう
+    const rejected = checkInput({ ...base, input: { label: "品物", limit: 0 } });
+    expect(rejected).toEqual({ ok: false, fields: [], validations: ["countWithinLimit"] });
+
+    const accepted = checkInput({ ...base, input: { label: "品物", limit: 1 } });
+    expect(accepted.ok).toBe(true);
+  });
+
+  it("avg: 自分の entity の平均をとる検査は、追加で新しい行を平均に含める", () => {
+    const item = entityFrom(SELF_AVG_APP, "item");
+    const base = {
+      app: SELF_AVG_APP,
+      entity: item,
+      clock: CLOCK,
+      recordId: null,
+      sources: {
+        item: [
+          { id: "item-1", data: { label: "既存 1", weight: 10, avgLimit: 16 } },
+          { id: "item-2", data: { label: "既存 2", weight: 20, avgLimit: 16 } },
+        ],
+      },
+    };
+    // 既存 2 行だけなら平均 15 <= 16 で通る。新しい行 (40) を足すと平均 70/3 > 16 で断る
+    const rejected = checkInput({ ...base, input: { label: "新", weight: 40, avgLimit: 16 } });
+    expect(rejected).toEqual({ ok: false, fields: [], validations: ["avgWeightWithinLimit"] });
+
+    const accepted = checkInput({ ...base, input: { label: "新", weight: 17, avgLimit: 16 } });
+    expect(accepted.ok).toBe(true);
+  });
+
+  it("期間の条件（within: this_month）: 追加で今月の新しい行を今月の合計に含める", () => {
+    const expense = entityFrom(SELF_WITHIN_APP, "expense");
+    const base = {
+      app: SELF_WITHIN_APP,
+      entity: expense,
+      clock: CLOCK,
+      recordId: null,
+      sources: {
+        expense: [
+          { id: "expense-old", data: { label: "先月", paidOn: "2026-08-31", amount: 100, monthlyLimit: 10 } },
+          { id: "expense-cur", data: { label: "今月", paidOn: "2026-09-10", amount: 5, monthlyLimit: 10 } },
+        ],
+      },
+    };
+    // 今月分だけなら 5 <= 10 で通る。今月の新しい行 (7) を足すと 12 > 10 で断る
+    // （先月の 100 は within: this_month に入らない）
+    const rejected = checkInput({
+      ...base,
+      input: { label: "新", paidOn: "2026-09-12", amount: 7, monthlyLimit: 10 },
+    });
+    expect(rejected).toEqual({
+      ok: false,
+      fields: [],
+      validations: ["thisMonthTotalWithinLimit"],
+    });
+
+    const accepted = checkInput({
+      ...base,
+      input: { label: "新", paidOn: "2026-09-12", amount: 2, monthlyLimit: 10 },
+    });
+    expect(accepted.ok).toBe(true);
+  });
+
+  it("2 段で自分へ戻る集計: 追加で新しい行を 2 段先の合計に含める", () => {
+    const event = entityFrom(TWO_HOP_CREATE_APP, "event");
+    const base = {
+      app: TWO_HOP_CREATE_APP,
+      entity: event,
+      clock: CLOCK,
+      recordId: null,
+      sources: {
+        event: [],
+        entry: [
+          { id: "entry-1", data: { event: "event-seed", weight: 1 } },
+          { id: "entry-2", data: { event: "event-seed", weight: 1 } },
+        ],
+      },
+    };
+    // 新しい event (capacity 3) を足すと、各 entry が見る合計は 3、その合計は 6 > 5 で断る。
+    // 足さなければ event は 0 件で、各 entry が見る合計は 0、0 <= 5 で通ってしまう
+    const rejected = checkInput({
+      ...base,
+      input: { name: "大会", capacity: 3, limit: 5 },
+    });
+    expect(rejected).toEqual({
+      ok: false,
+      fields: [],
+      validations: ["propagatedWithinLimit"],
+    });
+
+    const accepted = checkInput({
+      ...base,
+      input: { name: "大会", capacity: 2, limit: 5 },
     });
     expect(accepted.ok).toBe(true);
   });

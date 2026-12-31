@@ -4061,6 +4061,172 @@ if (!unusedAggregateNormalized.ok) throw new Error("使わない集計の宣言�
 const UNUSED_AGGREGATE_APP: NormalizedAppSpec = unusedAggregateNormalized.app;
 const UNUSED_AGGREGATE_JSON = unusedAggregateNormalized.json;
 
+const SELF_COUNT_SOURCE = [
+  "entities:",
+  "  - name: item",
+  "    fields:",
+  "      label: string",
+  "      limit: number",
+  "views:",
+  "  - name: itemList",
+  "    entity: item",
+  "actions:",
+  "  - name: addItem",
+  "    entity: item",
+  "validations:",
+  "  - name: countWithinLimit",
+  "    entity: item",
+  "    expression: itemCount <= limit",
+  "computed:",
+  "  - name: itemCount",
+  "    entity: item",
+  "    aggregate:",
+  "      count: item",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const selfCountNormalized = await normalizeSpec(SELF_COUNT_SOURCE);
+if (!selfCountNormalized.ok) throw new Error("自分の件数の集計の宣言が静的チェックに通らない");
+const SELF_COUNT_APP: NormalizedAppSpec = selfCountNormalized.app;
+const SELF_COUNT_JSON = selfCountNormalized.json;
+
+const SELF_AVG_CREATE_SOURCE = [
+  "entities:",
+  "  - name: item",
+  "    fields:",
+  "      label: string",
+  "      weight: number",
+  "      avgLimit: number",
+  "views:",
+  "  - name: itemList",
+  "    entity: item",
+  "actions:",
+  "  - name: addItem",
+  "    entity: item",
+  "validations:",
+  "  - name: avgWeightWithinLimit",
+  "    entity: item",
+  "    expression: averageWeight <= avgLimit",
+  "computed:",
+  "  - name: averageWeight",
+  "    entity: item",
+  "    aggregate:",
+  "      avg: item.weight",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const selfAvgCreateNormalized = await normalizeSpec(SELF_AVG_CREATE_SOURCE);
+if (!selfAvgCreateNormalized.ok) throw new Error("自分の平均の集計の宣言が静的チェックに通らない");
+const SELF_AVG_CREATE_APP: NormalizedAppSpec = selfAvgCreateNormalized.app;
+const SELF_AVG_CREATE_JSON = selfAvgCreateNormalized.json;
+
+const SELF_WITHIN_CREATE_SOURCE = [
+  "entities:",
+  "  - name: expense",
+  "    fields:",
+  "      label: string",
+  "      paidOn: date",
+  "      amount: number",
+  "      monthlyLimit: number",
+  "views:",
+  "  - name: expenseList",
+  "    entity: expense",
+  "actions:",
+  "  - name: addExpense",
+  "    entity: expense",
+  "validations:",
+  "  - name: thisMonthTotalWithinLimit",
+  "    entity: expense",
+  "    expression: thisMonthTotal <= monthlyLimit",
+  "computed:",
+  "  - name: thisMonthTotal",
+  "    entity: expense",
+  "    aggregate:",
+  "      sum: expense.amount",
+  "      where:",
+  "        paidOn:",
+  "          within: this_month",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const selfWithinCreateNormalized = await normalizeSpec(SELF_WITHIN_CREATE_SOURCE);
+if (!selfWithinCreateNormalized.ok) throw new Error("期間の条件の集計の宣言が静的チェックに通らない");
+const SELF_WITHIN_CREATE_APP: NormalizedAppSpec = selfWithinCreateNormalized.app;
+const SELF_WITHIN_CREATE_JSON = selfWithinCreateNormalized.json;
+
+const TWO_HOP_CREATE_SOURCE = [
+  "entities:",
+  "  - name: event",
+  "    fields:",
+  "      name: string",
+  "      capacity: number",
+  "      limit: number",
+  "  - name: entry",
+  "    fields:",
+  "      event:",
+  "        type: ref",
+  "        to: event",
+  "      weight: number",
+  "views:",
+  "  - name: eventList",
+  "    entity: event",
+  "  - name: entryList",
+  "    entity: entry",
+  "actions:",
+  "  - name: addEvent",
+  "    entity: event",
+  "  - name: addEntry",
+  "    entity: entry",
+  "validations:",
+  "  - name: propagatedWithinLimit",
+  "    entity: event",
+  "    expression: entryCapacityTotal <= limit",
+  "computed:",
+  "  - name: capacitySeenByEntry",
+  "    entity: entry",
+  "    aggregate:",
+  "      sum: event.capacity",
+  "    type: number",
+  "  - name: entryCapacityTotal",
+  "    entity: event",
+  "    aggregate:",
+  "      sum: entry.capacitySeenByEntry",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const twoHopCreateNormalized = await normalizeSpec(TWO_HOP_CREATE_SOURCE);
+if (!twoHopCreateNormalized.ok) throw new Error("2 段で自分へ戻る集計の宣言が静的チェックに通らない");
+const TWO_HOP_CREATE_APP: NormalizedAppSpec = twoHopCreateNormalized.app;
+const TWO_HOP_CREATE_JSON = twoHopCreateNormalized.json;
+
 /** 宣言を R2 に置き、登録（D1）も同じ宣言を指すようにする */
 function withAggregateDeclaration(h: Harness, app: NormalizedAppSpec, json: string): void {
   h.registry.registration = {
@@ -4480,5 +4646,121 @@ describe("集計を使う入力の検査（Issue #1065）", () => {
     });
     expect(updated.ok).toBe(true);
     expect(listCallsOf(h.records)).toEqual(["list:entry", "list:entry"]);
+  });
+});
+
+// ── 追加でこれから足す行を数える（#1065 の足りない試験。Issue #1073） ──────────
+//
+// 保存（追加）の検査では、これから足す行を集計の元に足した姿で数える。
+// `count`・`avg`・期間の条件（`within`）・2 段で自分へ戻る集計の 4 つの形を、保存の口から確かめる。
+
+describe("追加でこれから足す行を数える検査（Issue #1073）", () => {
+  it("count: 自分の entity の件数を数える検査は、追加で新しい行を数える", async () => {
+    const h = aggregateHarness(SELF_COUNT_APP, SELF_COUNT_JSON);
+    // 新しい行を足して数えると 1 <= 0 が偽。足さなければ 0 <= 0 で通ってしまう
+    const rejected = await createFromAction(h.deps, INSTANCE, "addItem", {
+      label: "品物",
+      limit: 0,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["countWithinLimit"]);
+    expect(h.records.rows).toHaveLength(0);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "addItem", {
+      label: "品物",
+      limit: 1,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows).toHaveLength(1);
+  });
+
+  it("avg: 自分の entity の平均をとる検査は、追加で新しい行を平均に含める", async () => {
+    const h = aggregateHarness(SELF_AVG_CREATE_APP, SELF_AVG_CREATE_JSON);
+    seedStoredRecord(h.records, "item", "item-1", { label: "既存 1", weight: 10, avgLimit: 16 });
+    seedStoredRecord(h.records, "item", "item-2", { label: "既存 2", weight: 20, avgLimit: 16 });
+
+    // 既存 2 行だけなら平均 15 <= 16 で通る。新しい行 (40) を足すと平均 70/3 > 16 で断る
+    const rejected = await createFromAction(h.deps, INSTANCE, "addItem", {
+      label: "新",
+      weight: 40,
+      avgLimit: 16,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["avgWeightWithinLimit"]);
+    expect(h.records.rows).toHaveLength(2);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "addItem", {
+      label: "新",
+      weight: 17,
+      avgLimit: 16,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows).toHaveLength(3);
+  });
+
+  it("期間の条件（within: this_month）: 追加で今月の新しい行を今月の合計に含める", async () => {
+    const h = aggregateHarness(SELF_WITHIN_CREATE_APP, SELF_WITHIN_CREATE_JSON);
+    seedStoredRecord(h.records, "expense", "expense-old", {
+      label: "先月",
+      paidOn: "2026-08-31",
+      amount: 100,
+      monthlyLimit: 10,
+    });
+    seedStoredRecord(h.records, "expense", "expense-cur", {
+      label: "今月",
+      paidOn: "2026-09-10",
+      amount: 5,
+      monthlyLimit: 10,
+    });
+
+    // 今月分だけなら 5 <= 10 で通る。今月の新しい行 (7) を足すと 12 > 10 で断る
+    // （先月の 100 は within: this_month に入らない）
+    const rejected = await createFromAction(h.deps, INSTANCE, "addExpense", {
+      label: "新",
+      paidOn: "2026-09-12",
+      amount: 7,
+      monthlyLimit: 10,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["thisMonthTotalWithinLimit"]);
+    expect(h.records.rows).toHaveLength(2);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "addExpense", {
+      label: "新",
+      paidOn: "2026-09-12",
+      amount: 2,
+      monthlyLimit: 10,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows).toHaveLength(3);
+  });
+
+  it("2 段で自分へ戻る集計: 追加で新しい行を 2 段先の合計に含める", async () => {
+    const h = aggregateHarness(TWO_HOP_CREATE_APP, TWO_HOP_CREATE_JSON);
+    seedStoredRecord(h.records, "entry", "entry-1", { event: "event-seed", weight: 1 });
+    seedStoredRecord(h.records, "entry", "entry-2", { event: "event-seed", weight: 1 });
+
+    // 新しい event (capacity 3) を足すと、各 entry が見る合計は 3、その合計は 6 > 5 で断る。
+    // 足さなければ event は 0 件で、各 entry が見る合計は 0、0 <= 5 で通ってしまう
+    const rejected = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      capacity: 3,
+      limit: 5,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["propagatedWithinLimit"]);
+    expect(h.records.rows).toHaveLength(2);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      capacity: 2,
+      limit: 5,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows).toHaveLength(3);
   });
 });

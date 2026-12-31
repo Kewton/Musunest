@@ -1312,3 +1312,267 @@ describe("集計元の行の計算を要る名前だけ解く（Issue #1065）",
     expect(evaluation.computed["total"]).toBe(200);
   });
 });
+
+// ── 同じ（entity・レコード・計算）の値は 1 度だけ解く（Issue #1073） ─────────────
+//
+// 同じ entity の表全体の集計を何段もつなぐと、同じ（entity・レコード・計算）の値を
+// 行ごとに何度も解き直し、評価の時間が行数の累乗で増えていた。
+// **1 回の評価の中で 1 度だけ解いて使い回す**ことと、評価をまたいで持ち越さないこと、
+// 循環を null にして止める今の動きを変えないことを固定する。
+
+const ITEM_CHAIN_SOURCE = (stages: 3 | 4): string =>
+  [
+    "entities:",
+    "  - name: item",
+    "    fields:",
+    "      price: number",
+    "      qty: number",
+    "views: []",
+    "actions: []",
+    "validations:",
+    "  - name: withinLimit",
+    "    entity: item",
+    `    expression: total${stages} <= 1000000000000`,
+    "computed:",
+    "  - name: sub",
+    "    entity: item",
+    "    expression: price * qty",
+    "    type: number",
+    ...Array.from({ length: stages }, (_, index) => {
+      const level = index + 1;
+      const target = level === 1 ? "item.sub" : `item.total${level - 1}`;
+      return [
+        `  - name: total${level}`,
+        "    entity: item",
+        "    aggregate:",
+        `      sum: ${target}`,
+        "    type: number",
+      ].join("\n");
+    }),
+    "permissions: []",
+    "minIdentity:",
+    "  mode: anonymous",
+    "",
+  ].join("\n");
+
+const ITEM_CHAIN_3_APP = await normalized(ITEM_CHAIN_SOURCE(3));
+const ITEM_CHAIN_4_APP = await normalized(ITEM_CHAIN_SOURCE(4));
+
+const itemChainRows = (count: number): readonly { readonly id: string; readonly data: Record<string, unknown> }[] =>
+  Array.from({ length: count }, (_, index) => ({
+    id: `i${index + 1}`,
+    data: { price: 1, qty: 1 },
+  }));
+
+const itemExpressionComputed = (name: string, expression: string): Computed => ({
+  name,
+  entity: "item",
+  expression,
+  type: "number",
+});
+
+describe("同じ（entity・レコード・計算）の値は 1 度だけ解く（Issue #1073）", () => {
+  it("3 段の集計を保存済み 200 行で評価できる", () => {
+    const evaluation = evaluateRecord({
+      app: ITEM_CHAIN_3_APP,
+      entity: "item",
+      record: { price: 0, qty: 0 },
+      clock: scoringClock,
+      recordId: "out",
+      sources: { item: itemChainRows(200) },
+    });
+    expect(evaluation.computed).toEqual({
+      sub: 0,
+      total1: 200,
+      total2: 40000,
+      total3: 8000000,
+    });
+    expect(evaluation.validations).toEqual([]);
+  });
+
+  it("4 段の集計を保存済み 200 行で評価できる", () => {
+    let fieldReads = 0;
+    // 使い回しを外す変異でも、この同期の計算が固まらないように読み出しの上限を置く
+    const rows = Array.from({ length: 200 }, (_, index) => {
+      const data: Record<string, unknown> = {};
+      for (const field of ["price", "qty"] as const) {
+        Object.defineProperty(data, field, {
+          enumerable: true,
+          get: () => {
+            fieldReads += 1;
+            if (fieldReads > 5000) {
+              throw new Error("集計の使い回しが外れた（項目の読み出しが上限を超えた）");
+            }
+            return 1;
+          },
+        });
+      }
+      return { id: `i${index + 1}`, data };
+    });
+    const evaluation = evaluateRecord({
+      app: ITEM_CHAIN_4_APP,
+      entity: "item",
+      record: { price: 0, qty: 0 },
+      clock: scoringClock,
+      recordId: "out",
+      sources: { item: rows },
+    });
+    expect(evaluation.computed).toEqual({
+      sub: 0,
+      total1: 200,
+      total2: 40000,
+      total3: 8000000,
+      total4: 1600000000,
+    });
+    expect(evaluation.validations).toEqual([]);
+  });
+
+  it("同じ（entity・レコード・計算）の値は 1 回だけ解く（読んだ回数で確かめる）", () => {
+    let priceReads = 0;
+    const data: Record<string, unknown> = { qty: 1 };
+    Object.defineProperty(data, "price", {
+      enumerable: true,
+      get: () => {
+        priceReads += 1;
+        return 1;
+      },
+    });
+    const rows = [{ id: "i1", data }, ...itemChainRows(3).slice(1)];
+    const evaluation = evaluateRecord({
+      app: ITEM_CHAIN_4_APP,
+      entity: "item",
+      record: { price: 0, qty: 0 },
+      clock: scoringClock,
+      recordId: "out",
+      sources: { item: rows },
+    });
+    expect(evaluation.computed["total4"]).toBe(81);
+    // `sub`（price * qty）が i1 について解かれるのは 1 回だけである
+    expect(priceReads).toBe(1);
+  });
+
+  it("使い回しは評価をまたいで持ち越さない", () => {
+    const evaluateWithPrice = (price: number): Evaluation =>
+      evaluateRecord({
+        app: ITEM_TOTAL_APP,
+        entity: "item",
+        record: { price: 0, qty: 0, unused: 0 },
+        clock: scoringClock,
+        recordId: "out",
+        sources: { item: [{ id: "i1", data: { price, qty: 1, unused: 0 } }] },
+      });
+    expect(evaluateWithPrice(2).computed["total"]).toBe(2);
+    expect(evaluateWithPrice(5).computed["total"]).toBe(5);
+  });
+
+  it("集計を含む循環を手で作った成果物で渡されても止まらず、循環の外の値は変わらない", () => {
+    const cyclicApp: NormalizedAppSpec = {
+      schemaVersion: APPSPEC_SCHEMA_VERSION,
+      sourceSha256: "0".repeat(64),
+      spec: {
+        entities: [
+          {
+            name: "item",
+            fields: { amount: "number", weight: "number" },
+          },
+        ],
+        views: [],
+        actions: [],
+        validations: [],
+        computed: [
+          {
+            name: "a",
+            entity: "item",
+            aggregate: { kind: "sum", entity: "item", name: "b", where: {} },
+            type: "number",
+          },
+          itemExpressionComputed("b", "a + 1"),
+          {
+            name: "c",
+            entity: "item",
+            aggregate: { kind: "sum", entity: "item", name: "amount", where: {} },
+            type: "number",
+          },
+          itemExpressionComputed("d", "c * 2"),
+          itemExpressionComputed("e", "b + 5"),
+        ],
+        permissions: [],
+        minIdentity: { mode: "anonymous" },
+      },
+    };
+    const evaluation = evaluateRecord({
+      app: cyclicApp,
+      entity: "item",
+      record: { amount: 5, weight: 7 },
+      clock: scoringClock,
+      recordId: "out",
+      sources: {
+        item: [
+          { id: "i1", data: { amount: 1, weight: 10 } },
+          { id: "i2", data: { amount: 2, weight: 20 } },
+        ],
+      },
+    });
+    expect(evaluation).toEqual({
+      computed: { a: null, b: null, c: 3, d: 6, e: null },
+      validations: [],
+    });
+  });
+
+  it("集計を含む循環の最小の例でも、求まる値は変更前と同じ", () => {
+    const cyclicApp: NormalizedAppSpec = {
+      schemaVersion: APPSPEC_SCHEMA_VERSION,
+      sourceSha256: "0".repeat(64),
+      spec: {
+        entities: [
+          {
+            name: "item",
+            fields: { l: { type: "list", of: "item" } },
+          },
+        ],
+        views: [],
+        actions: [],
+        validations: [],
+        computed: [
+          {
+            name: "a",
+            entity: "item",
+            aggregate: {
+              kind: "sum",
+              entity: "item",
+              name: "c",
+              where: { l: { op: "contains" } },
+            },
+            type: "number",
+          },
+          itemExpressionComputed("b", "1 + a"),
+          {
+            name: "c",
+            entity: "item",
+            aggregate: { kind: "avg", entity: "item", name: "b", where: {} },
+            type: "number",
+          },
+        ],
+        permissions: [],
+        minIdentity: { mode: "anonymous" },
+      },
+    };
+    const evaluation = evaluateRecord({
+      app: cyclicApp,
+      entity: "item",
+      record: { l: ["i1"] },
+      clock: scoringClock,
+      recordId: "i1",
+      sources: {
+        item: [
+          { id: "i1", data: { l: ["i1"] } },
+          { id: "i2", data: { l: [] } },
+        ],
+      },
+    });
+    expect(evaluation).toEqual({
+      computed: { a: 1, b: 2, c: 1 },
+      validations: [],
+    });
+  });
+});

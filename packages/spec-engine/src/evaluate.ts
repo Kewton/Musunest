@@ -99,6 +99,7 @@ export interface EvaluationRequest {
    * 集計の元になる、**同じインスタンス**のレコード（entity の名前 → そのレコードの並び。M1.2）。
    * 集計を使わない宣言では渡さなくてよい。**「キーが無い」と「空の並び」は別の意味である**——
    * 前者は集計を `null`（読めていない）、後者は 0（読めたが 0 件）にする。
+   * **同じ ID の行は、評価する `record` と同じ中身である前提である**（控えは ID と計算の名前で引く）。
    */
   readonly sources?: SourceRecords;
 }
@@ -307,10 +308,17 @@ const forEntity = <T extends { readonly entity: string }>(
 
 /**
  * 評価の途中で共有するもの。集計は entity をまたぐので、**同じ（entity・レコード・計算）を解き続けない**
- * ための目印を、再帰のすべてで共有する（循環を null にする。検査が断るが、手で作った成果物でも止まらない）。
+ * ための目印と、解いた値を、再帰のすべてで共有する（Issue #1073）。
+ * **1 回の評価の中でだけ持ち、評価をまたいで持ち越さない**（`evaluateRecord` ごとに作る）。
+ * 循環を null にする動きは変えない——循環に当たった計算の値は使い回さず、その都度同じように止める。
  */
 interface EvaluationState {
+  /** いま解いている最中の（entity・レコード・計算）の目印。循環を null にして止める */
   readonly visiting: Set<string>;
+  /** 解き終えた（entity・レコード・計算）の値。循環に当たっていないものだけを入れる */
+  readonly computed: Map<string, ComputedValue>;
+  /** 循環の目印に当たった回数。計算の前後で変わっていれば、その値は循環の途中で出たものとして使い回さない */
+  cycleHits: number;
 }
 
 /**
@@ -402,6 +410,9 @@ function prepareRecord(request: EvaluationRequest, state: EvaluationState): Prep
   ).filter((entry) => entry.type !== "boolean");
 
   const values = new Map<string, ComputedValue>();
+  // 循環に当たった計算の名前。この名前を values から読むときも cycleHits を増やし、
+  // その値を使った外側の計算が評価全体の控え（state.computed）に入らないようにする
+  const cycleValues = new Set<string>();
   const declaredByName = new Map(declared.map((entry) => [entry.name, entry]));
 
   const scope: EvaluationScope = {
@@ -417,13 +428,25 @@ function prepareRecord(request: EvaluationRequest, state: EvaluationState): Prep
   /** 計算を依存の順に求める。宣言の並びに依らない（決定 1） */
   function resolveComputed(name: string): ComputedValue {
     const known = values.get(name);
-    if (known !== undefined) return known;
+    if (known !== undefined) {
+      if (cycleValues.has(name)) state.cycleHits += 1;
+      return known;
+    }
     const entry = declaredByName.get(name);
     if (entry === undefined) return null;
     // 目印は「entity・レコード・計算」の 3 つ組である（集計をまたぐ循環も止める）
     const key = `${entityName}\u0000${request.recordId ?? ""}\u0000${name}`;
-    if (state.visiting.has(key)) return null;
+    const shared = state.computed.get(key);
+    if (shared !== undefined) {
+      values.set(name, shared);
+      return shared;
+    }
+    if (state.visiting.has(key)) {
+      state.cycleHits += 1;
+      return null;
+    }
     state.visiting.add(key);
+    const cycleHitsBefore = state.cycleHits;
     const value = isComputedExpression(entry)
       ? computedValueOf(entry, scope)
       : isComputedAggregate(entry)
@@ -431,6 +454,12 @@ function prepareRecord(request: EvaluationRequest, state: EvaluationState): Prep
         : null;
     state.visiting.delete(key);
     values.set(name, value);
+    // 循環の途中で出た値は、ほかの計算へ使い回さない（同じ宣言でも、その時々の目印で値が変わりうる）
+    if (state.cycleHits === cycleHitsBefore) {
+      state.computed.set(key, value);
+    } else {
+      cycleValues.add(name);
+    }
     return value;
   }
 
@@ -462,7 +491,11 @@ function evaluateEntity(request: EvaluationRequest, state: EvaluationState): Eva
  * 宣言に無い entity は、計算も検査も無いものとして空を返す（呼ぶ側が先に entity の実在を見る）。
  */
 export function evaluateRecord(request: EvaluationRequest): Evaluation {
-  return evaluateEntity(request, { visiting: new Set<string>() });
+  return evaluateEntity(request, {
+    visiting: new Set<string>(),
+    computed: new Map<string, ComputedValue>(),
+    cycleHits: 0,
+  });
 }
 
 // ── アプリ全体の集計（`scope: app`。M1.4。Issue #177） ──────────────────
@@ -480,11 +513,6 @@ export interface ScopeEvaluationRequest {
   readonly sources: SourceRecords;
 }
 
-/** アプリ全体の計算を解くときの、循環を止めるための目印（名前は宣言の中で一意である） */
-interface ScopeState {
-  readonly visiting: Set<string>;
-}
-
 /**
  * アプリ全体の集計の値を求める。**`this`（出力先のレコードの ID）を持つ条件は書けない**——出力先の
  * レコードが無く、比べる相手が居ないからである。持っていれば（手で作った成果物でも）`null` にして、
@@ -495,7 +523,7 @@ interface ScopeState {
 function appAggregateValueOf(
   aggregate: Aggregate,
   request: ScopeEvaluationRequest,
-  state: ScopeState,
+  state: EvaluationState,
 ): ComputedValue {
   const { app, sources } = request;
   // 「まだ読んでいない」（キーが無い）は 0 ではなく null にする。読めて 0 件（空の並び）だけが 0 である
@@ -526,7 +554,7 @@ function appAggregateValueOf(
  */
 function evaluateScopeValues(
   request: ScopeEvaluationRequest,
-  state: ScopeState,
+  state: EvaluationState,
 ): Readonly<Record<string, ComputedValue>> {
   const declared: readonly AppComputed[] = request.app.spec.computed.filter(isAppComputed);
   const byName = new Map(declared.map((entry) => [entry.name, entry]));
@@ -564,7 +592,11 @@ function evaluateScopeValues(
  * **これは行ごとの値ではなく、アプリ全体で 1 つだけの値である**——レコードの数に関わらず 1 つ返る。
  */
 export function evaluateScope(request: ScopeEvaluationRequest): Readonly<Record<string, ComputedValue>> {
-  return evaluateScopeValues(request, { visiting: new Set<string>() });
+  return evaluateScopeValues(request, {
+    visiting: new Set<string>(),
+    computed: new Map<string, ComputedValue>(),
+    cycleHits: 0,
+  });
 }
 
 /** 値を計算の値（数か `null`）にする。有限の数でなければ `null`（0 に読み替えない） */
@@ -594,6 +626,10 @@ export function allowsAction(request: EvaluationRequest, when: string): boolean 
  * 宣言に無い entity は `false`（呼ぶ側が先に entity の実在を見る。成功に読み替えない）。
  */
 export function holdsExpression(request: EvaluationRequest, expression: string): boolean {
-  const prepared = prepareRecord(request, { visiting: new Set<string>() });
+  const prepared = prepareRecord(request, {
+    visiting: new Set<string>(),
+    computed: new Map<string, ComputedValue>(),
+    cycleHits: 0,
+  });
   return prepared === null ? false : holds(expression, prepared.scope);
 }
