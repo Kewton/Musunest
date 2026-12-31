@@ -333,6 +333,55 @@ export function checkJudgmentsShape(
 }
 
 /**
+ * 1 回目の応答から、対象の要件ごとに「ちょうど 1 件で正しい」判定だけを取り出す（Issue #1086）。
+ * 形のやり直しの 2 回目が判定を省いたときに、対象の要件ごとに 1 回目の正しい判定で補うため。
+ * 対象 ID ごとに、raw の項目をペイロードを見る前に数え、重なっていればその要件は正しいに数えない
+ * （ほかの要件には影響させない）。対象の外の項目・要件 ID を持たない項目も、どの要件の件数にも数えない。
+ * 1 件の判定は `checkJudgmentsShapeSourced` と同じ基準（受理は kind・quote が null、拒否は有限の種類と
+ * 見つかる引用）だけを通し、誤った引用の拒否を受理へ書き換えたりはしない。共有の形の検査の値は変えない。
+ */
+export function validFirstJudgmentsOf(
+  output: unknown,
+  targets: readonly string[],
+  kinds: readonly string[],
+  sources: readonly string[],
+): ReadonlyMap<string, SemanticJudgment> {
+  const valid = new Map<string, SemanticJudgment>();
+  if (!isRecord(output)) return valid;
+  const raw = output["judgments"];
+  if (!Array.isArray(raw)) return valid;
+  const targetSet = new Set(targets);
+  const counts = new Map<string, number>();
+  const firstOf = new Map<string, Record<string, unknown>>();
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const requirementId = item["requirementId"];
+    if (typeof requirementId !== "string" || !targetSet.has(requirementId)) continue;
+    const count = (counts.get(requirementId) ?? 0) + 1;
+    counts.set(requirementId, count);
+    if (count === 1) firstOf.set(requirementId, item);
+  }
+  for (const requirementId of targets) {
+    if ((counts.get(requirementId) ?? 0) !== 1) continue;
+    const item = firstOf.get(requirementId);
+    if (item === undefined) continue;
+    const verdict = item["verdict"];
+    const kind = item["kind"];
+    const quote = item["quote"];
+    if (verdict === "accept") {
+      if (kind === null && quote === null) valid.set(requirementId, { requirementId, verdict: "accept" });
+      continue;
+    }
+    if (verdict !== "reject") continue;
+    if (typeof kind !== "string" || !kinds.includes(kind)) continue;
+    if (typeof quote !== "string" || quote.trim() === "") continue;
+    if (!sources.some((source) => source.includes(quote))) continue;
+    valid.set(requirementId, { requirementId, verdict: "reject", kind, quote });
+  }
+  return valid;
+}
+
+/**
  * 旗 `v12.ids` の C3 の形のやり直しの予算（Issue #735。2026-10-24 所有者の決定）。2 回の点検（round）を通じて段全体で `limit` 回まで、
  * 同じ round の 1 つの束につき 1 回まで（後者は共通の窓口の試行 2 回で効く）。`limit` は要件の一覧の数を束の大きさで割った束の数
  * （k）で、C3 の論理の最大は初回 k ＋ 再点検 k ＋ 形 k の 3k になる。`used` は使った順に、どの round のどの束（0 から）が使ったか
@@ -394,11 +443,15 @@ interface C3AttemptObservation {
   readonly missing: readonly string[];
   readonly response_sha256: string | null;
   readonly observed: boolean;
+  /** 2 回目の欠落を 1 回目の応答から補った要件 ID（対象の順。補った試行だけ持つ。Issue #1086） */
+  readonly filled?: readonly string[];
 }
 
 /**
  * C3 の束の試行の観測を、診断の記録にする（Issue #898）。回復・受理・失敗・未開始を区別し、拒否された試行を
  * 回復後にも残す。応答を観測していない試行は `response_sha256` を null・`observed` を偽にし、欠落を捏造しない。
+ * 1 回目から補った要件 ID は、補った試行だけ `filled_from_first` に載せる（Issue #1086。補わない記録は
+ * 変更前と同じキーのままにして、直列化を変えない）。
  */
 function c3DiagnosticsOf(
   round: number,
@@ -425,6 +478,9 @@ function c3DiagnosticsOf(
           ? "accepted"
           : "recovered"
         : "failed",
+    ...(observation.filled === undefined || observation.filled.length === 0
+      ? {}
+      : { filled_from_first: [...observation.filled] }),
   }));
 }
 
@@ -649,19 +705,66 @@ export async function runSemanticCheck(input: SemanticCheckInput): Promise<Stage
     const bundleTargets = bundles[bundle] ?? [];
     let attempt = 0;
     let refused: readonly Problem[] | undefined;
+    // 1 回目の応答（形で落ちたときの要件ごとの正しい判定を、2 回目の欠落に補う材料にする。Issue #1086）
+    let firstOutput: unknown;
     // 形の試行の観測（診断にだけ使う。要求・試行・予算・失敗の選択には使わない。Issue #898）
     const observations: C3AttemptObservation[] = [];
     const check = (output: unknown): ShapeCheck<readonly SemanticJudgment[]> => {
       attempt += 1;
+      if (attempt === 1) firstOutput = output;
       const checked = checkJudgmentsShapeSourced(output, bundleTargets, SEMANTIC_REJECTION_KINDS, sources);
+      const sha = responseSha256(output);
+      // 決めたこと（Issue #1086）：2 回目に無い判定は、1 回目が要件ごとに 1 件で正しいときだけ使う。
+      // 2 回目に形の誤り（欠落以外の問題）・対象外・重なりがあれば、欠落も含めて今のまま全体を落とす。
+      // 1 回目の重なり・誤った引用は正しいに数えない。要求・回数・予算は変えず、ここは検査の合成だけ。
+      if (
+        attempt > 1 &&
+        !checked.ok &&
+        checked.classifications.every((classification) => classification === "missing-judgment")
+      ) {
+        const first = validFirstJudgmentsOf(firstOutput, bundleTargets, SEMANTIC_REJECTION_KINDS, sources);
+        const second = validFirstJudgmentsOf(output, bundleTargets, SEMANTIC_REJECTION_KINDS, sources);
+        const composed: SemanticJudgment[] = [];
+        const filled: string[] = [];
+        for (const requirementId of bundleTargets) {
+          const fromSecond = second.get(requirementId);
+          if (fromSecond !== undefined) {
+            composed.push(fromSecond);
+            continue;
+          }
+          const fromFirst = first.get(requirementId);
+          if (fromFirst === undefined) continue;
+          composed.push(fromFirst);
+          filled.push(requirementId);
+        }
+        if (composed.length === bundleTargets.length) {
+          observations.push({
+            attempt,
+            problems: checked.classifications,
+            missing: checked.missing,
+            response_sha256: sha,
+            observed: true,
+            filled,
+          });
+          return { ok: true, value: composed };
+        }
+        observations.push({
+          attempt,
+          problems: checked.classifications,
+          missing: checked.missing,
+          response_sha256: sha,
+          observed: true,
+        });
+        return checked;
+      }
       observations.push(
         checked.ok
-          ? { attempt, problems: [], missing: [], response_sha256: responseSha256(output), observed: true }
+          ? { attempt, problems: [], missing: [], response_sha256: sha, observed: true }
           : {
               attempt,
               problems: checked.classifications,
               missing: checked.missing,
-              response_sha256: responseSha256(output),
+              response_sha256: sha,
               observed: true,
             },
       );

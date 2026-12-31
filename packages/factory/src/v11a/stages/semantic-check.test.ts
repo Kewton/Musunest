@@ -52,7 +52,7 @@ import type { JudgeAdviceMarkEntry } from "./judge-advice.js";
 import { PROPERTY_LEDGER, PROPERTY_LEDGER_VIEW, type LedgerView, type UpstreamLedgerView } from "../../v12/ledger.js";
 import { STRUCTURAL_ASSERTIONS } from "../../fixed-test.js";
 import { STRUCTURAL_MEANINGS, structuralReadingText, type StructuralMeaningTable } from "../../v12/structural-meanings.js";
-import { buildStopDiagnosticsFile, type C3StopDiagnostic, type StopDiagnostic } from "../../v12/stop-diagnostics.js";
+import { buildStopDiagnosticsFile, serializeStopDiagnostics, type C3StopDiagnostic, type StopDiagnostic } from "../../v12/stop-diagnostics.js";
 import {
   SEMANTIC_CHECK_LEDGER_RULE_ID,
   SEMANTIC_CHECK_RECHECK_RULE_DEFINITION,
@@ -2293,5 +2293,559 @@ describe("C3 の形の拒否の診断：束・巡・試行・対象・欠落・S
     expect(reversedSink.records.map((record) => (record.kind === "c3" ? record.bundle_index : -1))).toEqual([0, 0, 1, 2]);
     const first = missingIn(reversedSink.records, 0);
     expect(first[0]?.problems).toEqual(["unknown-target", "duplicate-judgment"]);
+  });
+});
+
+const c3RetryListOf = (count: number): RequirementList => ({
+  requirements: Array.from({ length: count }, (_, index) => {
+    const id = `R${String(index + 1)}`;
+    const text = `${id} の項目を一覧で見られる。`;
+    return { id, text, quote: text, position: { start: 0, end: text.length } };
+  }),
+  decisions: [],
+  unresolved: [],
+});
+const c3RetryTableOf = (list: RequirementList): NameTable => {
+  const base = fixtureTable();
+  const owner = base.ownership.find((entry) => entry.requirementId === "R1");
+  const verification = base.verification.find((entry) => entry.requirementId === "R1");
+  const classification = base.classification.find((entry) => entry.requirementId === "R1");
+  if (owner === undefined || verification === undefined || classification === undefined) {
+    throw new Error("前提が壊れた：題材の表に R1 が無い");
+  }
+  const ids = list.requirements.map((requirement) => requirement.id);
+  return {
+    ...base,
+    ownership: ids.map((requirementId) => ({ ...owner, requirementId })),
+    verification: ids.map((requirementId) => ({ ...verification, requirementId })),
+    classification: ids.map((requirementId) => ({ ...classification, requirementId })),
+  };
+};
+const c3RetryAcceptJudgment = (requirementId: string) => ({ requirementId, verdict: "accept" as const });
+const c3RetryRejectOf = (
+  requirementId: string,
+  textOf: (id: string) => string,
+  kind = "missing-target",
+  quote?: string,
+) => ({ requirementId, verdict: "reject", kind, quote: quote ?? textOf(requirementId) });
+const c3RetryStopSink = () => {
+  const records: StopDiagnostic[] = [];
+  return { records, onStopDiagnostic: (record: StopDiagnostic) => records.push(record) };
+};
+const c3RecordsOf = (records: readonly StopDiagnostic[]): readonly C3StopDiagnostic[] =>
+  records.filter((record): record is C3StopDiagnostic => record.kind === "c3");
+const c3SavedRecords = (records: readonly StopDiagnostic[]): readonly StopDiagnostic[] => {
+  const [file] = buildStopDiagnosticsFile(records);
+  if (file === undefined) return [];
+  return (JSON.parse(file.text) as { readonly records: readonly StopDiagnostic[] }).records;
+};
+const expectSameKeySet = (record: object, keys: readonly string[]): void => {
+  const actual = Object.keys(record);
+  expect(actual).toHaveLength(keys.length);
+  expect(actual.every((key) => keys.includes(key))).toBe(true);
+};
+
+// ── C3 の形のやり直しで、1 回目の正しい判定を 2 回目の欠落に補う（Issue #1086）────────────────
+//
+// 固定したいこと：
+//   1. 表の 4 行（2 回目優先・2 回目の形の誤りは落とす・2 回目に無ければ 1 回目の正しい判定・
+//      1 回目も誤りか無ければ落とす）と、3 つの決まり（2 回目の対象外・重なり・読めない形／1 回目の重なり／
+//      誤った引用の拒否を受理に変えない）
+//   2. 2 回目の要求は変更前とバイト列で同じ、呼び出し回数と予算の記録も同じ
+//   3. 補った要件 ID は補った走りの診断だけに出し、補わなかった記録は変更前と同じ直列化
+describe("旗 ids on：C3 の形のやり直しは、2 回目が省いた判定を 1 回目の正しい判定で補う（Issue #1086）", () => {
+  const RETRY_LIST = c3RetryListOf(5);
+  const RETRY_PLAN = planOf(RETRY_LIST);
+  const RETRY_TABLE = c3RetryTableOf(RETRY_LIST);
+  const IDS = RETRY_LIST.requirements.map((requirement) => requirement.id);
+  const textOf = (id: string): string => RETRY_LIST.requirements.find((requirement) => requirement.id === id)?.text ?? "";
+  const rejectOf = (requirementId: string, kind = "missing-target", quote?: string) =>
+    c3RetryRejectOf(requirementId, textOf, kind, quote);
+  const BAD_QUOTE = "どこにも無い文";
+  const inputOf = (gateway: SemanticCheckInput["gateway"], extra: Partial<SemanticCheckInput> = {}): SemanticCheckInput => ({
+    plan: RETRY_PLAN,
+    list: RETRY_LIST,
+    table: RETRY_TABLE,
+    documents: FIXTURE_DOCUMENTS,
+    gateway,
+    ids: true,
+    bundleConcurrency: 1,
+    ...extra,
+  });
+  const OLD_C3_KEYS = [
+    "kind",
+    "round",
+    "bundle_index",
+    "attempt",
+    "targets",
+    "missing",
+    "problems",
+    "response_sha256",
+    "observed",
+    "status",
+  ];
+  async function runOutputs(outputs: readonly unknown[], extra: Partial<SemanticCheckInput> = {}) {
+    const recording = createCheckedRecordingClient(outputs.map(structured));
+    const gateway = makeGateway(recording.client);
+    const outcome = await runSemanticCheck(inputOf(gateway, extra));
+    return { outcome, requests: recording.structured, gateway };
+  }
+
+  it("完了条件・表 3 行目：引用の落ち 1 件の 1 回目と、その 1 件だけを正しく返す 2 回目から束が通り、ほかの要件は 1 回目の受理・拒否のまま残る", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        rejectOf("R2", "missing-target", BAD_QUOTE),
+        rejectOf("R3", "weak-verification"),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const second = { judgments: [rejectOf("R2")] };
+    const shapeRetries = semanticShapeRetryBudgetOf(LIST);
+    const { outcome, requests, gateway } = await runOutputs([first, second], { shapeRetries });
+    expect(requests).toHaveLength(2);
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.judgments).toEqual([
+      c3RetryAcceptJudgment("R1"),
+      rejectOf("R2"),
+      rejectOf("R3", "weak-verification"),
+      c3RetryAcceptJudgment("R4"),
+      c3RetryAcceptJudgment("R5"),
+    ]);
+    // 2 回目の要求は変更前（2555152）の同じ 1 回目・同じ問題から組んだバイト列と同じ
+    expect(await sha256Hex(JSON.stringify(requests[1]))).toBe("378dbbbddc364affa8b36bb157f8e011fe7c5a80d3e4d7d07cb1d4887dc83e9e");
+    expect(gateway.counts.retries).toEqual({ communication: 0, shape: 1, content: 0 });
+    expect(gateway.counts.attempts).toMatchObject({ started: 2, responded: 2 });
+    expect(shapeRetries).toEqual({ limit: 1, used: [{ round: 1, bundle: 0 }] });
+  });
+
+  it("表 1 行目：2 回目にあり正しい判定は、1 回目と結論が違っても 2 回目を使う", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        rejectOf("R2", "unnecessary-ownership"),
+        rejectOf("R3", "weak-verification", BAD_QUOTE),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const second = {
+      judgments: [accept("R1"), accept("R2"), rejectOf("R3", "weak-verification")],
+    };
+    const { outcome } = await runOutputs([first, second]);
+    if (!outcome.ok) throw new Error("通るはず");
+    expect(outcome.value.judgments).toEqual([
+      c3RetryAcceptJudgment("R1"),
+      c3RetryAcceptJudgment("R2"),
+      rejectOf("R3", "weak-verification"),
+      c3RetryAcceptJudgment("R4"),
+      c3RetryAcceptJudgment("R5"),
+    ]);
+  });
+
+  it("表 2 行目：2 回目にあり形が誤りの判定は今のまま落とし、1 回目で補わない", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        accept("R2"),
+        rejectOf("R3", "weak-verification", BAD_QUOTE),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const second = {
+      judgments: [
+        accept("R1"),
+        rejectOf("R2", "missing-target", BAD_QUOTE),
+        rejectOf("R3", "weak-verification"),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const { outcome } = await runOutputs([first, second]);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure).toEqual({
+      kind: "malformed",
+      attempts: 2,
+      problems: [{ field: "judgments[1].quote", message: "引用が確定した仕様にも要件の文にも無い" }],
+    });
+  });
+
+  it("表 4 行目（1 回目も無い）：2 回目に無く 1 回目にも無ければ今のまま落とす", async () => {
+    const missing = {
+      judgments: [accept("R1"), rejectOf("R3", "weak-verification"), accept("R4"), accept("R5")],
+    };
+    const { outcome } = await runOutputs([missing, missing]);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure).toEqual({
+      kind: "malformed",
+      attempts: 2,
+      problems: [{ field: "requirements[1]", message: "判定が無い要件がある" }],
+    });
+  });
+
+  it("表 4 行目（1 回目も誤り）・決まり「誤った引用の拒否を、受理に変えて通すことはしない」：2 回目に無く 1 回目も引用が誤りなら補わず落とす", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        rejectOf("R2", "missing-target", BAD_QUOTE),
+        rejectOf("R3", "weak-verification"),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const second = {
+      judgments: [accept("R1"), rejectOf("R3", "weak-verification"), accept("R4"), accept("R5")],
+    };
+    const { outcome } = await runOutputs([first, second]);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure).toEqual({
+      kind: "malformed",
+      attempts: 2,
+      problems: [{ field: "requirements[1]", message: "判定が無い要件がある" }],
+    });
+  });
+
+  it("決まり「1 回目で同じ要件の判定が重なっていたら、その要件は正しいに数えない」：重なった要件は 1 回目から補わない", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        accept("R2"),
+        rejectOf("R2", "weak-verification"),
+        rejectOf("R3", "weak-verification"),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const second = { judgments: [accept("R1")] };
+    const { outcome } = await runOutputs([first, second]);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    expect(outcome.failure.kind === "malformed" ? outcome.failure.problems : []).toContainEqual({
+      field: "requirements[1]",
+      message: "判定が無い要件がある",
+    });
+  });
+
+  it("決まり「1 回目で重なっていても、2 回目に正しい判定があればそれを採り、ほかの要件は 1 回目から補う」", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        accept("R2"),
+        rejectOf("R2", "weak-verification"),
+        rejectOf("R3", "weak-verification"),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const second = { judgments: [accept("R1"), accept("R2")] };
+    const { outcome } = await runOutputs([first, second]);
+    if (!outcome.ok) throw new Error("通るはず");
+    expect(outcome.value.judgments).toEqual([
+      c3RetryAcceptJudgment("R1"),
+      c3RetryAcceptJudgment("R2"),
+      rejectOf("R3", "weak-verification"),
+      c3RetryAcceptJudgment("R4"),
+      c3RetryAcceptJudgment("R5"),
+    ]);
+  });
+
+  it("決まり「2 回目の応答に対象の外の要件があれば今のまま落とす」：1 回目で補わない", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        rejectOf("R2", "missing-target", BAD_QUOTE),
+        accept("R3"),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const second = { judgments: [accept("R1"), rejectOf("R2"), accept("R99")] };
+    const { outcome } = await runOutputs([first, second]);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind === "malformed" ? outcome.failure.problems : []).toEqual([
+      { field: "judgments[2].requirementId", message: "要件 ID が点検の対象に無い" },
+      { field: "requirements[2]", message: "判定が無い要件がある" },
+      { field: "requirements[3]", message: "判定が無い要件がある" },
+      { field: "requirements[4]", message: "判定が無い要件がある" },
+    ]);
+  });
+
+  it("決まり「2 回目の応答に同じ要件の重なりがあれば今のまま落とす」：1 回目で補わない", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        rejectOf("R2", "missing-target", BAD_QUOTE),
+        accept("R3"),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const second = { judgments: [accept("R1"), rejectOf("R2"), accept("R2"), accept("R3")] };
+    const { outcome } = await runOutputs([first, second]);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind === "malformed" ? outcome.failure.problems : []).toEqual([
+      { field: "judgments[2].requirementId", message: "同じ要件の判定が重なっている" },
+      { field: "requirements[3]", message: "判定が無い要件がある" },
+      { field: "requirements[4]", message: "判定が無い要件がある" },
+    ]);
+  });
+
+  it.each([
+    ["判定が並びでない応答", { judgments: "x" }, { field: "judgments", message: "判定は並び（array）であること" }],
+    ["応答が写像でない", "x", { field: "", message: "応答は写像（object）であること" }],
+  ] as const)(
+    "決まり「2 回目の応答が読めない形なら今のまま落とす」：%s（1 回目で補わない）",
+    async (_label, second, problem) => {
+      const first = {
+        judgments: [
+          accept("R1"),
+          rejectOf("R2", "missing-target", BAD_QUOTE),
+          accept("R3"),
+          accept("R4"),
+          accept("R5"),
+        ],
+      };
+      const { outcome } = await runOutputs([first, negative(second, "形の検査の読めない形の負例")]);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure).toEqual({ kind: "malformed", attempts: 2, problems: [problem] });
+    },
+  );
+
+  it("診断：1 回目から補った要件 ID が filled_from_first に載り、補った試行だけが欄を持つ", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        rejectOf("R2", "missing-target", BAD_QUOTE),
+        rejectOf("R3", "weak-verification"),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const second = { judgments: [rejectOf("R2")] };
+    const sink = c3RetryStopSink();
+    const { outcome } = await runOutputs([first, second], { onStopDiagnostic: sink.onStopDiagnostic });
+    expect(outcome.ok).toBe(true);
+    const saved = c3RecordsOf(c3SavedRecords(sink.records));
+    expect(saved).toHaveLength(2);
+    expect("filled_from_first" in (saved[0] ?? {})).toBe(false);
+    expect(saved[0]?.status).toBe("recovered");
+    expect(saved[0]?.missing).toEqual([]);
+    expect(saved[0]?.problems).toEqual(["bad-quote"]);
+    expect(saved[1]?.status).toBe("accepted");
+    expect(saved[1]?.missing).toEqual(["R1", "R3", "R4", "R5"]);
+    expect(saved[1]?.filled_from_first).toEqual(["R1", "R3", "R4", "R5"]);
+    expect(saved[1]?.problems).toEqual([
+      "missing-judgment",
+      "missing-judgment",
+      "missing-judgment",
+      "missing-judgment",
+    ]);
+    expectSameKeySet(saved[1] ?? {}, [...OLD_C3_KEYS, "filled_from_first"]);
+  });
+
+  it("診断：補わなかった走りの記録は新しい欄を出さず、変更前と同じ直列化になる", async () => {
+    const firstMissing = {
+      judgments: [accept("R1"), rejectOf("R3", "weak-verification"), accept("R4"), accept("R5")],
+    };
+    const secondFull = {
+      judgments: [accept("R1"), accept("R2"), rejectOf("R3", "weak-verification"), accept("R4"), accept("R5")],
+    };
+    const sink = c3RetryStopSink();
+    const { outcome } = await runOutputs([firstMissing, secondFull], { onStopDiagnostic: sink.onStopDiagnostic });
+    expect(outcome.ok).toBe(true);
+    const saved = c3SavedRecords(sink.records);
+    expect(saved).toHaveLength(2);
+    for (const record of saved) {
+      expectSameKeySet(record, OLD_C3_KEYS);
+      expect("filled_from_first" in record).toBe(false);
+    }
+    const expected: readonly StopDiagnostic[] = [
+      {
+        kind: "c3",
+        round: 1,
+        bundle_index: 0,
+        attempt: 1,
+        targets: IDS,
+        missing: ["R2"],
+        problems: ["missing-judgment"],
+        response_sha256: await sha256Hex(serializeJson(firstMissing)),
+        observed: true,
+        status: "recovered",
+      },
+      {
+        kind: "c3",
+        round: 1,
+        bundle_index: 0,
+        attempt: 2,
+        targets: IDS,
+        missing: [],
+        problems: [],
+        response_sha256: await sha256Hex(serializeJson(secondFull)),
+        observed: true,
+        status: "accepted",
+      },
+    ];
+    expect(serializeStopDiagnostics(saved)).toBe(serializeStopDiagnostics(expected));
+  });
+
+  it("予算が尽きて聞き直さない束は、補わず結果・要求・予算の記録と診断が変わらない", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        rejectOf("R2", "missing-target", BAD_QUOTE),
+        accept("R3"),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const shapeRetries = { limit: 0, used: [] as { readonly round: number; readonly bundle: number }[] };
+    const sink = c3RetryStopSink();
+    const { outcome, requests } = await runOutputs([first], {
+      shapeRetries,
+      onStopDiagnostic: sink.onStopDiagnostic,
+    });
+    expect(requests).toHaveLength(1);
+    expect(shapeRetries.used).toEqual([]);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure).toEqual({
+      kind: "malformed",
+      attempts: 1,
+      problems: [{ field: "judgments[1].quote", message: "引用が確定した仕様にも要件の文にも無い" }],
+    });
+    const records = c3SavedRecords(sink.records);
+    expect(records).toHaveLength(1);
+    const [only] = c3RecordsOf(records);
+    expect(only?.attempt).toBe(1);
+    expect(only?.status).toBe("failed");
+    expect(only?.observed).toBe(true);
+    expect(only?.missing).toEqual([]);
+    expect(only?.problems).toEqual(["bad-quote"]);
+    expect(only !== undefined && "filled_from_first" in only).toBe(false);
+    expectSameKeySet(only ?? {}, OLD_C3_KEYS);
+  });
+
+  it("通信の失敗で 2 回目の応答が無い束は、補わず結果・診断が変わらない", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        rejectOf("R2", "missing-target", BAD_QUOTE),
+        accept("R3"),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const requests: LlmStructuredRequest[] = [];
+    const client: LlmClient = {
+      async callStructured<T>(request: LlmStructuredRequest): Promise<LlmStructuredResponse<T>> {
+        requests.push(request);
+        if (requests.length === 1) return { output: first as T, usage: undefined };
+        throw Object.assign(new Error("no response"), { kind: "network" });
+      },
+      async callWithTools() {
+        throw new Error("道具の呼び出しは無い");
+      },
+    };
+    const shapeRetries = semanticShapeRetryBudgetOf(LIST);
+    const sink = c3RetryStopSink();
+    const outcome = await runSemanticCheck(
+      inputOf(makeGateway(client, { maxAttempts: 1 }), { shapeRetries, onStopDiagnostic: sink.onStopDiagnostic }),
+    );
+    expect(requests).toHaveLength(2);
+    expect(shapeRetries.used).toEqual([{ round: 1, bundle: 0 }]);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("network");
+    const records = c3SavedRecords(sink.records);
+    expect(records).toHaveLength(2);
+    const [firstRecord, secondRecord] = c3RecordsOf(records);
+    expect(firstRecord?.status).toBe("failed");
+    expect(firstRecord?.observed).toBe(true);
+    expect(firstRecord?.problems).toEqual(["bad-quote"]);
+    expect(secondRecord?.status).toBe("not-started");
+    expect(secondRecord?.observed).toBe(false);
+    expect(secondRecord?.response_sha256).toBeNull();
+    expect(secondRecord?.missing).toEqual([]);
+    for (const record of [firstRecord, secondRecord]) {
+      expect(record !== undefined && "filled_from_first" in record).toBe(false);
+      expectSameKeySet(record ?? {}, OLD_C3_KEYS);
+    }
+  });
+
+  it.each([
+    [
+      "拒否の種類が知らない値",
+      { requirementId: "R2", verdict: "reject", kind: "unknown-kind", quote: "R2 の項目を一覧で見られる。" },
+    ],
+    [
+      "受理に種類が付いている",
+      { requirementId: "R2", verdict: "accept", kind: "missing-target", quote: null },
+    ],
+    [
+      "受理に引用が付いている",
+      { requirementId: "R2", verdict: "accept", kind: null, quote: "R2 の項目を一覧で見られる。" },
+    ],
+    [
+      "引用が空白だけ",
+      { requirementId: "R2", verdict: "reject", kind: "missing-target", quote: "   " },
+    ],
+  ] as const)("2 回目が判定を省き、1 回目のその要件が誤り（%s）なら補わず落とす", async (_label, badJudgment) => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        badJudgment,
+        rejectOf("R3", "weak-verification"),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const second = {
+      judgments: [accept("R1"), rejectOf("R3", "weak-verification"), accept("R4"), accept("R5")],
+    };
+    const { outcome } = await runOutputs([
+      negative(first, "1 回目の誤った判定をスキーマ照合を通さず形の検査へ渡す負例"),
+      second,
+    ]);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure).toEqual({
+      kind: "malformed",
+      attempts: 2,
+      problems: [{ field: "requirements[1]", message: "判定が無い要件がある" }],
+    });
+  });
+
+  it("決まり「1 回目に対象の外の判定が 1 件あっても、ほかの要件は 1 回目から補われて束が通る」", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        accept("R2"),
+        rejectOf("R3", "weak-verification"),
+        accept("R4"),
+        accept("R5"),
+        accept("R9"),
+      ],
+    };
+    const second = { judgments: [accept("R2")] };
+    const { outcome } = await runOutputs([first, second]);
+    if (!outcome.ok) throw new Error("通るはず");
+    expect(outcome.value.judgments).toEqual([
+      c3RetryAcceptJudgment("R1"),
+      c3RetryAcceptJudgment("R2"),
+      rejectOf("R3", "weak-verification"),
+      c3RetryAcceptJudgment("R4"),
+      c3RetryAcceptJudgment("R5"),
+    ]);
+    expect(outcome.value.judgments.some((judgment) => judgment.requirementId === "R9")).toBe(false);
   });
 });
