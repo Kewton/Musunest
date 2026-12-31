@@ -1,5 +1,12 @@
 // C1 語彙の試験（Issue #593）。偽物の LLM（照合ありの記録）と固定の時計で回す。受入の題材の言葉は使わない。
 import { describe, expect, it } from "vitest";
+import { sha256Hex } from "@musunest/spec-engine";
+import {
+  VOCABULARY_FACTS,
+  VOCABULARY_FACT_COUNT_EMPTY_ZERO,
+  VOCABULARY_FACT_RANKING_LIMIT,
+  VOCABULARY_FACT_RANKING_ORDER,
+} from "@musunest/appspec-schema";
 import { ruleDefinitionDefects, type Problem } from "../../stages/prompt.js";
 import { expectNoAcceptanceMaterial, makeGateway } from "../../stages/__tests__/prompt.js";
 import {
@@ -20,9 +27,11 @@ import { ID_MESSAGES, VOCABULARY_BUNDLES, type ReferenceCounts, type VocabularyB
 import { PROPERTY_LEDGER_VIEW, type UpstreamLedgerView } from "../ledger.js";
 import {
   VOCABULARY_AGGREGATE_RULE,
+  VOCABULARY_DATA_NAMES,
   VOCABULARY_RULE_DEFINITIONS,
   VOCABULARY_SCHEMA_NAMES,
   assembleVocabularyBundle,
+  rankingOrderFactOf,
   runVocabularyBundle,
   vocabularyRuleDefinitionsOf,
   vocabularySchemaOf,
@@ -204,6 +213,145 @@ describe("C1' の負例：固定文で落ち、その束だけが形のやり直
     const outcome = await runVocabularyBundle({ bundle: "entities", plan: PLAN, list: LIST, documents: FIXTURE_DOCUMENTS, gateway: makeGateway(recording.client), rows: [] });
     expect(outcome.ok).toBe(false);
     if (!outcome.ok) expect(outcome.failure.kind).toBe("malformed");
+  });
+});
+
+// ── 語彙の事実（順位の並び。Issue #1089）────────────────────────────────
+
+/** データの塊（名前と本文）を要求の input から順に取り出す */
+function dataBlocksOf(input: string): readonly { readonly name: string; readonly text: string }[] {
+  return [...input.matchAll(/<data name="([^"]+)">\n([\s\S]*?)\n<\/data>/g)].map((match) => ({
+    name: match[1] ?? "",
+    text: match[2] ?? "",
+  }));
+}
+
+/** 要求の input から語彙の事実の塊 1 つを位置で外す（変更前の要求のバイト列に戻す） */
+function withoutVocabularyFactsBlock(input: string): string {
+  const opener = `\n<data name="${VOCABULARY_DATA_NAMES.facts}">`;
+  const start = input.indexOf(opener);
+  if (start < 0) throw new Error("前提が壊れた：語彙の事実の塊が無い");
+  expect(input.indexOf(opener, start + 1), "語彙の事実の塊は 1 つ").toBe(-1);
+  const close = "\n</data>";
+  const end = input.indexOf(close, start);
+  if (end < 0) throw new Error("前提が壊れた：語彙の事実の塊の終わりが無い");
+  return `${input.slice(0, start)}${input.slice(end + close.length)}`;
+}
+
+describe("C1 の語彙の事実（順位の並び。Issue #1089）", () => {
+  const RANKING_ORDER = VOCABULARY_FACTS.facts.find((fact) => fact.id === VOCABULARY_FACT_RANKING_ORDER);
+  const OTHER_FACTS = VOCABULARY_FACTS.facts.filter(
+    (fact) => fact.id === VOCABULARY_FACT_RANKING_LIMIT || fact.id === VOCABULARY_FACT_COUNT_EMPTY_ZERO,
+  );
+  /** 変更前 df15bd0 で採った要求の SHA-256（JSON.stringify した要求全体） */
+  const BEFORE_1089 = {
+    entities: "b2669359b9ecbde966ed55cb30b0ad14cc9d241cff87cf43fa4b58fa22819fd2",
+    fields: "59e47f07b5eaa04583b10db01efafbc23f2b8a34ecb57f04267dfe039d5de840",
+    behaviors: "2e09bdbe12e864768ddd76086c280c6560b6a4d575501ebfc9800e441d6c4891",
+  } as const;
+
+  it("束 3（behaviors）の要求にだけ塊「語彙の事実」がちょうど 1 つ載り、中身は VOCABULARY_FACTS の ranking-order の 1 件と同じ。ほかの 2 件は載らない", async () => {
+    expect(RANKING_ORDER).toBeDefined();
+    expect(OTHER_FACTS).toHaveLength(2);
+    let rows: readonly NameTableRow[] = [];
+    const byBundle = new Map<VocabularyBundle, string>();
+    for (const bundle of VOCABULARY_BUNDLES) {
+      const { outcome, recording } = await runBundle(bundle, [GOOD[bundle]], rows);
+      expect(outcome.ok, bundle).toBe(true);
+      if (!outcome.ok) return;
+      rows = outcome.rows;
+      byBundle.set(bundle, recording.structured[0]?.input ?? "");
+    }
+    const behaviorsInput = byBundle.get("behaviors") ?? "";
+    const blocks = dataBlocksOf(behaviorsInput);
+    const factBlocks = blocks.filter((block) => block.name === VOCABULARY_DATA_NAMES.facts);
+    expect(factBlocks).toHaveLength(1);
+    // 1 回だけ（開きタグの出現数も 1）
+    expect(behaviorsInput.split(`<data name="${VOCABULARY_DATA_NAMES.facts}">`).length - 1).toBe(1);
+    expect(JSON.parse(factBlocks[0]?.text ?? "null")).toEqual(RANKING_ORDER);
+    expect(JSON.parse(factBlocks[0]?.text ?? "null")).toMatchObject({ id: VOCABULARY_FACT_RANKING_ORDER, fact: RANKING_ORDER?.fact ?? "", scope: RANKING_ORDER?.scope ?? "" });
+    expect(blocks.map((block) => block.name)).toEqual([
+      VOCABULARY_DATA_NAMES.plan,
+      VOCABULARY_DATA_NAMES.list,
+      VOCABULARY_DATA_NAMES.entities,
+      VOCABULARY_DATA_NAMES.fields,
+      VOCABULARY_DATA_NAMES.facts,
+    ]);
+    for (const fact of OTHER_FACTS) {
+      expect(behaviorsInput.includes(fact.fact), fact.id).toBe(false);
+      expect(behaviorsInput.includes(fact.scope), fact.id).toBe(false);
+      expect(behaviorsInput.includes(fact.id), fact.id).toBe(false);
+    }
+    for (const bundle of ["entities", "fields"] as const) {
+      const input = byBundle.get(bundle) ?? "";
+      expect(input.includes(`<data name="${VOCABULARY_DATA_NAMES.facts}">`), bundle).toBe(false);
+      expect(input.includes(RANKING_ORDER?.fact ?? ""), bundle).toBe(false);
+      expect(input.includes(RANKING_ORDER?.scope ?? ""), bundle).toBe(false);
+    }
+  });
+
+  it("ほかの束（entities・fields）の要求と、塊を外した behaviors の要求は、変更前 df15bd0 とバイト列で同じ（固定の SHA-256）", async () => {
+    const entities = await runBundle("entities", [GOOD.entities], []);
+    expect(await sha256Hex(JSON.stringify(entities.recording.structured[0]))).toBe(BEFORE_1089.entities);
+    const fields = await runBundle("fields", [GOOD.fields]);
+    expect(await sha256Hex(JSON.stringify(fields.recording.structured[0]))).toBe(BEFORE_1089.fields);
+    const behaviors = await runBundle("behaviors", [GOOD.behaviors]);
+    const request = behaviors.recording.structured[0];
+    expect(request).toBeDefined();
+    if (request === undefined) return;
+    // 今の要求は塊の分だけ変わり、塊 1 つを外すと変更前の固定値に戻る
+    const current = await sha256Hex(JSON.stringify(request));
+    expect(current).not.toBe(BEFORE_1089.behaviors);
+    const stripped = { ...request, input: withoutVocabularyFactsBlock(request.input) };
+    expect(await sha256Hex(JSON.stringify(stripped))).toBe(BEFORE_1089.behaviors);
+  });
+
+  it("形のやり直しの要求にも塊がちょうど 1 つ載り、前回の応答と問題の後ろに前置きが保たれる", async () => {
+    const bad = withItem(GOOD.behaviors, "computations", 0, { entity: "E9" });
+    const twice = await runBundle("behaviors", [bad, GOOD.behaviors]);
+    expect(twice.recording.structured).toHaveLength(2);
+    const [first, second] = twice.recording.structured;
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+    if (first === undefined || second === undefined) return;
+    for (const [label, request] of [["初回", first], ["やり直し", second]] as const) {
+      const factBlocks = dataBlocksOf(request.input).filter((block) => block.name === VOCABULARY_DATA_NAMES.facts);
+      expect(factBlocks, label).toHaveLength(1);
+      expect(JSON.parse(factBlocks[0]?.text ?? "null"), label).toEqual(RANKING_ORDER);
+    }
+    expect(second.input.startsWith(first.input)).toBe(true);
+    expect(twice.outcome.ok).toBe(true);
+  });
+
+  it("要件の文を変えても、束 3 の要求には同じ塊がちょうど 1 つ載る（題材・要件の文で足す・足さないを変えない）", async () => {
+    const changedList = {
+      ...LIST,
+      requirements: LIST.requirements.map((requirement) => ({ ...requirement, text: `${requirement.text}（別の言い方）` })),
+    };
+    const changedPlan = {
+      ...PLAN,
+      requirements: PLAN.requirements.map((requirement) => ({ ...requirement, text: `${requirement.text}（別の言い方）` })),
+    };
+    const recording = createCheckedRecordingClient([recordedStructured(GOOD.behaviors)]);
+    const outcome = await runVocabularyBundle({
+      bundle: "behaviors",
+      plan: changedPlan,
+      list: changedList,
+      documents: FIXTURE_DOCUMENTS,
+      gateway: makeGateway(recording.client),
+      rows: rowsBefore("behaviors"),
+    });
+    expect(outcome.ok).toBe(true);
+    const input = recording.structured[0]?.input ?? "";
+    const factBlocks = dataBlocksOf(input).filter((block) => block.name === VOCABULARY_DATA_NAMES.facts);
+    expect(factBlocks).toHaveLength(1);
+    expect(JSON.parse(factBlocks[0]?.text ?? "null")).toEqual(RANKING_ORDER);
+  });
+
+  it("ranking-order の事実が定義に無ければ rankingOrderFactOf は固定文の Error で止まる（黙って落とさない）", () => {
+    expect(rankingOrderFactOf()).toEqual(RANKING_ORDER);
+    const missing = { version: VOCABULARY_FACTS.version, facts: VOCABULARY_FACTS.facts.filter((fact) => fact.id !== VOCABULARY_FACT_RANKING_ORDER) };
+    expect(() => rankingOrderFactOf(missing)).toThrow("語彙の事実の定義に順位の並び（ranking-order）の 1 件が無い");
   });
 });
 
