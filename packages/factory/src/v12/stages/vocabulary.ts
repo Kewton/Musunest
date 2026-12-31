@@ -16,7 +16,15 @@
 // schema は静的（走りごとに変わらない。台帳が集計の種類を持つ走りだけ、計算に `aggregate` を足す）で、v1.2 の封筒に載せる。
 // 参照を ID の enum で閉じる形は最初の版から外す（窓口の判断 2026-10-18。enum の受理と費用が未確認）。行の出典は持たない
 // （`IDS_NO_SOURCE`。写し・引用・位置の対応は無い。08 §6）。
-import { ACTION_KINDS, VIEW_TYPES, type ConfirmedPlan } from "@musunest/appspec-schema";
+import {
+  ACTION_KINDS,
+  VIEW_TYPES,
+  VOCABULARY_FACTS,
+  VOCABULARY_FACT_RANKING_ORDER,
+  type ConfirmedPlan,
+  type VocabularyFact,
+  type VocabularyFacts,
+} from "@musunest/appspec-schema";
 import type { CallGateway } from "../../call.js";
 import type { RequirementList } from "../../pipeline.js";
 import {
@@ -74,7 +82,15 @@ export const VOCABULARY_DATA_NAMES = {
   list: "要件の一覧",
   entities: "entity の行",
   fields: "項目の行",
+  facts: "語彙の事実",
 } as const;
+
+/** 語彙の事実の定義から順位の並び（`ranking-order`）の 1 件を ID で引く。無ければ固定文の Error で止める（fail-closed） */
+export function rankingOrderFactOf(facts: VocabularyFacts = VOCABULARY_FACTS): VocabularyFact {
+  const fact = facts.facts.find((entry) => entry.id === VOCABULARY_FACT_RANKING_ORDER);
+  if (fact === undefined) throw new Error("語彙の事実の定義に順位の並び（ranking-order）の 1 件が無い");
+  return fact;
+}
 
 // ── 規則 ─────────────────────────────────────────────────────────────
 
@@ -489,6 +505,8 @@ function buildData(input: VocabularyBundleInput): readonly PromptData[] {
           })),
       ),
     });
+    // 計算・操作・画面の行を決める束にだけ、順位の並びの事実 1 件を渡す（Issue #1089）。文は定義のまま
+    data.push({ name: VOCABULARY_DATA_NAMES.facts, text: serializeJson(rankingOrderFactOf()) });
   }
   return data;
 }
