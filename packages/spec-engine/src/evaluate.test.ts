@@ -1210,3 +1210,105 @@ describe("真偽の結合（and・or・not）の評価（Issue #854）", () => {
     expect(await holds("not (quantity > 0) or 1 == 1", { quantity: 1 })).toBe(true);
   });
 });
+
+// ── 集計元の行は要る計算だけ解く（Issue #1065。MF-1） ────────────────────
+//
+// 自分の entity の計算を合計する検査（`sub = price * qty`・`total = { sum: item.sub }`・
+// `total <= 100000`）で、集計元の 1 行の値を取るときにその行の計算を全部解くと、
+// その行の `total` もまた全部の行へ入り、行が増えるほど時間が爆発する。
+// **要る名前（と依存）だけを解く**ことと、求まる値が変わらないことを固定する。
+
+const ITEM_TOTAL_SOURCE = [
+  "entities:",
+  "  - name: item",
+  "    fields:",
+  "      price: number",
+  "      qty: number",
+  "      unused: number",
+  "views: []",
+  "actions: []",
+  "validations:",
+  "  - name: totalWithinLimit",
+  "    entity: item",
+  "    expression: total <= 100000",
+  "computed:",
+  "  - name: sub",
+  "    entity: item",
+  "    expression: price * qty",
+  "    type: number",
+  "  - name: total",
+  "    entity: item",
+  "    aggregate:",
+  "      sum: item.sub",
+  "    type: number",
+  "  - name: unusedDerived",
+  "    entity: item",
+  "    expression: unused * 2",
+  "    type: number",
+  "permissions: []",
+  "minIdentity:",
+  "  mode: anonymous",
+  "",
+].join("\n");
+
+const ITEM_TOTAL_APP = await normalized(ITEM_TOTAL_SOURCE);
+
+describe("集計元の行の計算を要る名前だけ解く（Issue #1065）", () => {
+  it("集計の対象が計算でも、求まる値は変わらない", () => {
+    const evaluation = evaluateRecord({
+      app: ITEM_TOTAL_APP,
+      entity: "item",
+      record: { price: 2, qty: 3, unused: 5 },
+      clock: scoringClock,
+      recordId: "out",
+      sources: {
+        item: [
+          { id: "i1", data: { price: 4, qty: 5, unused: 7 } },
+          { id: "i2", data: { price: 2, qty: 10, unused: 11 } },
+        ],
+      },
+    });
+    expect(evaluation.validations).toEqual([]);
+    expect(evaluation.computed).toEqual({ sub: 6, total: 40, unusedDerived: 10 });
+  });
+
+  it("集計元の 1 行の値を取るとき、その行の要らない計算は解かない（読んだ回数で確かめる）", () => {
+    let unusedReads = 0;
+    const data: Record<string, unknown> = { price: 4, qty: 5 };
+    Object.defineProperty(data, "unused", {
+      enumerable: true,
+      get: () => {
+        unusedReads += 1;
+        return 7;
+      },
+    });
+    const evaluation = evaluateRecord({
+      app: ITEM_TOTAL_APP,
+      entity: "item",
+      record: { price: 2, qty: 3, unused: 5 },
+      clock: scoringClock,
+      recordId: "out",
+      sources: { item: [{ id: "i1", data }] },
+    });
+    expect(evaluation.computed["total"]).toBe(20);
+    // `unusedDerived` は集計の対象（`sub`）に要らないので、集計元の行では解かない
+    expect(unusedReads).toBe(0);
+  });
+
+  it("同じ entity の計算を合計する検査で、保存済み 200 行でも評価が終わる", () => {
+    const rows = Array.from({ length: 200 }, (_, index) => ({
+      id: `i${index + 1}`,
+      data: { price: 1, qty: 1, unused: 0 },
+    }));
+    const evaluation = evaluateRecord({
+      app: ITEM_TOTAL_APP,
+      entity: "item",
+      record: { price: 0, qty: 0, unused: 0 },
+      clock: scoringClock,
+      recordId: "out",
+      sources: { item: rows },
+    });
+    expect(evaluation.validations).toEqual([]);
+    expect(evaluation.computed["total"]).toBe(200);
+  });
+});

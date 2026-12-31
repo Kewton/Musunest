@@ -3731,3 +3731,754 @@ describe("真偽の結合（and・or・not）を含む宣言の実経路（Issue
     expect(accepted.ok).toBe(true);
   });
 });
+
+// ── 集計を使う入力の検査（Issue #1065） ─────────────────────────────────
+//
+// **入力の検査（`validation`）が集計に（間接にも）届くときだけ集計の元を読み、評価へ渡す。**
+// 追加ではまだ ID が無いので自分を指す行は 0 件（`null` にしない）。書き換えでは自分の行を
+// これから書く値に差し替えて数える（全項目の置換も `set` も同じ）。集計を使わない宣言では
+// 保存のときの一覧の読み出しを増やさない。
+
+const COUNT_SUM_SOURCE = [
+  "entities:",
+  "  - name: event",
+  "    fields:",
+  "      name: string",
+  "      capacity: number",
+  "      sumLimit: number",
+  "  - name: entry",
+  "    fields:",
+  "      event:",
+  "        type: ref",
+  "        to: event",
+  "      amount: number",
+  "views:",
+  "  - name: eventList",
+  "    entity: event",
+  "  - name: entryList",
+  "    entity: entry",
+  "actions:",
+  "  - name: addEvent",
+  "    entity: event",
+  "  - name: editEvent",
+  "    entity: event",
+  "    kind: update",
+  "  - name: setCapacityFive",
+  "    entity: event",
+  "    kind: update",
+  "    set:",
+  "      capacity: 5",
+  "  - name: closeEvent",
+  "    entity: event",
+  "    kind: update",
+  "    set:",
+  "      capacity: 0",
+  "  - name: addEntry",
+  "    entity: entry",
+  "validations:",
+  "  - name: countWithinCapacity",
+  "    entity: event",
+  "    expression: entryCount <= capacity",
+  "  - name: sumWithinLimit",
+  "    entity: event",
+  "    expression: entrySum <= sumLimit",
+  "computed:",
+  "  - name: entryCount",
+  "    entity: event",
+  "    aggregate:",
+  "      count: entry",
+  "      where:",
+  "        event: this",
+  "    type: number",
+  "  - name: entrySum",
+  "    entity: event",
+  "    aggregate:",
+  "      sum: entry.amount",
+  "      where:",
+  "        event: this",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const countSumNormalized = await normalizeSpec(COUNT_SUM_SOURCE);
+if (!countSumNormalized.ok) {
+  throw new Error(`集計の検査の宣言が静的チェックに通らない: ${JSON.stringify(countSumNormalized.diagnostics)}`);
+}
+const COUNT_SUM_APP: NormalizedAppSpec = countSumNormalized.app;
+const COUNT_SUM_JSON = countSumNormalized.json;
+
+const SELF_AGGREGATE_SOURCE = [
+  "entities:",
+  "  - name: item",
+  "    fields:",
+  "      label: string",
+  "      weight: number",
+  "      limit: number",
+  "views:",
+  "  - name: itemList",
+  "    entity: item",
+  "actions:",
+  "  - name: addItem",
+  "    entity: item",
+  "  - name: editItem",
+  "    entity: item",
+  "    kind: update",
+  "  - name: setWeightEight",
+  "    entity: item",
+  "    kind: update",
+  "    set:",
+  "      weight: 8",
+  "  - name: setWeightTwelve",
+  "    entity: item",
+  "    kind: update",
+  "    set:",
+  "      weight: 12",
+  "validations:",
+  "  - name: totalWeightWithinLimit",
+  "    entity: item",
+  "    expression: totalWeight <= limit",
+  "computed:",
+  "  - name: totalWeight",
+  "    entity: item",
+  "    aggregate:",
+  "      sum: item.weight",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const selfAggregateNormalized = await normalizeSpec(SELF_AGGREGATE_SOURCE);
+if (!selfAggregateNormalized.ok) throw new Error("自分の集計の宣言が静的チェックに通らない");
+const SELF_AGGREGATE_APP: NormalizedAppSpec = selfAggregateNormalized.app;
+const SELF_AGGREGATE_JSON = selfAggregateNormalized.json;
+
+const AVG_SOURCE = [
+  "entities:",
+  "  - name: event",
+  "    fields:",
+  "      name: string",
+  "      avgLimit: number",
+  "  - name: entry",
+  "    fields:",
+  "      event:",
+  "        type: ref",
+  "        to: event",
+  "      amount: number",
+  "views:",
+  "  - name: eventList",
+  "    entity: event",
+  "  - name: entryList",
+  "    entity: entry",
+  "actions:",
+  "  - name: addEvent",
+  "    entity: event",
+  "  - name: editEvent",
+  "    entity: event",
+  "    kind: update",
+  "  - name: addEntry",
+  "    entity: entry",
+  "validations:",
+  "  - name: avgWithinLimit",
+  "    entity: event",
+  "    expression: entryAvg <= avgLimit",
+  "computed:",
+  "  - name: entryAvg",
+  "    entity: event",
+  "    aggregate:",
+  "      avg: entry.amount",
+  "      where:",
+  "        event: this",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const avgNormalized = await normalizeSpec(AVG_SOURCE);
+if (!avgNormalized.ok) throw new Error("平均の集計の宣言が静的チェックに通らない");
+const AVG_APP: NormalizedAppSpec = avgNormalized.app;
+const AVG_JSON = avgNormalized.json;
+
+const AVG_ALL_SOURCE = [
+  "entities:",
+  "  - name: event",
+  "    fields:",
+  "      name: string",
+  "      avgLimit: number",
+  "  - name: entry",
+  "    fields:",
+  "      event:",
+  "        type: ref",
+  "        to: event",
+  "      amount: number",
+  "views:",
+  "  - name: eventList",
+  "    entity: event",
+  "  - name: entryList",
+  "    entity: entry",
+  "actions:",
+  "  - name: addEvent",
+  "    entity: event",
+  "validations:",
+  "  - name: allAvgWithinLimit",
+  "    entity: event",
+  "    expression: allEntryAvg <= avgLimit",
+  "computed:",
+  "  - name: allEntryAvg",
+  "    entity: event",
+  "    aggregate:",
+  "      avg: entry.amount",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const avgAllNormalized = await normalizeSpec(AVG_ALL_SOURCE);
+if (!avgAllNormalized.ok) throw new Error("平均（絞らない）の宣言が静的チェックに通らない");
+const AVG_ALL_APP: NormalizedAppSpec = avgAllNormalized.app;
+const AVG_ALL_JSON = avgAllNormalized.json;
+
+const TWO_HOP_SOURCE = [
+  "entities:",
+  "  - name: event",
+  "    fields:",
+  "      name: string",
+  "      capacity: number",
+  "      limit: number",
+  "  - name: entry",
+  "    fields:",
+  "      event:",
+  "        type: ref",
+  "        to: event",
+  "      weight: number",
+  "views:",
+  "  - name: eventList",
+  "    entity: event",
+  "  - name: entryList",
+  "    entity: entry",
+  "actions:",
+  "  - name: addEvent",
+  "    entity: event",
+  "  - name: editEvent",
+  "    entity: event",
+  "    kind: update",
+  "  - name: addEntry",
+  "    entity: entry",
+  "validations:",
+  "  - name: propagatedWithinLimit",
+  "    entity: event",
+  "    expression: entryCapacityTotal <= limit",
+  "computed:",
+  "  - name: capacitySeenByEntry",
+  "    entity: entry",
+  "    aggregate:",
+  "      sum: event.capacity",
+  "    type: number",
+  "  - name: entryCapacityTotal",
+  "    entity: event",
+  "    aggregate:",
+  "      sum: entry.capacitySeenByEntry",
+  "      where:",
+  "        event: this",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const twoHopNormalized = await normalizeSpec(TWO_HOP_SOURCE);
+if (!twoHopNormalized.ok) throw new Error("2 段で自分へ戻る集計の宣言が静的チェックに通らない");
+const TWO_HOP_APP: NormalizedAppSpec = twoHopNormalized.app;
+const TWO_HOP_JSON = twoHopNormalized.json;
+
+const UNUSED_AGGREGATE_SOURCE = [
+  "entities:",
+  "  - name: note",
+  "    fields:",
+  "      text: string",
+  "  - name: summary",
+  "    fields:",
+  "      noteCount: number",
+  "views:",
+  "  - name: noteList",
+  "    entity: note",
+  "  - name: summaryList",
+  "    entity: summary",
+  "actions:",
+  "  - name: addNote",
+  "    entity: note",
+  "  - name: editNote",
+  "    entity: note",
+  "    kind: update",
+  "validations:",
+  "  - name: notEmpty",
+  "    entity: note",
+  '    expression: text != ""',
+  "  - name: summarySane",
+  "    entity: summary",
+  "    expression: noteCount >= 0",
+  "computed:",
+  "  - name: noteCount",
+  "    entity: note",
+  "    aggregate:",
+  "      count: note",
+  "    type: number",
+  "permissions:",
+  "  - name: read",
+  "    subject: minIdentity",
+  "  - name: write",
+  "    subject: minIdentity",
+  "minIdentity:",
+  "  mode: anonymous",
+].join("\n");
+
+const unusedAggregateNormalized = await normalizeSpec(UNUSED_AGGREGATE_SOURCE);
+if (!unusedAggregateNormalized.ok) throw new Error("使わない集計の宣言が静的チェックに通らない");
+const UNUSED_AGGREGATE_APP: NormalizedAppSpec = unusedAggregateNormalized.app;
+const UNUSED_AGGREGATE_JSON = unusedAggregateNormalized.json;
+
+/** 宣言を R2 に置き、登録（D1）も同じ宣言を指すようにする */
+function withAggregateDeclaration(h: Harness, app: NormalizedAppSpec, json: string): void {
+  h.registry.registration = {
+    sourceSha256: app.sourceSha256,
+    schemaVersion: app.schemaVersion,
+    sourceKey: `specs/${app.sourceSha256}/app.spec.yaml`,
+    normalizedKey: `specs/${app.sourceSha256}/normalized.json`,
+    createdAt: "2026-09-20T00:00:00.000Z",
+  };
+  h.specs.text = json;
+}
+
+/** 集計の宣言のハーネス（保存だけを受け持つ DO の代わり） */
+function aggregateHarness(app: NormalizedAppSpec, json: string): Harness {
+  const h = harness();
+  withAggregateDeclaration(h, app, json);
+  return h;
+}
+
+/** テストの前提になる保存済みの行を DO に置く（見本の採点と同じく、判定は通さない） */
+function seedStoredRecord(store: FakeRecordStore, entity: string, id: string, data: RecordData): void {
+  store.rows.push({
+    entity,
+    id,
+    data,
+    createdAt: "2026-09-19T00:00:00.000Z",
+    updatedAt: "2026-09-19T00:00:00.000Z",
+    order: store.rows.length + 1,
+  });
+}
+
+const listCallsOf = (store: FakeRecordStore): readonly string[] =>
+  store.calls.filter((call) => call.startsWith("list:"));
+
+async function addEventOf(
+  h: Harness,
+  input: { readonly name: string; readonly capacity: number; readonly sumLimit: number },
+): Promise<string> {
+  const result = await createFromAction(h.deps, INSTANCE, "addEvent", input);
+  if (!result.ok) throw new Error(`追加できなかった: ${JSON.stringify(result.failure)}`);
+  return rowOf(result.body).id;
+}
+
+async function addEntryOf(h: Harness, eventId: string, amount: number): Promise<void> {
+  const result = await createFromAction(h.deps, INSTANCE, "addEntry", { event: eventId, amount });
+  if (!result.ok) throw new Error(`追加できなかった: ${JSON.stringify(result.failure)}`);
+}
+
+describe("集計を使う入力の検査（Issue #1065）", () => {
+  it("件数の集計を使う検査（追加）: 条件を満たす追加は保存され、満たさない追加は断られる", async () => {
+    const h = aggregateHarness(COUNT_SUM_APP, COUNT_SUM_JSON);
+    const accepted = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      capacity: 0,
+      sumLimit: 0,
+    });
+    // 追加ではまだ ID が無い——自分を指す行は 0 件（null ではない）ので 0 <= 0 が成り立つ
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows).toHaveLength(1);
+
+    const rejected = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      capacity: -1,
+      sumLimit: 0,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.error).toBe("INPUT_REJECTED");
+    expect(rejected.failure.validations).toEqual(["countWithinCapacity"]);
+    expect(h.records.rows).toHaveLength(1);
+  });
+
+  it("件数の集計を使う検査（全項目の置換）: 自分の行の ID で数え、条件を満たす書き換えは保存され、満たさない書き換えは断られる", async () => {
+    const h = aggregateHarness(COUNT_SUM_APP, COUNT_SUM_JSON);
+    const eventId = await addEventOf(h, { name: "大会", capacity: 5, sumLimit: 100 });
+    await addEntryOf(h, eventId, 10);
+
+    const rejected = await createFromAction(h.deps, INSTANCE, "editEvent", {
+      id: eventId,
+      name: "大会",
+      capacity: 0,
+      sumLimit: 100,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["countWithinCapacity"]);
+    expect(h.records.rows.find((row) => row.id === eventId)?.data["capacity"]).toBe(5);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "editEvent", {
+      id: eventId,
+      name: "大会（変更）",
+      capacity: 1,
+      sumLimit: 100,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows.find((row) => row.id === eventId)?.data["capacity"]).toBe(1);
+  });
+
+  it("合計の集計を使う検査（追加・書き換え）: 条件を満たす保存は受理され、満たさない保存は断られる", async () => {
+    const h = aggregateHarness(COUNT_SUM_APP, COUNT_SUM_JSON);
+    const rejectedCreate = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      capacity: 5,
+      sumLimit: -1,
+    });
+    expect(rejectedCreate.ok).toBe(false);
+    if (rejectedCreate.ok) return;
+    expect(rejectedCreate.failure.validations).toEqual(["sumWithinLimit"]);
+
+    const created = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      capacity: 5,
+      sumLimit: 0,
+    });
+    expect(created.ok).toBe(true);
+    const eventId = created.ok ? rowOf(created.body).id : "";
+    await addEntryOf(h, eventId, 10);
+
+    const rejected = await createFromAction(h.deps, INSTANCE, "editEvent", {
+      id: eventId,
+      name: "大会",
+      capacity: 5,
+      sumLimit: 9,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["sumWithinLimit"]);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "editEvent", {
+      id: eventId,
+      name: "大会",
+      capacity: 5,
+      sumLimit: 10,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows.find((row) => row.id === eventId)?.data["sumLimit"]).toBe(10);
+  });
+
+  it("set による書き換えでも集計の検査が効く（条件を満たせば保存され、満たさなければ断られる）", async () => {
+    const h = aggregateHarness(COUNT_SUM_APP, COUNT_SUM_JSON);
+    const eventId = await addEventOf(h, { name: "大会", capacity: 0, sumLimit: 100 });
+    await addEntryOf(h, eventId, 10);
+
+    const rejected = await createFromAction(h.deps, INSTANCE, "closeEvent", { id: eventId });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["countWithinCapacity"]);
+    expect(h.records.rows.find((row) => row.id === eventId)?.data["capacity"]).toBe(0);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "setCapacityFive", { id: eventId });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows.find((row) => row.id === eventId)?.data["capacity"]).toBe(5);
+  });
+
+  it("平均の集計を使う検査（書き換え）: 条件を満たす書き換えは保存され、満たさない書き換えは断られる", async () => {
+    const h = aggregateHarness(AVG_APP, AVG_JSON);
+    seedStoredRecord(h.records, "event", "event-seed", { name: "大会", avgLimit: 20 });
+    seedStoredRecord(h.records, "entry", "entry-1", { event: "event-seed", amount: 10 });
+    seedStoredRecord(h.records, "entry", "entry-2", { event: "event-seed", amount: 20 });
+
+    const rejected = await createFromAction(h.deps, INSTANCE, "editEvent", {
+      id: "event-seed",
+      name: "大会",
+      avgLimit: 14,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["avgWithinLimit"]);
+    expect(h.records.rows.find((row) => row.id === "event-seed")?.data["avgLimit"]).toBe(20);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "editEvent", {
+      id: "event-seed",
+      name: "大会",
+      avgLimit: 15,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows.find((row) => row.id === "event-seed")?.data["avgLimit"]).toBe(15);
+  });
+
+  it("平均の集計を使う検査（追加）: 元の行があれば条件を満たす追加は保存され、満たさない追加は断られる", async () => {
+    const h = aggregateHarness(AVG_ALL_APP, AVG_ALL_JSON);
+    seedStoredRecord(h.records, "entry", "entry-1", { event: "event-seed", amount: 10 });
+    seedStoredRecord(h.records, "entry", "entry-2", { event: "event-seed", amount: 20 });
+
+    const rejected = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      avgLimit: 14,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["allAvgWithinLimit"]);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      avgLimit: 15,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows.filter((row) => row.entity === "event")).toHaveLength(1);
+  });
+
+  it("書き換えでは、自分の行を保存されている古い値ではなく、これから書く値で数える（全項目の置換）", async () => {
+    const h = aggregateHarness(SELF_AGGREGATE_APP, SELF_AGGREGATE_JSON);
+    const created = await createFromAction(h.deps, INSTANCE, "addItem", {
+      label: "品物",
+      weight: 5,
+      limit: 10,
+    });
+    expect(created.ok).toBe(true);
+    const itemId = created.ok ? rowOf(created.body).id : "";
+
+    // 新しい値 12 で数えると 12 <= 10 が偽。古い値 5 のままなら通ってしまう
+    const rejected = await createFromAction(h.deps, INSTANCE, "editItem", {
+      id: itemId,
+      label: "品物",
+      weight: 12,
+      limit: 10,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["totalWeightWithinLimit"]);
+    expect(h.records.rows.find((row) => row.id === itemId)?.data["weight"]).toBe(5);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "editItem", {
+      id: itemId,
+      label: "品物",
+      weight: 8,
+      limit: 10,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows.find((row) => row.id === itemId)?.data["weight"]).toBe(8);
+  });
+
+  it("書き換えでは、自分の行を保存されている古い値ではなく、これから書く値で数える（set）", async () => {
+    const h = aggregateHarness(SELF_AGGREGATE_APP, SELF_AGGREGATE_JSON);
+    const created = await createFromAction(h.deps, INSTANCE, "addItem", {
+      label: "品物",
+      weight: 5,
+      limit: 10,
+    });
+    expect(created.ok).toBe(true);
+    const itemId = created.ok ? rowOf(created.body).id : "";
+
+    const rejected = await createFromAction(h.deps, INSTANCE, "setWeightTwelve", { id: itemId });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["totalWeightWithinLimit"]);
+    expect(h.records.rows.find((row) => row.id === itemId)?.data["weight"]).toBe(5);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "setWeightEight", { id: itemId });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows.find((row) => row.id === itemId)?.data["weight"]).toBe(8);
+  });
+
+  it("2 段で自分へ戻る集計でも、自分の行を新しい値で数える（始まりの entity が抜けない）", async () => {
+    const h = aggregateHarness(TWO_HOP_APP, TWO_HOP_JSON);
+    const created = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      capacity: 3,
+      limit: 5,
+    });
+    expect(created.ok).toBe(true);
+    const eventId = created.ok ? rowOf(created.body).id : "";
+    const entry = await createFromAction(h.deps, INSTANCE, "addEntry", {
+      event: eventId,
+      weight: 1,
+    });
+    expect(entry.ok).toBe(true);
+
+    // 自分の行を新しい capacity 4 で数えると 4 <= 5 で通る（自分の行が抜けると null で落ちる）
+    const accepted = await createFromAction(h.deps, INSTANCE, "editEvent", {
+      id: eventId,
+      name: "大会",
+      capacity: 4,
+      limit: 5,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows.find((row) => row.id === eventId)?.data["capacity"]).toBe(4);
+
+    // 古い値 4 のままなら通ってしまう。新しい値 6 で数えると 6 <= 5 が偽
+    const rejected = await createFromAction(h.deps, INSTANCE, "editEvent", {
+      id: eventId,
+      name: "大会",
+      capacity: 6,
+      limit: 5,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["propagatedWithinLimit"]);
+    expect(h.records.rows.find((row) => row.id === eventId)?.data["capacity"]).toBe(4);
+  });
+
+  it("集計を使わない宣言では、保存のときの一覧の読み出しの回数が増えない（create・update）", async () => {
+    const board = harness();
+    withBoardDeclaration(board);
+    board.records.calls.length = 0;
+    const taskId = await addTask(board, "宿の予約");
+    expect(listCallsOf(board.records)).toEqual([]);
+
+    board.records.calls.length = 0;
+    const updated = await createFromAction(board.deps, INSTANCE, "editTask", {
+      id: taskId,
+      title: "宿の予約（変更）",
+      estimate: 2,
+      status: "todo",
+    });
+    expect(updated.ok).toBe(true);
+    expect(listCallsOf(board.records)).toEqual([]);
+  });
+
+  it("検査が集計に届かない宣言（集計の計算はあるが検査は使わない）でも、保存のときの一覧を読まない", async () => {
+    const h = aggregateHarness(UNUSED_AGGREGATE_APP, UNUSED_AGGREGATE_JSON);
+    h.records.calls.length = 0;
+    const created = await createFromAction(h.deps, INSTANCE, "addNote", { text: "メモ" });
+    expect(created.ok).toBe(true);
+    expect(listCallsOf(h.records)).toEqual([]);
+    const noteId = created.ok ? rowOf(created.body).id : "";
+
+    h.records.calls.length = 0;
+    const updated = await createFromAction(h.deps, INSTANCE, "editNote", {
+      id: noteId,
+      text: "メモ（変更）",
+    });
+    expect(updated.ok).toBe(true);
+    expect(listCallsOf(h.records)).toEqual([]);
+  });
+
+  it("別の entity の検査の式がこの entity の集計と同じ名前でも、この entity の保存で一覧を読まない", async () => {
+    const h = aggregateHarness(UNUSED_AGGREGATE_APP, UNUSED_AGGREGATE_JSON);
+    h.records.calls.length = 0;
+    const created = await createFromAction(h.deps, INSTANCE, "addNote", { text: "メモ" });
+    expect(created.ok).toBe(true);
+    // summary の検査 `noteCount >= 0` の noteCount は summary の項目である。
+    // note を保存するときに summary の検査まで辿り、note の集計 noteCount の一覧を読まない
+    expect(listCallsOf(h.records)).toEqual([]);
+  });
+
+  it("型の検査で断るときは、集計元の一覧を読まない（create・update）", async () => {
+    const h = aggregateHarness(COUNT_SUM_APP, COUNT_SUM_JSON);
+    h.records.calls.length = 0;
+    const rejectedCreate = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      capacity: "bad",
+      sumLimit: 100,
+    });
+    expect(rejectedCreate.ok).toBe(false);
+    if (!rejectedCreate.ok) {
+      expect(rejectedCreate.failure.error).toBe("INPUT_REJECTED");
+      expect(rejectedCreate.failure.fields).toEqual(["capacity"]);
+      expect(rejectedCreate.failure.validations).toEqual([]);
+    }
+    expect(listCallsOf(h.records)).toEqual([]);
+
+    const created = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      capacity: 5,
+      sumLimit: 100,
+    });
+    expect(created.ok).toBe(true);
+    const eventId = created.ok ? rowOf(created.body).id : "";
+
+    h.records.calls.length = 0;
+    const rejectedUpdate = await createFromAction(h.deps, INSTANCE, "editEvent", {
+      id: eventId,
+      name: "大会",
+      capacity: "bad",
+      sumLimit: 100,
+    });
+    expect(rejectedUpdate.ok).toBe(false);
+    if (!rejectedUpdate.ok) {
+      expect(rejectedUpdate.failure.error).toBe("INPUT_REJECTED");
+      expect(rejectedUpdate.failure.fields).toEqual(["capacity"]);
+      expect(rejectedUpdate.failure.validations).toEqual([]);
+    }
+    expect(listCallsOf(h.records)).toEqual([]);
+  });
+
+  it("追加では、同じ entity の集計がこれから足す行を含む（保存した後の姿で判定する）", async () => {
+    const h = aggregateHarness(SELF_AGGREGATE_APP, SELF_AGGREGATE_JSON);
+    // 新しい行を足して数えると 12 <= 10 が偽。足さなければ 0 <= 10 で通ってしまう
+    const rejected = await createFromAction(h.deps, INSTANCE, "addItem", {
+      label: "品物",
+      weight: 12,
+      limit: 10,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["totalWeightWithinLimit"]);
+    expect(h.records.rows).toHaveLength(0);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "addItem", {
+      label: "品物",
+      weight: 8,
+      limit: 10,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows).toHaveLength(1);
+  });
+
+  it("集計を使う検査では、保存 1 回あたり、検査と応答で集計元を読む", async () => {
+    const h = aggregateHarness(COUNT_SUM_APP, COUNT_SUM_JSON);
+    h.records.calls.length = 0;
+    const created = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      capacity: 5,
+      sumLimit: 100,
+    });
+    expect(created.ok).toBe(true);
+    expect(listCallsOf(h.records)).toEqual(["list:entry", "list:entry"]);
+    const eventId = created.ok ? rowOf(created.body).id : "";
+
+    h.records.calls.length = 0;
+    const updated = await createFromAction(h.deps, INSTANCE, "editEvent", {
+      id: eventId,
+      name: "大会",
+      capacity: 5,
+      sumLimit: 100,
+    });
+    expect(updated.ok).toBe(true);
+    expect(listCallsOf(h.records)).toEqual(["list:entry", "list:entry"]);
+  });
+});

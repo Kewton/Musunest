@@ -345,8 +345,11 @@ function aggregateValueOf(
 }
 
 /**
- * 集計の対象の値を 1 件から求める。項目なら値を、計算なら**その計算を解いた値**を返す
+ * 集計の対象の値を 1 件から求める。項目なら値を、計算なら**その計算（と依存）だけを解いた値**を返す
  * （`sum: expense.shareAmount` は、支出ごとの `shareAmount` を足す）。数でなければ `null`。
+ *
+ * **その行の計算を全部は解かない。** 全部解くと、自分の entity の計算を合計する宣言で、
+ * 集計の対象を求めるたびに同じ集計を再び解くことになり、行が増えるほど時間が爆発する（Issue #1065）。
  */
 function sourceValueOf(
   target: Entity,
@@ -359,11 +362,12 @@ function sourceValueOf(
     const value = row.data[name];
     return isFiniteNumber(value) ? value : null;
   }
-  const evaluation = evaluateEntity(
+  const prepared = prepareRecord(
     { ...request, entity: target.name, record: row.data, recordId: row.id },
     state,
   );
-  const value = evaluation.computed[name];
+  if (prepared === null) return null;
+  const value = prepared.resolveComputed(name);
   return isFiniteNumber(value) ? value : null;
 }
 
