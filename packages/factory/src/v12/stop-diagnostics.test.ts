@@ -182,6 +182,91 @@ describe("診断の記録は本文を写さない（Issue #898。H4-diagnostic-n
   });
 });
 
+const retryAcceptOutput = (requirementId: string) => ({
+  requirementId,
+  verdict: "accept",
+  kind: null,
+  quote: null,
+});
+const retrySavedRecords = (records: readonly StopDiagnostic[]): readonly StopDiagnostic[] => {
+  const [file] = buildStopDiagnosticsFile(records);
+  if (file === undefined) return [];
+  return (JSON.parse(file.text) as { readonly records: readonly StopDiagnostic[] }).records;
+};
+const expectSameKeySet = (record: object, keys: readonly string[]): void => {
+  const actual = Object.keys(record);
+  expect(actual).toHaveLength(keys.length);
+  expect(actual.every((key) => keys.includes(key))).toBe(true);
+};
+
+describe("C3 の 1 回目からの補完の診断（Issue #1086）", () => {
+  const TEXT2 = `要件2_${SENTINEL}`;
+  const LIST2: RequirementList = {
+    requirements: [
+      { id: "R1", text: REQ_SENTINEL, quote: REQ_SENTINEL, position: { start: 0, end: REQ_SENTINEL.length } },
+      { id: "R2", text: TEXT2, quote: TEXT2, position: { start: 0, end: TEXT2.length } },
+    ],
+    decisions: [],
+    unresolved: [],
+  };
+  const PLAN2: ConfirmedPlan = fixturePlanOf(LIST2);
+  const inputOf = (gateway: SemanticCheckInput["gateway"], extra: Partial<SemanticCheckInput> = {}): SemanticCheckInput => ({
+    plan: PLAN2,
+    list: LIST2,
+    table: fixtureTable(),
+    documents: FIXTURE_DOCUMENTS,
+    gateway,
+    ids: true,
+    bundleConcurrency: 1,
+    ...extra,
+  });
+
+  it("2 回目の欠落を 1 回目で補った記録だけ filled_from_first を持ち、対象の順の要件 ID だけを写す", async () => {
+    const first = {
+      judgments: [
+        { requirementId: "R1", verdict: "reject", kind: "missing-target", quote: QUOTE_SENTINEL },
+        retryAcceptOutput("R2"),
+      ],
+    };
+    const second = {
+      judgments: [{ requirementId: "R1", verdict: "reject", kind: "missing-target", quote: REQ_SENTINEL }],
+    };
+    const recording = createCheckedRecordingClient([first, second].map(recordedStructured));
+    const collected = sink();
+    const outcome = await runSemanticCheck(
+      inputOf(makeGateway(recording.client), { onStopDiagnostic: collected.onStopDiagnostic }),
+    );
+    expect(outcome.ok).toBe(true);
+    const saved = retrySavedRecords(collected.records);
+    expect(saved).toHaveLength(2);
+    const [attempt1, attempt2] = saved as C3StopDiagnostic[];
+    expect(attempt1?.status).toBe("recovered");
+    expect(attempt1 !== undefined && "filled_from_first" in attempt1).toBe(false);
+    expect(attempt2?.status).toBe("accepted");
+    expect(attempt2?.missing).toEqual(["R2"]);
+    expect(attempt2?.filled_from_first).toEqual(["R2"]);
+    expectSameKeySet(attempt2 ?? {}, [...ALLOWED_C3, "filled_from_first"]);
+    expect(serializeStopDiagnostics(saved)).not.toContain(QUOTE_SENTINEL);
+  });
+
+  it("補わなかった走りの記録は欄を足さず、許可したキー集合のまま", async () => {
+    const missing = { judgments: [retryAcceptOutput("R1")] };
+    const complete = { judgments: [retryAcceptOutput("R1"), retryAcceptOutput("R2")] };
+    const recording = createCheckedRecordingClient([missing, complete].map(recordedStructured));
+    const collected = sink();
+    const outcome = await runSemanticCheck(
+      inputOf(makeGateway(recording.client), { onStopDiagnostic: collected.onStopDiagnostic }),
+    );
+    expect(outcome.ok).toBe(true);
+    const saved = retrySavedRecords(collected.records);
+    expect(saved).toHaveLength(2);
+    for (const record of saved) {
+      expectSameKeySet(record, ALLOWED_C3);
+      expect("filled_from_first" in record).toBe(false);
+    }
+  });
+});
+
 describe("診断の投影は制御を変えない（Issue #898。H4-diagnostic-control-invariant）", () => {
   const C3_OUTPUTS = [
     {
