@@ -1391,13 +1391,31 @@ describe("同じ（entity・レコード・計算）の値は 1 度だけ解く�
   });
 
   it("4 段の集計を保存済み 200 行で評価できる", () => {
+    let fieldReads = 0;
+    // 使い回しを外す変異でも、この同期の計算が固まらないように読み出しの上限を置く
+    const rows = Array.from({ length: 200 }, (_, index) => {
+      const data: Record<string, unknown> = {};
+      for (const field of ["price", "qty"] as const) {
+        Object.defineProperty(data, field, {
+          enumerable: true,
+          get: () => {
+            fieldReads += 1;
+            if (fieldReads > 5000) {
+              throw new Error("集計の使い回しが外れた（項目の読み出しが上限を超えた）");
+            }
+            return 1;
+          },
+        });
+      }
+      return { id: `i${index + 1}`, data };
+    });
     const evaluation = evaluateRecord({
       app: ITEM_CHAIN_4_APP,
       entity: "item",
       record: { price: 0, qty: 0 },
       clock: scoringClock,
       recordId: "out",
-      sources: { item: itemChainRows(200) },
+      sources: { item: rows },
     });
     expect(evaluation.computed).toEqual({
       sub: 0,
@@ -1497,6 +1515,63 @@ describe("同じ（entity・レコード・計算）の値は 1 度だけ解く�
     });
     expect(evaluation).toEqual({
       computed: { a: null, b: null, c: 3, d: 6, e: null },
+      validations: [],
+    });
+  });
+
+  it("集計を含む循環の最小の例でも、求まる値は変更前と同じ", () => {
+    const cyclicApp: NormalizedAppSpec = {
+      schemaVersion: APPSPEC_SCHEMA_VERSION,
+      sourceSha256: "0".repeat(64),
+      spec: {
+        entities: [
+          {
+            name: "item",
+            fields: { l: { type: "list", of: "item" } },
+          },
+        ],
+        views: [],
+        actions: [],
+        validations: [],
+        computed: [
+          {
+            name: "a",
+            entity: "item",
+            aggregate: {
+              kind: "sum",
+              entity: "item",
+              name: "c",
+              where: { l: { op: "contains" } },
+            },
+            type: "number",
+          },
+          itemExpressionComputed("b", "1 + a"),
+          {
+            name: "c",
+            entity: "item",
+            aggregate: { kind: "avg", entity: "item", name: "b", where: {} },
+            type: "number",
+          },
+        ],
+        permissions: [],
+        minIdentity: { mode: "anonymous" },
+      },
+    };
+    const evaluation = evaluateRecord({
+      app: cyclicApp,
+      entity: "item",
+      record: { l: ["i1"] },
+      clock: scoringClock,
+      recordId: "i1",
+      sources: {
+        item: [
+          { id: "i1", data: { l: ["i1"] } },
+          { id: "i2", data: { l: [] } },
+        ],
+      },
+    });
+    expect(evaluation).toEqual({
+      computed: { a: 1, b: 2, c: 1 },
       validations: [],
     });
   });

@@ -99,6 +99,7 @@ export interface EvaluationRequest {
    * 集計の元になる、**同じインスタンス**のレコード（entity の名前 → そのレコードの並び。M1.2）。
    * 集計を使わない宣言では渡さなくてよい。**「キーが無い」と「空の並び」は別の意味である**——
    * 前者は集計を `null`（読めていない）、後者は 0（読めたが 0 件）にする。
+   * **同じ ID の行は、評価する `record` と同じ中身である前提である**（控えは ID と計算の名前で引く）。
    */
   readonly sources?: SourceRecords;
 }
@@ -409,6 +410,9 @@ function prepareRecord(request: EvaluationRequest, state: EvaluationState): Prep
   ).filter((entry) => entry.type !== "boolean");
 
   const values = new Map<string, ComputedValue>();
+  // 循環に当たった計算の名前。この名前を values から読むときも cycleHits を増やし、
+  // その値を使った外側の計算が評価全体の控え（state.computed）に入らないようにする
+  const cycleValues = new Set<string>();
   const declaredByName = new Map(declared.map((entry) => [entry.name, entry]));
 
   const scope: EvaluationScope = {
@@ -424,7 +428,10 @@ function prepareRecord(request: EvaluationRequest, state: EvaluationState): Prep
   /** 計算を依存の順に求める。宣言の並びに依らない（決定 1） */
   function resolveComputed(name: string): ComputedValue {
     const known = values.get(name);
-    if (known !== undefined) return known;
+    if (known !== undefined) {
+      if (cycleValues.has(name)) state.cycleHits += 1;
+      return known;
+    }
     const entry = declaredByName.get(name);
     if (entry === undefined) return null;
     // 目印は「entity・レコード・計算」の 3 つ組である（集計をまたぐ循環も止める）
@@ -447,8 +454,12 @@ function prepareRecord(request: EvaluationRequest, state: EvaluationState): Prep
         : null;
     state.visiting.delete(key);
     values.set(name, value);
-    // 循環の途中で出た null は、ほかの計算へ使い回さない（同じ宣言でも、その時々の目印で値が変わりうる）
-    if (state.cycleHits === cycleHitsBefore) state.computed.set(key, value);
+    // 循環の途中で出た値は、ほかの計算へ使い回さない（同じ宣言でも、その時々の目印で値が変わりうる）
+    if (state.cycleHits === cycleHitsBefore) {
+      state.computed.set(key, value);
+    } else {
+      cycleValues.add(name);
+    }
     return value;
   }
 
