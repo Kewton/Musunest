@@ -99,7 +99,7 @@ export interface EvaluationRequest {
    * 集計の元になる、**同じインスタンス**のレコード（entity の名前 → そのレコードの並び。M1.2）。
    * 集計を使わない宣言では渡さなくてよい。**「キーが無い」と「空の並び」は別の意味である**——
    * 前者は集計を `null`（読めていない）、後者は 0（読めたが 0 件）にする。
-   * **同じ ID の行は、評価する `record` と同じ中身である前提である**（控えは ID と計算の名前で引く）。
+   * 控えは entity・ID・計算の名前と**レコードの中身の参照**で引く（同じ ID でも中身の違う行は取り違えない）。
    */
   readonly sources?: SourceRecords;
 }
@@ -315,8 +315,12 @@ const forEntity = <T extends { readonly entity: string }>(
 interface EvaluationState {
   /** いま解いている最中の（entity・レコード・計算）の目印。循環を null にして止める */
   readonly visiting: Set<string>;
-  /** 解き終えた（entity・レコード・計算）の値。循環に当たっていないものだけを入れる */
-  readonly computed: Map<string, ComputedValue>;
+  /**
+   * 解き終えた（entity・レコード・計算）の値。循環に当たっていないものだけを入れる。
+   * 鍵の文字列（entity・ID・計算の名前）に加えて、レコードの中身の参照でも分ける——
+   * 同じ ID でも中身の違う行を取り違えないためである。同じオブジェクトなら使い回す。
+   */
+  readonly computed: Map<string, WeakMap<object, ComputedValue>>;
   /** 循環の目印に当たった回数。計算の前後で変わっていれば、その値は循環の途中で出たものとして使い回さない */
   cycleHits: number;
 }
@@ -436,7 +440,7 @@ function prepareRecord(request: EvaluationRequest, state: EvaluationState): Prep
     if (entry === undefined) return null;
     // 目印は「entity・レコード・計算」の 3 つ組である（集計をまたぐ循環も止める）
     const key = `${entityName}\u0000${request.recordId ?? ""}\u0000${name}`;
-    const shared = state.computed.get(key);
+    const shared = state.computed.get(key)?.get(record);
     if (shared !== undefined) {
       values.set(name, shared);
       return shared;
@@ -456,7 +460,12 @@ function prepareRecord(request: EvaluationRequest, state: EvaluationState): Prep
     values.set(name, value);
     // 循環の途中で出た値は、ほかの計算へ使い回さない（同じ宣言でも、その時々の目印で値が変わりうる）
     if (state.cycleHits === cycleHitsBefore) {
-      state.computed.set(key, value);
+      let sharedByRecord = state.computed.get(key);
+      if (sharedByRecord === undefined) {
+        sharedByRecord = new WeakMap<object, ComputedValue>();
+        state.computed.set(key, sharedByRecord);
+      }
+      sharedByRecord.set(record, value);
     } else {
       cycleValues.add(name);
     }
@@ -493,7 +502,7 @@ function evaluateEntity(request: EvaluationRequest, state: EvaluationState): Eva
 export function evaluateRecord(request: EvaluationRequest): Evaluation {
   return evaluateEntity(request, {
     visiting: new Set<string>(),
-    computed: new Map<string, ComputedValue>(),
+    computed: new Map<string, WeakMap<object, ComputedValue>>(),
     cycleHits: 0,
   });
 }
@@ -594,7 +603,7 @@ function evaluateScopeValues(
 export function evaluateScope(request: ScopeEvaluationRequest): Readonly<Record<string, ComputedValue>> {
   return evaluateScopeValues(request, {
     visiting: new Set<string>(),
-    computed: new Map<string, ComputedValue>(),
+    computed: new Map<string, WeakMap<object, ComputedValue>>(),
     cycleHits: 0,
   });
 }
@@ -628,7 +637,7 @@ export function allowsAction(request: EvaluationRequest, when: string): boolean 
 export function holdsExpression(request: EvaluationRequest, expression: string): boolean {
   const prepared = prepareRecord(request, {
     visiting: new Set<string>(),
-    computed: new Map<string, ComputedValue>(),
+    computed: new Map<string, WeakMap<object, ComputedValue>>(),
     cycleHits: 0,
   });
   return prepared === null ? false : holds(expression, prepared.scope);

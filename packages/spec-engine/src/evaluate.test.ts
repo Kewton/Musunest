@@ -1371,6 +1371,43 @@ const itemExpressionComputed = (name: string, expression: string): Computed => (
   type: "number",
 });
 
+const SAME_ID_SOURCE = (order: "subFirst" | "totalFirst"): string => {
+  const entries = [
+    ["  - name: sub", "    entity: item", "    expression: price * qty", "    type: number"].join(
+      "\n",
+    ),
+    ["  - name: total", "    entity: item", "    aggregate:", "      sum: item.sub", "    type: number"].join(
+      "\n",
+    ),
+  ];
+  return [
+    "entities:",
+    "  - name: item",
+    "    fields:",
+    "      price: number",
+    "      qty: number",
+    "views: []",
+    "actions: []",
+    "validations: []",
+    "computed:",
+    ...(order === "subFirst" ? entries : [entries[1]!, entries[0]!]),
+    "permissions: []",
+    "minIdentity:",
+    "  mode: anonymous",
+    "",
+  ].join("\n");
+};
+
+const SAME_ID_SUB_FIRST_APP = await normalized(SAME_ID_SOURCE("subFirst"));
+const SAME_ID_TOTAL_FIRST_APP = await normalized(SAME_ID_SOURCE("totalFirst"));
+
+const sameIdSources = {
+  item: [
+    { id: "i1", data: { price: 2, qty: 5 } },
+    { id: "i2", data: { price: 3, qty: 10 } },
+  ],
+};
+
 describe("同じ（entity・レコード・計算）の値は 1 度だけ解く（Issue #1073）", () => {
   it("3 段の集計を保存済み 200 行で評価できる", () => {
     const evaluation = evaluateRecord({
@@ -1557,21 +1594,52 @@ describe("同じ（entity・レコード・計算）の値は 1 度だけ解く�
         minIdentity: { mode: "anonymous" },
       },
     };
+    const i1 = { l: ["i1"] };
     const evaluation = evaluateRecord({
       app: cyclicApp,
       entity: "item",
-      record: { l: ["i1"] },
+      record: i1,
       clock: scoringClock,
       recordId: "i1",
       sources: {
         item: [
-          { id: "i1", data: { l: ["i1"] } },
+          { id: "i1", data: i1 },
           { id: "i2", data: { l: [] } },
         ],
       },
     });
     expect(evaluation).toEqual({
       computed: { a: 1, b: 2, c: 1 },
+      validations: [],
+    });
+  });
+
+  it("同じ ID でも中身の違う行を取り違えない（審判の再現）", () => {
+    const evaluation = evaluateRecord({
+      app: SAME_ID_SUB_FIRST_APP,
+      entity: "item",
+      record: {},
+      clock: scoringClock,
+      recordId: "i1",
+      sources: sameIdSources,
+    });
+    expect(evaluation).toEqual({
+      computed: { sub: null, total: 40 },
+      validations: [],
+    });
+  });
+
+  it("同じ ID でも中身の違う行を取り違えない（宣言の順を入れ替えても同じ）", () => {
+    const evaluation = evaluateRecord({
+      app: SAME_ID_TOTAL_FIRST_APP,
+      entity: "item",
+      record: {},
+      clock: scoringClock,
+      recordId: "i1",
+      sources: sameIdSources,
+    });
+    expect(evaluation).toEqual({
+      computed: { total: 40, sub: null },
       validations: [],
     });
   });
