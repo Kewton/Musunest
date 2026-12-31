@@ -433,6 +433,56 @@ function judgeAction(test: FixedTest, location: DeclarationLocation, input: RunT
   return compareBoolean(allowed, test.expected, `操作 ${action.name} の条件`);
 }
 
+/**
+ * 保存した後の姿の 1 行を、集計の元に反映する（本番 data-api の `sourcesWithWrittenRecord` と同じ形。
+ * factory から data-api は読み込めないので同じ規則をここに持つ。Issue #1078）。
+ * その entity の行が読めていない（キーが無い）ときは足さない。同じ ID の行があれば差し替え、
+ * 無ければ足す。
+ */
+function withWrittenRow(
+  sources: SourceRecords,
+  entity: string,
+  rowId: string,
+  data: Readonly<Record<string, unknown>>,
+): SourceRecords {
+  const rows = sources[entity];
+  if (rows === undefined) return sources;
+  const written = { id: rowId, data };
+  const replaced = rows.some((row) => row.id === rowId)
+    ? rows.map((row) => (row.id === rowId ? written : row))
+    : [...rows, written];
+  return { ...sources, [entity]: replaced };
+}
+
+/**
+ * 検査の試験の集計の元を、Issue #1078 の表の順で決める（本番は保存した後の姿で検査を評価する）。
+ * 入力の行の ID（`inputContract.rowId`）と、評価の対象の行の ID（`targetRowId`）で次の順に決める:
+ *
+ *   1. 入力の行の ID が無い古い形 … 変えない
+ *   2. 入力の行の ID が同じ entity の参照の行の ID と同じ … その行を入力の中身に差し替える（書き換え）
+ *   3. 評価の対象が入力の行でも `null` でもない … 変えない（対象の指定は書き換えの印ではない）
+ *   4. 上のどれでもない … 入力の行を足す（新しい行。ID は試験の入力の行の ID）
+ */
+function validationSourcesWithInput(
+  test: FixedTest,
+  entity: string,
+  input: RunTestsInput,
+  data: Readonly<Record<string, unknown>>,
+  sources: SourceRecords,
+): SourceRecords {
+  const contract = test.inputContract;
+  if (contract === undefined) return sources;
+  const rowId = contract.rowId;
+  const sameEntityRowIds = new Set<string>();
+  for (const row of test.referenceData) {
+    if (row.rowId === undefined) continue;
+    if (resolveReferenceEntity(row.target, input) === entity) sameEntityRowIds.add(row.rowId);
+  }
+  if (sameEntityRowIds.has(rowId)) return withWrittenRow(sources, entity, rowId, data);
+  if (contract.targetRowId !== null && contract.targetRowId !== rowId) return sources;
+  return withWrittenRow(sources, entity, rowId, data);
+}
+
 /** 検査（`validate`）を評価する。結び付けた検査が落ちたかどうかを期待と比べる */
 function judgeValidation(test: FixedTest, location: DeclarationLocation, input: RunTestsInput): Verdict {
   const validation = input.app.spec.validations.find(
@@ -449,12 +499,13 @@ function judgeValidation(test: FixedTest, location: DeclarationLocation, input: 
   if (problem !== null) return { kind: problem.kind, detail: problem.detail };
   const clock = fixedClock(test.clock);
   const recordId = test.inputContract?.targetRowId ?? test.inputContract?.rowId;
+  const evaluationSources = validationSourcesWithInput(test, validation.entity, input, mapped.values, sources);
   const evaluation = evaluateRecord({
     app: input.app,
     entity: validation.entity,
     record: mapped.values,
     clock,
-    sources,
+    sources: evaluationSources,
     ...(recordId === undefined ? {} : { recordId }),
   });
   const failed = evaluation.validations.includes(validation.name);
