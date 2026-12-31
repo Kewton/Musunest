@@ -2781,4 +2781,71 @@ describe("旗 ids on：C3 の形のやり直しは、2 回目が省いた判定�
       expectSameKeySet(record ?? {}, OLD_C3_KEYS);
     }
   });
+
+  it.each([
+    [
+      "拒否の種類が知らない値",
+      { requirementId: "R2", verdict: "reject", kind: "unknown-kind", quote: "R2 の項目を一覧で見られる。" },
+    ],
+    [
+      "受理に種類が付いている",
+      { requirementId: "R2", verdict: "accept", kind: "missing-target", quote: null },
+    ],
+    [
+      "受理に引用が付いている",
+      { requirementId: "R2", verdict: "accept", kind: null, quote: "R2 の項目を一覧で見られる。" },
+    ],
+    [
+      "引用が空白だけ",
+      { requirementId: "R2", verdict: "reject", kind: "missing-target", quote: "   " },
+    ],
+  ] as const)("2 回目が判定を省き、1 回目のその要件が誤り（%s）なら補わず落とす", async (_label, badJudgment) => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        badJudgment,
+        rejectOf("R3", "weak-verification"),
+        accept("R4"),
+        accept("R5"),
+      ],
+    };
+    const second = {
+      judgments: [accept("R1"), rejectOf("R3", "weak-verification"), accept("R4"), accept("R5")],
+    };
+    const { outcome } = await runOutputs([
+      negative(first, "1 回目の誤った判定をスキーマ照合を通さず形の検査へ渡す負例"),
+      second,
+    ]);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure).toEqual({
+      kind: "malformed",
+      attempts: 2,
+      problems: [{ field: "requirements[1]", message: "判定が無い要件がある" }],
+    });
+  });
+
+  it("決まり「1 回目に対象の外の判定が 1 件あっても、ほかの要件は 1 回目から補われて束が通る」", async () => {
+    const first = {
+      judgments: [
+        accept("R1"),
+        accept("R2"),
+        rejectOf("R3", "weak-verification"),
+        accept("R4"),
+        accept("R5"),
+        accept("R9"),
+      ],
+    };
+    const second = { judgments: [accept("R2")] };
+    const { outcome } = await runOutputs([first, second]);
+    if (!outcome.ok) throw new Error("通るはず");
+    expect(outcome.value.judgments).toEqual([
+      c3RetryAcceptJudgment("R1"),
+      c3RetryAcceptJudgment("R2"),
+      rejectOf("R3", "weak-verification"),
+      c3RetryAcceptJudgment("R4"),
+      c3RetryAcceptJudgment("R5"),
+    ]);
+    expect(outcome.value.judgments.some((judgment) => judgment.requirementId === "R9")).toBe(false);
+  });
 });
