@@ -13,17 +13,25 @@
 //
 // ここは Cloudflare にもストレージにも触れない（呼ぶ側が渡す値だけで決まる）。
 
-import type { Entity, FieldDeclaration, NormalizedAppSpec } from "@musunest/appspec-schema";
+import type {
+  Aggregate,
+  Entity,
+  FieldDeclaration,
+  NormalizedAppSpec,
+  RowComputed,
+} from "@musunest/appspec-schema";
 import {
   DATE_VALUE_PATTERN,
   enumDefault,
   fieldKind,
   fieldTarget,
+  isComputedExpression,
   isEnumField,
+  isRowComputed,
 } from "@musunest/appspec-schema";
 import type { RecordData, RecordValue } from "@musunest/app-do";
-import type { Clock } from "@musunest/spec-engine";
-import { evaluateRecord } from "@musunest/spec-engine";
+import type { AstNode, Clock, SourceRecords } from "@musunest/spec-engine";
+import { evaluateRecord, readExpression } from "@musunest/spec-engine";
 
 // 参照（`ref`・参照 list）の検査は references.ts にある。**入力の検査の一部**（型 → 参照）なので、
 // 呼ぶ側（app-api.ts）が入力の検査だけを読めば済むように、この入口からも読めるようにする
@@ -66,6 +74,17 @@ export interface InputRequest {
   readonly input: Readonly<Record<string, unknown>>;
   /** 差し込む時計（Q17）。M1.1 の値は時計に依らないが、境界はここを通す */
   readonly clock: Clock;
+  /**
+   * 検査の式が集計に（間接にも）届くときに渡す、集計の元のレコード。
+   * **届かない宣言では渡さなくてよい**（呼ぶ側も読まない）。
+   */
+  readonly sources?: SourceRecords;
+  /**
+   * 書き換える行の ID。追加ではまだ ID が無いので `null` を渡す——
+   * `this` を指す集計は 0 件として数え、`null`（値が求まらない）にしない。
+   * 省略したときは従来どおり、ID なしのまま評価する。
+   */
+  readonly recordId?: string | null;
 }
 
 const isFiniteNumber = (value: unknown): value is number =>
@@ -158,19 +177,135 @@ export function checkInputTypes(
 }
 
 /**
+ * 追加のときの、まだ存在しないレコードの ID。**保存された参照の ID は空文字にならない**
+ * （型の検査と参照の検査が断る）ので、`this` と比べる条件に合う行は 0 件になる。
+ */
+const NEW_RECORD_ID = "";
+
+/** 式が読む名前（項目・計算）。関数の名前は値ではないので含めない */
+function expressionNames(expression: string): readonly string[] {
+  const read = readExpression(expression);
+  if (!read.ok) return [];
+  const names: string[] = [];
+  const visit = (node: AstNode): void => {
+    switch (node.kind) {
+      case "name":
+        names.push(node.name);
+        break;
+      case "unary":
+        visit(node.operand);
+        break;
+      case "binary":
+        visit(node.left);
+        visit(node.right);
+        break;
+      case "call":
+        for (const argument of node.args) visit(argument);
+        break;
+      default:
+        break;
+    }
+  };
+  visit(read.ast);
+  return names;
+}
+
+/**
+ * 検査の式が集計に（間接にも）届くときに、評価へ渡すべき集計の元の entity を返す。
+ * 届かなければ空——**集計を使わない宣言では一覧を読まない**。
+ *
+ * **始まりの entity 自身も、集計が自分へ戻るときは入れる。** `aggregateSourceEntities` は
+ * 始まりの entity を結果に入れないので、そのままでは自分を数える集計・2 段で自分へ戻る集計で
+ * 自分の行が漏れる。
+ */
+export function validationAggregateSourceEntities(
+  app: NormalizedAppSpec,
+  entityName: string,
+): readonly string[] {
+  const computedByEntity = new Map<string, ReadonlyMap<string, RowComputed>>();
+  const rowComputedOf = (entity: string): ReadonlyMap<string, RowComputed> => {
+    const cached = computedByEntity.get(entity);
+    if (cached !== undefined) return cached;
+    const map = new Map<string, RowComputed>();
+    for (const entry of app.spec.computed) {
+      if (!isRowComputed(entry) || entry.entity !== entity || entry.type === "boolean") continue;
+      map.set(entry.name, entry);
+    }
+    computedByEntity.set(entity, map);
+    return map;
+  };
+
+  const sources = new Set<string>();
+  const visited = new Set<string>();
+
+  function visitExpression(entity: string, expression: string): void {
+    for (const name of expressionNames(expression)) visitName(entity, name);
+  }
+
+  function visitName(entity: string, name: string): void {
+    const entry = rowComputedOf(entity).get(name);
+    if (entry === undefined) return;
+    const key = `${entity}\u0000${name}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+    if (isComputedExpression(entry)) visitExpression(entity, entry.expression);
+    else visitAggregate(entry.aggregate);
+  }
+
+  function visitAggregate(aggregate: Aggregate): void {
+    sources.add(aggregate.entity);
+    if (aggregate.name !== null) visitName(aggregate.entity, aggregate.name);
+  }
+
+  for (const validation of app.spec.validations) {
+    if (validation.entity !== entityName) continue;
+    visitExpression(entityName, validation.expression);
+  }
+  return [...sources];
+}
+
+/**
+ * 書き換えのとき、集計の元に自分の行があれば**保存されている古い値ではなく、これから書く値**に
+ * 差し替える。追加（`recordId` が文字列でない）では自分の行はまだ無いので何もしない。
+ */
+function sourcesWithWrittenRecord(
+  sources: SourceRecords,
+  entity: Entity,
+  data: RecordData,
+  recordId: string | null | undefined,
+): SourceRecords {
+  if (typeof recordId !== "string") return sources;
+  const rows = sources[entity.name];
+  if (rows === undefined) return sources;
+  const written = { id: recordId, data };
+  const replaced = rows.some((row) => row.id === recordId)
+    ? rows.map((row) => (row.id === recordId ? written : row))
+    : [...rows, written];
+  return { ...sources, [entity.name]: replaced };
+}
+
+/**
  * 入力の検査を、決められた順で行う。**型で断ったら検査の式を評価しない。**
  * 通った入力と計算の値だけを返す（保存は呼ぶ側）。
  */
 export function checkInput(request: InputRequest): InputDecision {
-  const { app, entity, input, clock } = request;
+  const { app, entity, input, clock, sources, recordId } = request;
   const typed = checkInputTypes(entity, input);
   if (!typed.ok) return { ok: false, fields: typed.fields, validations: [] };
 
+  const evaluationSources =
+    sources === undefined ? undefined : sourcesWithWrittenRecord(sources, entity, typed.data, recordId);
   const evaluation = evaluateRecord({
     app,
     entity: entity.name,
     record: typed.data,
     clock,
+    ...(recordId === null
+      ? { recordId: NEW_RECORD_ID }
+      : recordId === undefined
+        ? {}
+        : { recordId }),
+    ...(evaluationSources === undefined ? {} : { sources: evaluationSources }),
   });
   if (evaluation.validations.length > 0) {
     return { ok: false, fields: [], validations: evaluation.validations };

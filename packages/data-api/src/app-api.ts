@@ -85,7 +85,12 @@ import {
   settleSourceEntities,
   wholeYenFields,
 } from "@musunest/spec-engine";
-import { checkInput, checkReferences } from "./input.js";
+import {
+  checkInput,
+  checkInputTypes,
+  checkReferences,
+  validationAggregateSourceEntities,
+} from "./input.js";
 
 // ── 依存（I/O の実体は adapter が渡す） ──────────────────────────────
 
@@ -951,6 +956,25 @@ async function loadSources(
 }
 
 /**
+ * 入力の検査（`validation`）が集計に（間接にも）届くときだけ、その集計の元のレコードを読む。
+ * 届かない宣言では 1 つも読まない——**保存のときの一覧の読み出しの回数を増やさない**。
+ */
+async function loadValidationSources(
+  deps: DataApiDeps,
+  app: NormalizedAppSpec,
+  entity: string,
+): Promise<SourceRecords | undefined> {
+  const names = validationAggregateSourceEntities(app, entity);
+  if (names.length === 0) return undefined;
+  const sources: Record<string, readonly SourceRecord[]> = {};
+  for (const name of names) {
+    const rows = await deps.records.list(name);
+    sources[name] = rows.map((row) => ({ id: row.id, data: row.data }));
+  }
+  return sources;
+}
+
+/**
  * その entity の精算（誰が誰へいくら）を求める。**宣言していなければ `undefined`**（応答に欄を載せない）。
  * 読めなかった支出の行があれば `null` にする——**空の並び（送金が要らない）に読み替えない**
  * （`computed` の `null` と同じ約束である）。
@@ -1191,7 +1215,18 @@ async function createFromActionInput(
   const whole = checkWholeYen(app, entity, input);
   if (!whole.ok) return fail("INPUT_REJECTED", whole.fields);
 
-  const decided = checkInput({ app, entity, input, clock: deps.clock });
+  // 検査の式が集計に（間接にも）届くときだけ、集計の元を読んで渡す（届かなければ読まない）
+  const validationSources = checkInputTypes(entity, input).ok
+    ? await loadValidationSources(deps, app, entity.name)
+    : undefined;
+  const decided = checkInput({
+    app,
+    entity,
+    input,
+    clock: deps.clock,
+    recordId: null,
+    ...(validationSources === undefined ? {} : { sources: validationSources }),
+  });
   if (!decided.ok) {
     return fail("INPUT_REJECTED", decided.fields, decided.validations, messagesOf(app, decided.validations));
   }
@@ -1249,7 +1284,19 @@ async function updateFromAction(
   // 置換する**レコード全体**に、型 → 計算 → 検査の式（input.ts）と、参照の検査（#106）を適用する
   const whole = checkWholeYen(app, entity, next.data);
   if (!whole.ok) return fail("INPUT_REJECTED", whole.fields);
-  const decided = checkInput({ app, entity, input: next.data, clock: deps.clock });
+  // 書き換え（全項目の置換も `set` も、ここへ来るレコード全体）でも集計の元を渡す。
+  // 自分の行は checkInput がこれから書く値に差し替えて数える
+  const validationSources = checkInputTypes(entity, next.data).ok
+    ? await loadValidationSources(deps, app, entity.name)
+    : undefined;
+  const decided = checkInput({
+    app,
+    entity,
+    input: next.data,
+    clock: deps.clock,
+    recordId: target.id,
+    ...(validationSources === undefined ? {} : { sources: validationSources }),
+  });
   if (!decided.ok) {
     return fail("INPUT_REJECTED", decided.fields, decided.validations, messagesOf(app, decided.validations));
   }
