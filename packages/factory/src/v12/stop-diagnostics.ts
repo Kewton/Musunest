@@ -98,6 +98,11 @@ export interface C3StopDiagnostic {
   /** 応答を観測したか（偽のとき `missing` の空は「欠落 0」ではなく未観測） */
   readonly observed: boolean;
   readonly status: C3Status;
+  /**
+   * 2 回目の応答で欠けた判定を 1 回目の応答から補った要件 ID（対象の順。Issue #1086）。
+   * 補った試行だけにこの欄を付け、補わなかった記録には欄を出さない（変更前と同じ直列化にする）。
+   */
+  readonly filled_from_first?: readonly string[];
 }
 
 export type StopDiagnostic = C2StopDiagnostic | C3StopDiagnostic;
