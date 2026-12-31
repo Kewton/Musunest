@@ -2766,7 +2766,7 @@ test("#513 (i) 採点のコードに通信の import（http・https・net・fetc
 });
 
 // ── #513 の後段：工場の dist（#505〜#510。先に pnpm build）と採点の道具の定数・記録の形・規則の台帳が一致すること
-import { CARRY_OVER_SOURCES, DECL_CHECK_LIMIT, V11A_APPROVED_LIMITS, V11A_OUTPUT_STAGES, V11A_RECORDS, V1_OUTPUT_STAGES } from "./score-agent.mjs";
+import { CARRY_OVER_SOURCES, DECL_CHECK_LIMIT, PLAN_STAGE_IDS, UNRECORDED_OUTPUT_STAGES, V11A_APPROVED_LIMITS, V11A_OUTPUT_STAGES, V11A_RECORDS, V1_OUTPUT_STAGES, limitsApproved, outputLimitsOf } from "./score-agent.mjs";
 const factoryDist = join(repo, "packages/factory/dist");
 assert.ok(existsSync(join(factoryDist, "record.js")), "工場の dist が無い（pnpm build を先に）");
 const distModule = (rel) => import(pathToFileURL(join(factoryDist, rel)).href);
@@ -2775,7 +2775,14 @@ test("#513 (a) BUILD_STAGE_IDS が工場の dist の STAGE_IDS と同じ並び�
   const record = await distModule("record.js"), limits = await distModule("limits.js");
   assert.deepEqual(BUILD_STAGE_IDS, [...record.STAGE_IDS]);
   assert.equal(record.STAGE_IDS.length, 21);
-  assert.deepEqual([...V1_OUTPUT_STAGES, ...V11A_OUTPUT_STAGES], [...limits.OUTPUT_STAGES]);
+  assert.deepEqual([...V1_OUTPUT_STAGES, ...V11A_OUTPUT_STAGES, ...UNRECORDED_OUTPUT_STAGES], [...limits.OUTPUT_STAGES]);
+  // 条件に写さない呼び出しは、記録の段にも、条件の上限の欄にも現れない（#1071）
+  for (const k of UNRECORDED_OUTPUT_STAGES) assert.ok(!record.STAGE_IDS.includes(k), k);
+  for (const effort of Object.keys(limits.STAGE_MAX_OUTPUT_TOKENS)) {
+    const split = outputLimitsOf(limits.STAGE_MAX_OUTPUT_TOKENS[effort]);
+    assert.deepEqual(Object.keys({ ...split.v1, ...split.v11a }).sort(), [...V1_OUTPUT_STAGES, ...V11A_OUTPUT_STAGES].sort(), effort);
+    assert.equal(limitsApproved(split.v11a), true, effort);
+  }
   for (const effort of Object.keys(limits.STAGE_MAX_OUTPUT_TOKENS)) for (const k of V11A_OUTPUT_STAGES) assert.equal(limits.STAGE_MAX_OUTPUT_TOKENS[effort][k], V11A_APPROVED_LIMITS[k], `${effort} ${k}`);
   const carry = await distModule("v11a/carry-over.js"), bundle = await distModule("v11a/bundle-v11a.js");
   assert.deepEqual(CARRY_OVER_SOURCES, [...carry.CARRY_OVER_ORIGINS]);
@@ -4959,7 +4966,9 @@ test("#633 README と台帳：§9 の後ろ（末尾）の新しい節 §10 に�
   for (const h of heads) assert.ok(h.trimEnd().endsWith("| 最初の上流の落ち |"), "列は表の末尾");
   const data = tables.filter((l) => /^\| [MN]-?\d/.test(l));
   assert.ok(data.length >= 20);
-  for (const l of data) assert.ok(l.trimEnd().endsWith("| 未転記 |"), l.slice(0, 20));
+  // 列の値は 02 §1 の決まり：採点の first_upstream_failure の段の ID・「なし」・「未転記」のどれか（#1071。値＝要件 ID・題材の言葉は書かない）
+  const allowed = ["未転記", "なし", ...PLAN_STAGE_IDS, ...BUILD_STAGE_IDS];
+  for (const l of data) assert.ok(allowed.includes(l.trimEnd().split("|").at(-2).trim()), l.slice(0, 20));
 });
 
 // ── #638：v1.2 の段の走りの採点（条件 v8・旗の組の照合・1 段先の副指標・段だけの対の比較の v1.2 の群・匿名の口）。README §10.8
