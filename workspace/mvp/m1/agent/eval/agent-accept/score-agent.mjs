@@ -1998,6 +1998,11 @@ export const V1_OUTPUT_STAGES = ["surface", "questions", "requirements", "revers
 /** v1.1α の出力の 4 段（#505 が OUTPUT_STAGES に足す）と、A1 で承認した上限（3 つの effort で同じ値） */
 export const V11A_OUTPUT_STAGES = ["name-table", "semantic-check", "test-spec", "decl-check"];
 export const V11A_APPROVED_LIMITS = { "name-table": 32768, "semantic-check": 16384, "test-spec": 32768, "decl-check": 16384 };
+/**
+ * 工場の OUTPUT_STAGES のうち、条件に上限を写さない呼び出しの名前（#967 の finding-check。逆照合の中の呼び出しで、記録の段（STAGE_IDS）ではない）。
+ * 承認した 4 段（V11A_OUTPUT_STAGES）には足さない——足すと、前の計測の条件と比べられなくなる。上限の違いは工場の dist の指紋に出る（#1071）
+ */
+export const UNRECORDED_OUTPUT_STAGES = ["finding-check"];
 /** A5（#510）の停止の名前（段:種類）と、点検の枯渇で止まった本（stop_reason が limit で、verification の記録の枯渇が 1 以上） */
 export const V11A_STOP_NAMES = ["name-table:unmet", "semantic-check:malformed", "test-spec:unmet", "decl-check:malformed", "carry-over:unmet"];
 export const DECL_CHECK_LIMIT = "decl-check:limit";
