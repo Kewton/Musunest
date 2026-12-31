@@ -15439,4 +15439,57 @@ describe("Plan の段の上限の上書きと、判定の上限の予約（Issue
     expect(reserves.some((value) => Math.abs(value - expected) < 1e-12)).toBe(true);
     expect(reserves.some((value) => Math.abs(value - expectedDefault) < 1e-12)).toBe(false);
   });
+
+  it("確かめ役の口にも callTimeoutMs が渡り、確かめの呼び出しがその待ち時間で timeout になる（Issue #1066）", async () => {
+    vi.useFakeTimers();
+    try {
+      const recording = createRecordingClient([
+        structured(FC_LIST),
+        structured({ uncovered: [{ start: 0, end: 9 }] }),
+      ]);
+      let findingCheckCalls = 0;
+      let onStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        onStarted = resolve;
+      });
+      const base = recording.client;
+      const client: LlmClient = {
+        async callStructured<T>(request: LlmStructuredRequest) {
+          if (request.schemaName === FINDING_CHECK_SCHEMA_NAME) {
+            findingCheckCalls += 1;
+            if (findingCheckCalls === 1) onStarted();
+            // 1,000ms 後に carried を返す。確かめ役の口の待ち時間が短ければ、その前に打ち切られる
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(() => resolve(), 1_000);
+              request.signal?.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(timer);
+                },
+                { once: true },
+              );
+            });
+            return { output: findingCarried("R-2") as T, usage: undefined };
+          }
+          return base.callStructured<T>(request);
+        },
+        callWithTools: (request: LlmToolRequest) => base.callWithTools(request),
+      };
+      const promise = runPlan(
+        makePlanInput(client, createFakeJudge({}), ANSWER_NONE, {
+          source: FC_SOURCE,
+          callTimeoutMs: 100,
+          limits: { ...AGENT_LIMITS, callCount: 2 },
+        }),
+      );
+      await started;
+      await vi.advanceTimersByTimeAsync(10_000);
+      const result = await promise;
+      expect(result.kind).toBe("stopped");
+      const entry = result.reverseCheckTrace?.findingChecks?.[0];
+      expect(entry?.trials[0]?.failure).toBe("timeout");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

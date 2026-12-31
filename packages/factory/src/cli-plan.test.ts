@@ -6878,6 +6878,8 @@ async function runTablePlanOnly(input: {
     readonly model: string;
     readonly maxOutputTokens?: number;
   }) => Judge;
+  readonly makeJevJudge?: (options: { readonly apiKey: string }) => Judge;
+  readonly documents?: typeof SAMPLE_DOCUMENTS;
 }): Promise<{ readonly code: number; readonly lines: readonly string[]; readonly routing: ReturnType<typeof createJudgeRoutingClient> }> {
   const routing = createJudgeRoutingClient(input.stageCalls);
   const lines: string[] = [];
@@ -6904,9 +6906,10 @@ async function runTablePlanOnly(input: {
     makeDirectory: async (path) => {
       await fs.mkdir(path, { recursive: true });
     },
-    loadDocuments: async () => [],
+    loadDocuments: async () => input.documents ?? [],
     makeClient: () => input.client ?? routing.client,
     ...(input.makeLlmJudge === undefined ? {} : { makeLlmJudge: input.makeLlmJudge }),
+    ...(input.makeJevJudge === undefined ? {} : { makeJevJudge: input.makeJevJudge }),
     now: () => 0,
     log: (line) => lines.push(line),
   });
@@ -6960,6 +6963,11 @@ function tablePlanOnlyCalls(): RecordedCall[] {
     structured(QUESTIONS_THREE),
     structured(SURFACE_CLEAR),
   ];
+}
+
+/** 再点検（P3 の申告の独立の再点検）の判定の要求か（Issue #1066） */
+function isRecheckJudgeRequest(request: JudgeRequest): boolean {
+  return Object.keys(request.questions).some((name) => name.startsWith("plan-recheck-"));
 }
 
 describe("OpenRouter の Plan のモデルごとの表（Issue #1060）", () => {
@@ -7525,6 +7533,100 @@ describe("OpenRouter の Plan のモデルごとの表（Issue #1060）", () => 
       expect(checked.resultConditions, c.label).not.toHaveProperty("openrouter_model_limits");
       expect(checked.judgeOptions, c.label).toEqual(control.judgeOptions);
       for (const options of checked.judgeOptions) expect("maxOutputTokens" in options).toBe(false);
+    }
+  });
+
+  it("Jev の鍵がある走りで Jev が失敗したとき、Plan の判定と再点検は表の上限で LLM の判定へ落ちる（Issue #1066）", async () => {
+    const dir = `${directory}/issue-1066-jev-fallback`;
+    const claimSurface = {
+      ambiguities: [],
+      unwritable: [
+        { id: "U-0", requirementId: "R-1", part: "部分", constraintIds: ["記録"], reason: "理由", alternative: "代案" },
+      ],
+    };
+    const llmJudgeCalls: { readonly maxOutputTokens: number | undefined; readonly recheck: boolean }[] = [];
+    let jevCalls = 0;
+    let jevRecheckCalls = 0;
+    const makeLlmJudge = (options: {
+      readonly client: LlmClient;
+      readonly model: string;
+      readonly maxOutputTokens?: number;
+    }): Judge => {
+      const inner = createFakeJudge(
+        {
+          ...catalogAnswers(),
+          ...coverAnswers([]),
+          [surfaceRecheckKindQuestionName(0)]: choice("vocabulary-hole", 0.9),
+          [surfaceRecheckEvidenceQuestionName(0)]: choice("記録", 0.9),
+        },
+        { model: options.model },
+      );
+      return {
+        ...inner,
+        async judge(request: JudgeRequest): Promise<JudgeResponse> {
+          llmJudgeCalls.push({
+            maxOutputTokens: options.maxOutputTokens,
+            recheck: isRecheckJudgeRequest(request),
+          });
+          return inner.judge(request);
+        },
+      };
+    };
+    const makeJevJudge = (): Judge => ({
+      source: "jev",
+      async judge(request: JudgeRequest): Promise<JudgeResponse> {
+        jevCalls += 1;
+        if (isRecheckJudgeRequest(request)) jevRecheckCalls += 1;
+        throw new JevAdapterError("invalidRequest", "JEV-FAIL", 422);
+      },
+    });
+    const run = await runTablePlanOnly({
+      dir,
+      stageCalls: [
+        structured(REQUIREMENT_LIST_OUTPUT),
+        structured(REVERSE_CHECK_OUTPUT),
+        structured(claimSurface),
+      ],
+      env: { [OPENROUTER_API_KEY_ENV]: "or-FAKE", [JEV_API_KEY_ENV]: "jev-FAKE" },
+      makeLlmJudge,
+      makeJevJudge,
+      documents: SAMPLE_DOCUMENTS,
+    });
+    expect(run.code, run.lines.join("\n")).toBe(EXIT_OK);
+    // 主（Jev）が呼ばれ、失敗したので LLM の判定へ落ちている
+    expect(jevCalls).toBeGreaterThan(0);
+    expect(llmJudgeCalls.some((call) => !call.recheck)).toBe(true);
+    // 再点検は主（Jev）を使わず、LLM の判定を直接呼ぶ
+    expect(llmJudgeCalls.some((call) => call.recheck)).toBe(true);
+    expect(jevRecheckCalls).toBe(0);
+    // Plan の判定（主からの落とし先）も再点検も、表の上限 16,384 で作られる
+    for (const call of llmJudgeCalls) expect(call.maxOutputTokens).toBe(16_384);
+  });
+
+  it("表のモデル名でも、OpenAI・Ollama の medium を指定した --plan・--plan-only は断られない（Issue #1066）", () => {
+    for (const provider of ["openai", "ollama"] as const) {
+      for (const planFlag of ["--plan", "--plan-only"] as const) {
+        const parsed = parseCliArguments([
+          "--",
+          "request.txt",
+          "--out",
+          `${directory}/issue-1066-nontable-medium-${provider}-${planFlag.slice(2)}`,
+          planFlag,
+          "--provider",
+          provider,
+          "--model",
+          OPENROUTER_TABLE_MODEL,
+          "--effort",
+          "medium",
+          "--answers",
+          "answers.json",
+        ]);
+        expect("error" in parsed, `${provider} ${planFlag}`).toBe(false);
+        if ("error" in parsed) continue;
+        expect(parsed.provider).toBe(provider);
+        expect(parsed.model).toBe(OPENROUTER_TABLE_MODEL);
+        expect(parsed.effort).toBe("medium");
+      }
     }
   });
 });
