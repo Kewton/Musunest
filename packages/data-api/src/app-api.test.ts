@@ -4020,9 +4020,14 @@ const UNUSED_AGGREGATE_SOURCE = [
   "  - name: note",
   "    fields:",
   "      text: string",
+  "  - name: summary",
+  "    fields:",
+  "      noteCount: number",
   "views:",
   "  - name: noteList",
   "    entity: note",
+  "  - name: summaryList",
+  "    entity: summary",
   "actions:",
   "  - name: addNote",
   "    entity: note",
@@ -4033,6 +4038,9 @@ const UNUSED_AGGREGATE_SOURCE = [
   "  - name: notEmpty",
   "    entity: note",
   '    expression: text != ""',
+  "  - name: summarySane",
+  "    entity: summary",
+  "    expression: noteCount >= 0",
   "computed:",
   "  - name: noteCount",
   "    entity: note",
@@ -4377,6 +4385,78 @@ describe("集計を使う入力の検査（Issue #1065）", () => {
     });
     expect(updated.ok).toBe(true);
     expect(listCallsOf(h.records)).toEqual([]);
+  });
+
+  it("別の entity の検査の式がこの entity の集計と同じ名前でも、この entity の保存で一覧を読まない", async () => {
+    const h = aggregateHarness(UNUSED_AGGREGATE_APP, UNUSED_AGGREGATE_JSON);
+    h.records.calls.length = 0;
+    const created = await createFromAction(h.deps, INSTANCE, "addNote", { text: "メモ" });
+    expect(created.ok).toBe(true);
+    // summary の検査 `noteCount >= 0` の noteCount は summary の項目である。
+    // note を保存するときに summary の検査まで辿り、note の集計 noteCount の一覧を読まない
+    expect(listCallsOf(h.records)).toEqual([]);
+  });
+
+  it("型の検査で断るときは、集計元の一覧を読まない（create・update）", async () => {
+    const h = aggregateHarness(COUNT_SUM_APP, COUNT_SUM_JSON);
+    h.records.calls.length = 0;
+    const rejectedCreate = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      capacity: "bad",
+      sumLimit: 100,
+    });
+    expect(rejectedCreate.ok).toBe(false);
+    if (!rejectedCreate.ok) {
+      expect(rejectedCreate.failure.error).toBe("INPUT_REJECTED");
+      expect(rejectedCreate.failure.fields).toEqual(["capacity"]);
+      expect(rejectedCreate.failure.validations).toEqual([]);
+    }
+    expect(listCallsOf(h.records)).toEqual([]);
+
+    const created = await createFromAction(h.deps, INSTANCE, "addEvent", {
+      name: "大会",
+      capacity: 5,
+      sumLimit: 100,
+    });
+    expect(created.ok).toBe(true);
+    const eventId = created.ok ? rowOf(created.body).id : "";
+
+    h.records.calls.length = 0;
+    const rejectedUpdate = await createFromAction(h.deps, INSTANCE, "editEvent", {
+      id: eventId,
+      name: "大会",
+      capacity: "bad",
+      sumLimit: 100,
+    });
+    expect(rejectedUpdate.ok).toBe(false);
+    if (!rejectedUpdate.ok) {
+      expect(rejectedUpdate.failure.error).toBe("INPUT_REJECTED");
+      expect(rejectedUpdate.failure.fields).toEqual(["capacity"]);
+      expect(rejectedUpdate.failure.validations).toEqual([]);
+    }
+    expect(listCallsOf(h.records)).toEqual([]);
+  });
+
+  it("追加では、同じ entity の集計がこれから足す行を含む（保存した後の姿で判定する）", async () => {
+    const h = aggregateHarness(SELF_AGGREGATE_APP, SELF_AGGREGATE_JSON);
+    // 新しい行を足して数えると 12 <= 10 が偽。足さなければ 0 <= 10 で通ってしまう
+    const rejected = await createFromAction(h.deps, INSTANCE, "addItem", {
+      label: "品物",
+      weight: 12,
+      limit: 10,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) return;
+    expect(rejected.failure.validations).toEqual(["totalWeightWithinLimit"]);
+    expect(h.records.rows).toHaveLength(0);
+
+    const accepted = await createFromAction(h.deps, INSTANCE, "addItem", {
+      label: "品物",
+      weight: 8,
+      limit: 10,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(h.records.rows).toHaveLength(1);
   });
 
   it("集計を使う検査では、保存 1 回あたり、検査と応答で集計元を読む", async () => {

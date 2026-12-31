@@ -646,9 +646,14 @@ const UNUSED_AGGREGATE_INPUT_SOURCE = [
   "  - name: note",
   "    fields:",
   "      text: string",
+  "  - name: summary",
+  "    fields:",
+  "      noteCount: number",
   "views:",
   "  - name: noteList",
   "    entity: note",
+  "  - name: summaryList",
+  "    entity: summary",
   "actions:",
   "  - name: addNote",
   "    entity: note",
@@ -656,6 +661,9 @@ const UNUSED_AGGREGATE_INPUT_SOURCE = [
   "  - name: notEmpty",
   "    entity: note",
   '    expression: text != ""',
+  "  - name: summarySane",
+  "    entity: summary",
+  "    expression: noteCount >= 0",
   "computed:",
   "  - name: noteCount",
   "    entity: note",
@@ -687,6 +695,13 @@ describe("集計の元のレコードを渡す検査（Issue #1065）", () => {
   it("検査が集計に直接届くときだけ、集計元の entity を返す", () => {
     expect(validationAggregateSourceEntities(EVENT_COUNT_APP, "event")).toEqual(["entry"]);
     expect(validationAggregateSourceEntities(UNUSED_AGGREGATE_INPUT_APP, "note")).toEqual([]);
+  });
+
+  it("別の entity の検査の式の名前が、この entity の集計の名前と重なっても、この entity の集計元に混ぜない", () => {
+    // summary の検査 `noteCount >= 0` の noteCount は summary の項目である。
+    // note を保存するときに summary の検査まで辿り、note の計算 noteCount（集計）を拾わない
+    expect(validationAggregateSourceEntities(UNUSED_AGGREGATE_INPUT_APP, "note")).toEqual([]);
+    expect(validationAggregateSourceEntities(UNUSED_AGGREGATE_INPUT_APP, "summary")).toEqual([]);
   });
 
   it("検査が式の計算をたどって間接的に集計へ届いても、集計元を返す", () => {
@@ -745,15 +760,25 @@ describe("集計の元のレコードを渡す検査（Issue #1065）", () => {
     expect(accepted.ok).toBe(true);
   });
 
-  it("自分の行を含む集計でも、追加では自分の行を足さず 0 件から数える", () => {
+  it("自分の行を含む集計では、追加でもこれから足す行を数える（足さないと結果が変わる値）", () => {
     const item = entityFrom(SELF_SUM_APP, "item");
-    const accepted = checkInput({
+    const base = {
       app: SELF_SUM_APP,
       entity: item,
-      input: { label: "品物", weight: 5, limit: 10 },
       clock: CLOCK,
       recordId: null,
       sources: { item: [] },
+    };
+    // 新しい行を足して数えると 12 <= 10 が偽。足さなければ 0 <= 10 で通ってしまう
+    const rejected = checkInput({
+      ...base,
+      input: { label: "品物", weight: 12, limit: 10 },
+    });
+    expect(rejected).toEqual({ ok: false, fields: [], validations: ["totalWeightWithinLimit"] });
+
+    const accepted = checkInput({
+      ...base,
+      input: { label: "品物", weight: 8, limit: 10 },
     });
     expect(accepted.ok).toBe(true);
   });

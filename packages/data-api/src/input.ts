@@ -265,8 +265,10 @@ export function validationAggregateSourceEntities(
 }
 
 /**
- * 書き換えのとき、集計の元に自分の行があれば**保存されている古い値ではなく、これから書く値**に
- * 差し替える。追加（`recordId` が文字列でない）では自分の行はまだ無いので何もしない。
+ * これから書く行を、集計の元に反映する（**保存した後の姿で判定する**）。
+ * 書き換えでは自分の行を保存されている古い値ではなく新しい値に差し替え、追加ではこれから足す行を加える。
+ * 追加の行の ID は `NEW_RECORD_ID`（空文字）——**自分を指す集計（`this`）は、参照の ID が
+ * 空文字にならないので 0 件のまま**である。`recordId` が省略されたときは何もしない。
  */
 function sourcesWithWrittenRecord(
   sources: SourceRecords,
@@ -274,12 +276,13 @@ function sourcesWithWrittenRecord(
   data: RecordData,
   recordId: string | null | undefined,
 ): SourceRecords {
-  if (typeof recordId !== "string") return sources;
+  if (recordId === undefined) return sources;
   const rows = sources[entity.name];
   if (rows === undefined) return sources;
-  const written = { id: recordId, data };
-  const replaced = rows.some((row) => row.id === recordId)
-    ? rows.map((row) => (row.id === recordId ? written : row))
+  const id = recordId === null ? NEW_RECORD_ID : recordId;
+  const written = { id, data };
+  const replaced = rows.some((row) => row.id === id)
+    ? rows.map((row) => (row.id === id ? written : row))
     : [...rows, written];
   return { ...sources, [entity.name]: replaced };
 }
