@@ -60,7 +60,7 @@
 // B3' の文脈なし・点検が尽きるか停滞したあとに残った拒否と、B6 の網羅の落ちは、版の輪の途中で足していく
 // ので `composeCarryOver` で重ねる（`deriveCarryOver` は 4 つの出どころを 1 回で受け、B3' の判定を
 // 「T1・T1'' のあとに残った全要件」に求める形なので、B6 で除いたあとの版の B3' の結果と組めない）。除く行の
-// 規則（その要件だけが所属させる行）とぶら下がりの検査は A1 と同じ関数（`ownersByRowId`・
+// 規則（その要件だけが所属させる行から参照の閉じを取る）とぶら下がりの検査は A1 と同じ関数（`excludedRowIdsOf`・
 // `danglingRowReferences`・`pruneForCarryOver`）で掛ける。
 import type { ConfirmedPlan, NormalizedAppSpec } from "@musunest/appspec-schema";
 import { sha256Hex, type Diagnostic } from "@musunest/spec-engine";
@@ -168,6 +168,7 @@ import {
 import {
   danglingRowReferences,
   deriveCarryOver,
+  excludedRowIdsOf,
   deriveUnwritableClaims,
   deriveUnwritableForWriter,
   pruneForCarryOver,
@@ -181,7 +182,7 @@ import {
 import { identityMappings, toV1 } from "./convert.js";
 import { lostCoverage } from "./coverage.js";
 import { createV11aEvaluator, type V11aEvaluator } from "./evaluate.js";
-import { nameTableSha256, ownersByRowId, type NameTable, type NameTableRow } from "./names.js";
+import { nameTableSha256, type NameTable, type NameTableRow } from "./names.js";
 import { runDeclCheck, type DeclCheckOutput, type DeclLinkedValidations } from "./stages/decl-check.js";
 import {
   JUDGE_ADVICE_THRESHOLDS,
@@ -704,17 +705,12 @@ export function composeCarryOver(
   table: NameTable,
   base: CarryOver,
   added: ReadonlyMap<string, readonly CarryOverReason[]>,
+  suite?: TestSuite,
 ): CarryOver {
   const reasons = new Map<string, CarryOverReason[]>(base.entries.map((entry) => [entry.requirementId, [...entry.reasons]]));
   for (const [requirementId, more] of added) reasons.set(requirementId, [...(reasons.get(requirementId) ?? []), ...more]);
   const carried = new Set(reasons.keys());
-  const owners = ownersByRowId(table);
-  const excludedRowIds = table.rows
-    .filter((row) => {
-      const rowOwners = owners.get(row.id) ?? [];
-      return rowOwners.length > 0 && rowOwners.every((owner) => carried.has(owner));
-    })
-    .map((row) => row.id);
+  const excludedRowIds = excludedRowIdsOf(table, carried, suite);
   if (danglingRowReferences(table, new Set(excludedRowIds)).length > 0) {
     throw new Error("持ち越し：残る行の参照（所属 entity・見出しの元・参照先）が除いた行を指している");
   }
@@ -1992,6 +1988,9 @@ async function runV11a(
     if (crosses("t2-b1")) boundaries.push(boundaryOf("t2-b1", testSpec));
     if (stageControl?.range.end === "test-spec") return stageOutcome(null);
 
+    // 固定した試験が使う行も残す（持ち越す要件・理由は変わらない。baseCarry と境界の記録は変えない）
+    carry = await carryOverStep(() => composeCarryOver(list, table, baseCarry, new Map(), testSpec.suite));
+
     // ── B1 書く（表の全行・固定した試験）──────────────────────────────────
     // 旗 on で T1'' が受理した要件でない文（`nonRequirements`）は、B1 に渡す要件の一覧から除く（T2・B3'・B6・⑦ と同じく
     // 残る一覧の外。所属 0 行なので表の行は変わらない。Issue #550）。off の一覧は今のまま
@@ -2062,7 +2061,7 @@ async function runV11a(
     });
     /** 持ち越しか棄却が変わったら、除く範囲・文脈・評価口を作り直す。全件持ち越しなら止める（D15） */
     const refreshCarry = async (): Promise<void> => {
-      carry = await carryOverStep(() => composeCarryOver(list, table, baseCarry, addedCarry));
+      carry = await carryOverStep(() => composeCarryOver(list, table, baseCarry, addedCarry, withoutOverturned()));
       if (carry.allCarried) stopAtCarryOver(allCarriedProblemOf(carry));
       pruned = await carryOverStep(() => pruneForCarryOver(list, table, carry, withoutOverturned()));
       evaluator = createV11aEvaluator({
