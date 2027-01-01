@@ -5594,7 +5594,7 @@ describe("段の走りの探索の出来事の列（旗 v12.ids・v12.search-rep
     matchesDeliverable(returned.search as Json, (await wholeRun746("returned", RETURNED())).searchFile);
   });
 
-  it("(6) 早期停止：初版の評価の途中・修復の要求の途中・採用の確定（持ち越しの更新）の途中・修復の後の持ち越しで止まる走りは、止まるまでの出来事を出し、未完了の区間が pending・null。探索に入らずに止まった走りは欄を持たない", async () => {
+  it("(6) 早期停止：初版の評価の途中・修復の要求の途中・採用の確定（持ち越しの更新）の途中で止まる走りは、止まるまでの出来事を出し、未完了の区間が pending・null。探索に入らずに止まった走りは欄を持たず、修復の後の持ち越しは参照のため残す行で更新が通って一部で終わる", async () => {
     // 初版の評価の途中（B3' の形の落ち 2 回）
     const firstEval = await stageRun746("stop-first-eval", [structured({ declaration: V11A_YAML }), structured({ judgments: [] }), structured({ judgments: [] })]);
     expect(firstEval.record["stopped"]).toMatchObject({ stage: "decl-check", kind: "malformed" });
@@ -5634,23 +5634,20 @@ describe("段の走りの探索の出来事の列（旗 v12.ids・v12.search-rep
     expect((inCommit.search as Json)["best_seq"]).toBe(2);
     checkStructure(inCommit.record);
 
-    // 修復の後の持ち越し：R3 の unmarked を確定へ移したあと、R1 の試験を全部棄却し、網羅の持ち越しが残る行の参照を壊して持ち越しの段で止まる
-    // （棄却のあとの網羅の数え直しに届かない）
+    // 修復の後の持ち越し：R3 の unmarked を確定へ移したあと、R1 の試験を全部棄却する。R1 の行は R4 の行の見出しの元が指すので
+    // 参照のため残り、持ち越しの更新（網羅の落ち）が通る。正しい宣言へ修復した版が残る要件（R2・R4）で通り、一部で終わる
     const afterRepair = await stageRun746("stop-after-repair", [
       structured({ declaration: `${R4_BAD}# unmark:R3\n# reject:R1\n` }),
-      repairTo(R4_BAD, R1_CASES),
+      repairTo(V11A_YAML, R1_CASES),
       overturn(R1_CASES),
+      judged(["R2", "R4"]),
     ]);
-    expect(afterRepair.record["stopped"]).toMatchObject({ stage: "carry-over", kind: "unmet" });
-    expect(outline(afterRepair.search as Json)).toEqual([
-      ["version", 0, "write", 0, null, "adopted"],
-      ["recount", 1, "adopted", 0],
-      ["round", 2, 1, "repair", { kind: "pending" }],
-    ]);
-    const afterEvents = (afterRepair.search as Json)["events"] as readonly Json[];
-    expect(namesIn(afterRepair.stages, afterEvents[2]?.["stage_rows"])).toEqual(["repair", "arbitration", "coverage", "carry-over"]);
-    expect(afterEvents[2]?.["duration_ms"]).toBeNull();
-    expect((afterRepair.search as Json)["best_seq"]).toBe(1);
+    expect(afterRepair.record["stopped"]).toBeNull();
+    expect(afterRepair.record["stage_judge_verdict"]).toBe("partial");
+    expect((afterRepair.search as Json)["events"].some((event: Json) => event["event"] === "recount" && event["cause"] === "coverage")).toBe(true);
+    expect(
+      (afterRepair.record["final_carry_over"] as readonly { requirementId: string }[] | undefined)?.map((entry) => entry.requirementId),
+    ).toEqual(["R1", "R3"]);
     checkStructure(afterRepair.record);
 
     // 探索に入らずに止まった走り（B1 の応答が無い）は欄を持たない

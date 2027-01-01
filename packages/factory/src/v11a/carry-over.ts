@@ -191,13 +191,7 @@ export async function deriveCarryOver(input: CarryOverInput): Promise<CarryOver>
   }
 
   const carried = new Set(reasons.keys());
-  const owners = ownersByRowId(table);
-  const excludedRowIds = table.rows
-    .filter((row) => {
-      const rowOwners = owners.get(row.id) ?? [];
-      return rowOwners.length > 0 && rowOwners.every((owner) => carried.has(owner));
-    })
-    .map((row) => row.id);
+  const excludedRowIds = excludedRowIdsOf(table, carried);
   const dangling = danglingRowReferences(table, new Set(excludedRowIds));
   if (dangling.length > 0) {
     throw new Error("持ち越し：残る行の参照（所属 entity・見出しの元・参照先）が除いた行を指している");
@@ -213,6 +207,35 @@ export async function deriveCarryOver(input: CarryOverInput): Promise<CarryOver>
     allCarried: remainingRequirementIds.length === 0,
     ...(nonRequirements.length === 0 ? {} : { nonRequirements }),
   };
+}
+
+/**
+ * 持ち越しで除く行：所属させた要件が全部持ち越しで、残る行（所属 entity・見出しの元・参照先）も残る試験も指さない行。
+ * 指された行は残し、その行が指す行も残す（閉じるまで繰り返す）。`suite` は残る要件の試験（棄却を除いた後の組）を渡す。
+ * 題材・要件の文・行の名前は見ない。残した行は**参照のためだけに残す行**で、残る要件のどれにも所属させない
+ * （持ち主の要件は持ち越しのまま。名前の点検では残る行が指す名前を全行の表から引き、点検の対象にはしない）。
+ */
+export function excludedRowIdsOf(table: NameTable, carried: ReadonlySet<string>, suite?: TestSuite): readonly string[] {
+  const owners = ownersByRowId(table);
+  const excluded = new Set(
+    table.rows
+      .filter((row) => {
+        const rowOwners = owners.get(row.id) ?? [];
+        return rowOwners.length > 0 && rowOwners.every((owner) => carried.has(owner));
+      })
+      .map((row) => row.id),
+  );
+  for (const test of suite?.tests ?? []) {
+    if (!carried.has(test.target.requirementId)) for (const id of referencedIdsOf(test)) excluded.delete(id);
+  }
+  for (let size = -1; size !== excluded.size; ) {
+    size = excluded.size;
+    for (const row of table.rows) {
+      if (excluded.has(row.id)) continue;
+      for (const id of [row.entity, row.groupBy?.field ?? null, row.refEntity]) if (id !== null) excluded.delete(id);
+    }
+  }
+  return table.rows.filter((row) => excluded.has(row.id)).map((row) => row.id);
 }
 
 /** 除いた行を指す参照の位置（`field` は位置、`message` は固定文。値は埋めない） */

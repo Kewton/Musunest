@@ -186,7 +186,7 @@ function extraProblems(
         return problems;
       }
       if (actual === "ref" || actual === "list") {
-        const expected = nameOfRow(table, row.refEntity);
+        const expected = nameOfRow(fullTable, row.refEntity);
         const target = fieldTarget(declaration);
         if (target !== expected) {
           problems.push(`項目 ${location.name} の参照先が ${target ?? "無し"}（表は ${expected ?? "無し"}）`);
@@ -218,22 +218,28 @@ function extraProblems(
           problems.push(`計算 ${location.name} の集計元が ${computed.aggregate.entity}（表は ${expectedEntity ?? "無し"}）`);
         }
       }
-      if (row.groupBy !== null && row.groupBy.kind === "month") {
-        // 月の見出し：（集計元 entity・項目・month）の組で照らす。項目名と month だけでは、別 entity の同名の
-        // date 項目へ向けた宣言を通してしまう（見出しごとの集計は自身の entity を持たない。§2.2）
-        const fieldRow = table.rows.find((candidate) => candidate.id === row.groupBy?.field);
+      const heading = row.groupBy;
+      const headingOutOfScope = heading !== null && !table.rows.some((candidate) => candidate.id === heading.field);
+      if (heading !== null && (heading.kind === "month" || headingOutOfScope)) {
+        // 見出しの組：（集計元 entity・項目・month か）の組で照らす。項目名と month だけでは、別 entity の同名の
+        // 項目へ向けた宣言を通してしまう（見出しごとの集計は自身の entity を持たない。§2.2）。月の見出しは常に、
+        // 区分の見出しは元の項目が点検の範囲に無いとき（役割の照合が黙って飛ばすとき）にここで照らす。
+        const fieldRow = fullTable.rows.find((candidate) => candidate.id === heading.field);
         const fieldName = fieldRow?.name ?? null;
-        const entityName = nameOfRow(table, fieldRow?.entity ?? null);
+        const entityName = nameOfRow(fullTable, fieldRow?.entity ?? null);
         const grouping = isGroupComputed(computed) ? computed.aggregate.groupBy : undefined;
+        const month = heading.kind === "month";
         const matches =
           isGroupComputed(computed) &&
           grouping !== undefined &&
-          grouping.month === true &&
+          grouping.month === month &&
           grouping.field === fieldName &&
           computed.aggregate.entity === entityName;
         if (!matches) {
           problems.push(
-            `見出しごとの集計 ${location.name} が、表の月の見出しの組（entity ${String(entityName)} の項目 ${String(fieldName)}・month）で分けていない`,
+            month
+              ? `見出しごとの集計 ${location.name} が、表の月の見出しの組（entity ${String(entityName)} の項目 ${String(fieldName)}・month）で分けていない`
+              : `見出しごとの集計 ${location.name} が、表の見出しの組（entity ${String(entityName)} の項目 ${String(fieldName)}・月でない）で分けていない`,
           );
         }
       }

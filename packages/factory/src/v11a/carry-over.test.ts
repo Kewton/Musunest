@@ -13,12 +13,13 @@ import {
   withAggregates,
   withCodeIds,
 } from "./__tests__/fixtures.js";
-import type { FixedTest } from "../fixed-test.js";
+import type { FixedTest, TestSuite } from "../fixed-test.js";
 import {
   danglingRowReferences,
   deriveCarryOver,
   deriveUnwritableClaims,
   deriveUnwritableForWriter,
+  excludedRowIdsOf,
   pruneForCarryOver,
   type CarryOverInput,
   type DeclJudgment,
@@ -171,21 +172,28 @@ const r2Test = (id: string, referenceRole?: string): FixedTest => ({
   expected: { kind: "ok", value: null },
 });
 
-describe("除いた行を指す参照は黙って進めずに例外で断る（窓口の判断・PR #515）", () => {
-  it("残る行の groupBy が除いた行を指すと deriveCarryOver が断る", async () => {
+describe("残る行・残る試験が指す行は残し、例外の検査は最後の守りとして残す（Issue #1093・PR #515）", () => {
+  it("残る行の groupBy が持ち越しの行を指すときは、その行を残して deriveCarryOver は断らない", async () => {
     // R1 だけが持ち越し（R5 は unresolved）。R1 だけが所属させる項目 item.kind・item.day を、残る R4 の
     // 見出しごとの計算（byKind・byMonth）が見出しの元に指している
     const input = await fullInput({
       semantic: [reject("R1", "missing-target"), accept("R2"), accept("R3"), accept("R4")],
       decl: [accept("R2"), accept("R3"), accept("R4")],
     });
-    await expect(deriveCarryOver({ ...input, coverage: [] })).rejects.toThrow(/除いた行を指している/);
+    const carry = await deriveCarryOver({ ...input, coverage: [] });
+    expect(carry.excludedRowIds).toEqual(["f.item.owner", "o.addItem"]);
+    expect(carry.excludedRowIds).not.toContain("f.item.kind");
+    expect(carry.excludedRowIds).not.toContain("f.item.day");
     const table = fixtureTable();
     const index = (id: string) => table.rows.findIndex((row) => row.id === id);
     expect(danglingRowReferences(table, new Set(["f.item.kind", "f.item.day"]))).toEqual([
       { field: `rows[${index("c.byKind")}].groupBy.field`, message: "残る行の見出しの元が除いた行を指している" },
       { field: `rows[${index("c.byMonth")}].groupBy.field`, message: "残る行の見出しの元が除いた行を指している" },
     ]);
+    // 食い違う除く行を渡せば、最後の守りとして例外で断る
+    expect(() =>
+      pruneForCarryOver(fixtureList(), table, { ...carry, excludedRowIds: ["f.item.kind", "f.item.day"] }),
+    ).toThrow(/除いた行を指している/);
   });
 
   it("残る行の refEntity が除いた行を指す位置を挙げる", () => {
@@ -212,6 +220,80 @@ describe("除いた行を指す参照は黙って進めずに例外で断る（�
       tests: [r2Test("ok", "e.member"), carriedTest],
     });
     expect(pruned.suite?.tests.map((test) => test.id)).toEqual(["ok"]);
+  });
+});
+
+describe("残す行の参照の閉じ（Issue #1093）", () => {
+  it("残る行の見出しの元と、その項目の所属 entity は 2 段でも残り、どこからも使われない行は外れる", () => {
+    const table = fixtureTable();
+    // R4 だけが残る。R4 の見出しごとの計算が指す f.item.kind・f.item.day は R1 だけの所有だが残り、
+    // それらの所属 entity e.item は R1・R2・R3 だけの所有だが 2 段目として残る
+    const carried = new Set(["R1", "R2", "R3", "R5"]);
+    const excluded = excludedRowIdsOf(table, carried);
+    expect(excluded).not.toContain("f.item.kind");
+    expect(excluded).not.toContain("f.item.day");
+    expect(excluded).not.toContain("e.item");
+    expect(excluded).toContain("f.item.owner");
+    expect(excluded).toContain("o.addItem");
+    expect(excluded).toContain("o.closeItem");
+    expect(excluded).toContain("s.members");
+  });
+
+  it("残る要件の試験が指す行（対象・参照データの対象・空の entity・構造の検査・入力と参照データの値の鍵）は残し、持ち越す要件の試験の参照は数えない", () => {
+    const table = fixtureTable();
+    const carried = new Set(["R1", "R2", "R3", "R5"]);
+    const remainingTest: FixedTest = {
+      id: "t-remaining",
+      target: { requirementId: "R4", kind: "screen", roleId: "f.item.title" },
+      kind: "normal",
+      operation: "screen",
+      clock: "2026-09-16T12:00:00+09:00",
+      input: { "f.item.amount": 1 },
+      inputContract: { rowId: "row", targetRowId: null, emptyEntities: ["c.itemCount"] },
+      referenceData: [
+        { target: { requirementId: "R4", kind: "entity", roleId: "s.members" }, rowId: "m", values: { "f.member.title": "v" } },
+      ],
+      expected: { kind: "ok", value: null },
+      assertion: { check: "view-shows", refEntity: "e.member", role: "f.item.owner" },
+    };
+    const carriedTest: FixedTest = {
+      id: "t-carried",
+      target: { requirementId: "R1", kind: "screen", roleId: "c.rate" },
+      kind: "normal",
+      operation: "screen",
+      clock: "2026-09-16T12:00:00+09:00",
+      input: { "o.closeItem": 1 },
+      inputContract: { rowId: "row2", targetRowId: null, emptyEntities: ["s.items"] },
+      referenceData: [],
+      expected: { kind: "ok", value: null },
+    };
+    const excluded = excludedRowIdsOf(table, carried, { tests: [remainingTest, carriedTest] });
+    for (const id of ["f.item.title", "f.item.amount", "c.itemCount", "s.members", "f.member.title", "e.member", "f.item.owner"]) {
+      expect(excluded).not.toContain(id);
+    }
+    // 持ち越す要件の試験が指す行と、どこからも使われない行は外れたまま
+    expect(excluded).toContain("o.closeItem");
+    expect(excluded).toContain("s.items");
+    expect(excluded).toContain("o.addItem");
+  });
+
+  it("残る試験が指す行がさらに指す行も閉じるまで残す（2 段）", () => {
+    const table = fixtureTable();
+    const carried = new Set(["R1", "R2", "R3", "R5"]);
+    const test: FixedTest = {
+      id: "t-chain",
+      target: { requirementId: "R4", kind: "computation", roleId: "c.rate" },
+      kind: "normal",
+      operation: "compute",
+      clock: "2026-09-16T12:00:00+09:00",
+      input: { "f.item.owner": 1 },
+      referenceData: [],
+      expected: { kind: "ok", value: 1 },
+    };
+    const suite: TestSuite = { tests: [test] };
+    const excluded = excludedRowIdsOf(table, carried, suite);
+    expect(excluded).not.toContain("f.item.owner");
+    expect(excluded).not.toContain("e.member");
   });
 });
 
@@ -406,6 +488,48 @@ describe("B1 に渡す「書けないと判断した要件」：4 欄を、持�
     // 件の集合は、納品物の申告から了承済みの持ち越しを除いた集合と同じ（ここでは了承済み 0 件）
     const claims = deriveUnwritableClaims({ list: fixtureList(), table, documents: FIXTURE_DOCUMENTS, entries: carry.entries });
     expect(found.map((entry) => entry.requirementId)).toEqual(claims.map((claim) => claim.requirementId));
+  });
+
+  it("残る行のために残した行は書き手の「書けない要件の行」に入れず、外した行だけを渡す", async () => {
+    // R5 だけが所属させる entity の行 e.note を、残る R1 の行 f.item.owner が参照先に指す。
+    // e.note は持ち越しで除く候補だが参照のため残る。外したままの f.item.memo だけが R5 の rowIds に入る
+    const NOTE_ENTITY_ROW: NameTableRow = {
+      id: "e.note",
+      kind: "entity",
+      entity: null,
+      name: "note",
+      role: "要件 R5 が使う対象",
+      source: { requirementId: "R5", quote: "控え" },
+      type: null,
+      options: null,
+      groupBy: null,
+      refEntity: null,
+    };
+    const base = tableWithR5Rows();
+    const table: NameTable = {
+      ...base,
+      rows: [
+        ...base.rows.map((row) => (row.id === "f.item.owner" ? { ...row, refEntity: "e.note" } : row)),
+        NOTE_ENTITY_ROW,
+      ],
+      ownership: base.ownership.map((entry) =>
+        entry.requirementId === "R5"
+          ? { ...entry, roles: [...entry.roles, { id: "e.note", basis: "stated" as const, reason: null }] }
+          : entry,
+      ),
+    };
+    const carry = await deriveCarryOver(await carryInput(table));
+    expect(carry.excludedRowIds).not.toContain("e.note");
+    expect(carry.excludedRowIds).toContain("f.item.memo");
+    const found = deriveUnwritableForWriter({
+      table,
+      documents: FIXTURE_DOCUMENTS,
+      entries: carry.entries,
+      excludedRowIds: carry.excludedRowIds,
+    });
+    expect(found).toEqual([
+      { requirementId: "R5", reason: "宣言で書けない", constraintIds: [FIXTURE_CONSTRAINT_ID], rowIds: ["f.item.memo"] },
+    ]);
   });
 
   it("出どころに name-table が無い持ち越し（意味の点検・宣言の点検・網羅の落ち）は渡さない", async () => {

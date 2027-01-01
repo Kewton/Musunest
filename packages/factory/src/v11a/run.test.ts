@@ -4408,25 +4408,96 @@ describe("旗 v12.ids：ボードだけで見せる entity の項目は、規則
   });
 });
 
-// ── 持ち越しの関数が断ったときの止まり方 ───────────────────────────────
+// ── 持ち越した要件だけの行を外すとき、残る行や試験が指す行を残す（Issue #1093）──
 
-describe("持ち越しの関数（A1）が断ったとき", () => {
-  it("段 carry-over・unmet で止め、A1 の固定文を問題に 1 件載せる（例外のまま外へ出さない）", async () => {
+describe("持ち越した要件だけの行を外すとき、残る行や試験が指す行は残す（Issue #1093）", () => {
+  it("残る行の参照先の持ち主だけを持ち越した走り全体は最後まで進み、一部で終わる（名前の点検の誤った不一致を出さない）", async () => {
     // R2 だけが所属させる entity の行（e.member）を、R1 の行（項目の参照 f.item.owner）が参照先として指す。
-    // R2 を T1'' の拒否で持ち越すと e.member が除かれ、残る行の参照先が除いた行を指す
+    // R2 を T1'' の拒否で持ち越しても e.member を残し、B3 の名前の点検は全行の表から参照先を引く
     const rejectR2 = judgments(IDS, { R2: ["unnecessary-ownership", "担当者の名前"] });
+    const remaining = IDS.filter((id) => id !== "R2");
     const { result } = await runScenario([
       structured(t1Of(LIST, TABLE)),
       structured(rejectR2),
       structured(t1Of(LIST, TABLE)),
       structured(rejectR2),
+      structured(t2Response([...r1Tests(), ...r3Tests(), ...r4Tests()], remaining)),
+      structured({ declaration: RUN_YAML }),
+      structured(acceptAll(remaining)),
     ]);
-    expect(result.stopped?.stage).toBe("carry-over");
-    expect(result.stopped?.kind).toBe("unmet");
-    expect(result.stopped?.problems).toHaveLength(1);
-    expect(result.stopped?.problems?.[0]?.field).toBe("carry-over");
-    expect(result.stopped?.problems?.[0]?.message).toMatch(/^持ち越し：/);
-    expect(result.outcome.verdict).toBe("none");
+    expect(result.stopped).toBeNull();
+    expect(result.outcome.verdict).toBe("partial");
+    expect(result.summary.verdict).toBe("partial");
+    expect(carryEntriesOf(result.bundle)).toEqual([
+      { requirementId: "R2", reasons: [{ origin: "semantic-check", reason: "unnecessary-ownership" }] },
+    ]);
+    const carryOver = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.carryOver);
+    expect(carryOver["excluded_row_ids"]).toEqual(["f.member.title", "c.itemCount", "s.items", "s.members"]);
+    expect(carryOver["remaining_requirement_ids"]).toEqual(["R1", "R3", "R4"]);
+    const verification = artifactOf(result.bundle, VERIFICATION_FILE);
+    expect(verification["correspondence_misses"]).toBe(0);
+    expect(verification["test_mismatches"]).toBe(0);
+  });
+
+  it("終わりの持ち越しで残る試験の記録が使う項目と残る行の見出しの元が外れるときも、その行を残して最後まで進み一部で終わる", async () => {
+    // R1・R3 を B3' の拒否で持ち越す。f.item.amount は R4 の試験の参照データの値の鍵が使い、
+    // f.item.day・f.item.kind は残る R4 の見出しごとの計算が見出しの元に指す
+    const rejectR1R3 = judgments(IDS, {
+      R1: ["mismatch", "題名"],
+      R3: ["mismatch", "金額が 0 より大きい項目だけ"],
+    });
+    const { result } = await runScenario([
+      ...head(),
+      structured(rejectR1R3),
+      repairDone(RUN_YAML),
+      structured(rejectR1R3),
+    ]);
+    expect(result.stopped).toBeNull();
+    expect(result.outcome.verdict).toBe("partial");
+    expect(result.summary.verdict).toBe("partial");
+    expect(carryEntriesOf(result.bundle)).toEqual([
+      { requirementId: "R1", reasons: [{ origin: "decl-check", reason: "mismatch" }] },
+      { requirementId: "R3", reasons: [{ origin: "decl-check", reason: "mismatch" }] },
+    ]);
+    const carryOver = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.carryOver);
+    expect(carryOver["remaining_requirement_ids"]).toEqual(["R2", "R4"]);
+    const excluded = carryOver["excluded_row_ids"] as readonly string[];
+    expect(excluded).toContain("f.item.owner");
+    expect(excluded).toContain("o.closeItem");
+    expect(excluded).not.toContain("f.item.amount");
+    expect(excluded).not.toContain("f.item.day");
+    expect(excluded).not.toContain("f.item.kind");
+  });
+
+  it("棄却された試験（差し戻しで外した試験）の参照は数えず、持ち越しの更新で外す行から戻さない", async () => {
+    const extra = rawTest({
+      id: "r2-extra",
+      requirementId: "R2",
+      targetKind: "screen",
+      roleId: "s.members",
+      operation: "structure",
+      observes: "view-structure",
+      expected: ok("true"),
+      assertion: { check: "view-shows", expected: null, refEntity: null, role: "f.member.title" },
+      referenceData: [
+        { target: { requirementId: "R2", kind: "entity", roleId: "e.item" }, rowId: "item-extra", values: JSON.stringify({ "f.item.owner": "x" }) },
+      ],
+    });
+    const rejectR1 = judgments(IDS, { R1: ["mismatch", "題名"] });
+    const { result } = await runScenario([
+      ...head({ t2: t2Response([...BASE_TESTS(), extra]) }),
+      structured(rejectR1),
+      repairDone(RUN_YAML, [dispute("r2-extra")]),
+      arbitration([{ testId: "r2-extra", verdict: "overturn" }]),
+      structured(rejectR1),
+    ]);
+    expect(result.stopped).toBeNull();
+    expect(result.outcome.verdict).toBe("partial");
+    expect(carryEntriesOf(result.bundle)).toEqual([
+      { requirementId: "R1", reasons: [{ origin: "decl-check", reason: "mismatch" }] },
+    ]);
+    const excluded = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.carryOver)["excluded_row_ids"] as readonly string[];
+    expect(excluded).toContain("f.item.owner");
   });
 });
 
