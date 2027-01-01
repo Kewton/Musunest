@@ -280,6 +280,16 @@ describe("持ち越しで残した行（残る要件に所属しない行）を�
     expect(scoped).toHaveLength(1);
     expect(scoped[0]?.detail).toContain("groupBy の組");
   });
+
+  it("見出しの元の項目とその所属 entity の両方が点検の範囲に無くても、正しい宣言で不一致 0", async () => {
+    // R1・R2・R3 を持ち越し、R4 だけが残る。R4 の月の見出しの元 f.item.day とその所属 entity e.item は
+    // どちらも残る要件に所属しないので点検の範囲に無いが、正しい宣言では誤った不一致を出さない
+    const result = await check(YAML, TABLE, listWithout("R1", "R2", "R3"));
+    expect(result.misses).toEqual([]);
+    expect(result.checkedRowIds).not.toContain("f.item.day");
+    expect(result.excludedRowIds).toContain("f.item.day");
+    expect(result.excludedRowIds).toContain("e.item");
+  });
 });
 
 describe("構成上つねに通る検査（1. 提出漏れ・3. 対応表の内側）", () => {

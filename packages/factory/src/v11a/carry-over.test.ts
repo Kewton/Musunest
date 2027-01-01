@@ -223,6 +223,26 @@ describe("残る行・残る試験が指す行は残し、例外の検査は最�
   });
 });
 
+const tableWithAggregateSource = (): NameTable => {
+  const base = fixtureTable();
+  return {
+    ...base,
+    rows: base.rows.map((row) =>
+      row.id === "c.rate"
+        ? {
+            ...row,
+            type: {
+              valueType: "number",
+              scope: "app",
+              form: "aggregate",
+              aggregate: { kind: "sum", entity: "e.member" },
+            } as const,
+          }
+        : row,
+    ),
+  };
+};
+
 describe("残す行の参照の閉じ（Issue #1093）", () => {
   it("残る行の見出しの元と、その項目の所属 entity は 2 段でも残り、どこからも使われない行は外れる", () => {
     const table = fixtureTable();
@@ -294,6 +314,54 @@ describe("残す行の参照の閉じ（Issue #1093）", () => {
     const excluded = excludedRowIdsOf(table, carried, suite);
     expect(excluded).not.toContain("f.item.owner");
     expect(excluded).not.toContain("e.member");
+  });
+
+  it("集計元の entity の持ち主が全部持ち越しでも、残る計算が集計し空の集計の試験が指す行を残して止まらない", async () => {
+    const table = tableWithAggregateSource();
+    const carry = await deriveCarryOver({
+      list: fixtureList(),
+      table,
+      semanticCheck: {
+        tableSha256: await nameTableSha256(table),
+        judgments: [reject("R1", "missing-target"), reject("R2", "missing-target"), reject("R3", "missing-target"), accept("R4")],
+      },
+    });
+    const emptyTest: FixedTest = {
+      id: "r4-empty",
+      target: { requirementId: "R4", kind: "computation", roleId: "c.rate" },
+      kind: "boundary",
+      operation: "aggregate",
+      clock: "2026-09-16T12:00:00+09:00",
+      input: {},
+      inputContract: { rowId: "row", targetRowId: null, emptyEntities: ["e.member"] },
+      referenceData: [],
+      expected: { kind: "ok", value: 0 },
+    };
+    const pruned = pruneForCarryOver(fixtureList(), table, carry, { tests: [emptyTest] });
+    expect(carry.excludedRowIds).not.toContain("e.member");
+    expect(pruned.table.rows.map((row) => row.id)).toContain("e.member");
+    expect(pruned.suite?.tests.map((test) => test.id)).toEqual(["r4-empty"]);
+  });
+
+  it("残る行の集計元の entity が除く行を指す位置を danglingRowReferences が挙げる（欄が無い・null は今までどおり）", () => {
+    const table = tableWithAggregateSource();
+    const index = table.rows.findIndex((row) => row.id === "c.rate");
+    expect(danglingRowReferences(table, new Set(["e.member"]))).toContainEqual({
+      field: `rows[${index}].type.aggregate.entity`,
+      message: "残る行の集計元が除いた行を指している",
+    });
+    // 欄が無い表・null の表は集計元の参照を挙げない
+    for (const noSource of [
+      fixtureTable(),
+      {
+        ...table,
+        rows: table.rows.map((row) =>
+          row.id === "c.rate" ? { ...row, type: { valueType: "number", scope: "app", form: "aggregate", aggregate: null } as const } : row,
+        ),
+      },
+    ]) {
+      expect(danglingRowReferences(noSource, new Set(["e.member"])).some((ref) => ref.field.includes("type.aggregate"))).toBe(false);
+    }
   });
 });
 

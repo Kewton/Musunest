@@ -5656,6 +5656,22 @@ describe("段の走りの探索の出来事の列（旗 v12.ids・v12.search-rep
     expect(noSearch.record).not.toHaveProperty("search_repair");
   });
 
+  it("(6b) 修復の途中の持ち越しの更新で全件持ち越しになり止まるとき、開いた探索の回は pending・duration_ms null のまま、段の並びは持ち越しまでで閉じる", async () => {
+    markedDeclCheck();
+    const result = await stageRun746("stop-in-round-carry", [
+      structured({ declaration: `${W1}# unmark:R1,R2,R4\n` }),
+      fieldTo("amount > 0", R3_CASES),
+      overturn(R3_CASES),
+    ]);
+    expect(result.record["stopped"]).toMatchObject({ stage: "carry-over", kind: "unmet" });
+    const search = result.search as Json;
+    const rounds = eventsOf(search, "round");
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0]).toMatchObject({ event: "round", round: 1, result: { kind: "pending" }, duration_ms: null });
+    expect(namesIn(result.stages, rounds[0]?.["stage_rows"])).toEqual(["repair", "arbitration", "coverage", "carry-over"]);
+    checkStructure(result.record);
+  });
+
   it("(7) 時間：出来事で進める時計で、作る時間・評価する時間・往復の時間が期待のミリ秒になり、段の行の duration_ms は時計から組んだ値のまま", async () => {
     const { record, search } = await stageRun746("time", STAGNATION());
     const events = (search as Json)["events"] as readonly Json[];

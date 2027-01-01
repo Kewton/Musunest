@@ -232,11 +232,15 @@ export function excludedRowIdsOf(table: NameTable, carried: ReadonlySet<string>,
     size = excluded.size;
     for (const row of table.rows) {
       if (excluded.has(row.id)) continue;
-      for (const id of [row.entity, row.groupBy?.field ?? null, row.refEntity]) if (id !== null) excluded.delete(id);
+      for (const id of [row.entity, row.groupBy?.field ?? null, row.refEntity, aggregateEntityOf(row)]) if (id !== null) excluded.delete(id);
     }
   }
   return table.rows.filter((row) => excluded.has(row.id)).map((row) => row.id);
 }
+
+/** 計算の行の集計元の entity の行（種別が集計で、表が集計元を持つときだけ） */
+const aggregateEntityOf = (row: NameTable["rows"][number]): string | null =>
+  row.type !== null && typeof row.type === "object" && "valueType" in row.type ? (row.type.aggregate?.entity ?? null) : null;
 
 /** 除いた行を指す参照の位置（`field` は位置、`message` は固定文。値は埋めない） */
 export interface DanglingReference {
@@ -251,6 +255,10 @@ export function danglingRowReferences(table: NameTable, excluded: ReadonlySet<st
     if (excluded.has(row.id)) return;
     if (row.entity !== null && excluded.has(row.entity)) {
       found.push({ field: `rows[${index}].entity`, message: "残る行の所属 entity が除いた行を指している" });
+    }
+    const source = aggregateEntityOf(row);
+    if (source !== null && excluded.has(source)) {
+      found.push({ field: `rows[${index}].type.aggregate.entity`, message: "残る行の集計元が除いた行を指している" });
     }
     if (row.groupBy !== null && excluded.has(row.groupBy.field)) {
       found.push({ field: `rows[${index}].groupBy.field`, message: "残る行の見出しの元が除いた行を指している" });

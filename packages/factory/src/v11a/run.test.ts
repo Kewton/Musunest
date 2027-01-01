@@ -11914,6 +11914,63 @@ describe("(13) 書けないと判断した要件と理由を B1 に渡し、置�
     expect(block.map((entry) => entry["requirementId"])).toEqual(["R3"]);
   });
 
+  it("(2b) 旗 v12.ids：entity は参照先で残り項目は初回に外れても、固定した試験がその項目を値の鍵に使うときは B1 へ進み、書けない要件の行にその項目が入らない", async () => {
+    const remaining = ["R1", "R3", "R4"] as const;
+    const mapping = baseResponses().mapping as { readonly requirements: readonly Record<string, unknown>[] };
+    const withR2Unresolved = {
+      requirements: mapping.requirements.map((entry) =>
+        entry["requirementId"] === "R2"
+          ? {
+              ...entry,
+              verification: {
+                ...(entry["verification"] as Record<string, unknown>),
+                kind: "unresolved",
+                value: null,
+                reason: "宣言で書けない",
+                checks: null,
+                constraintIds: [FIXTURE_CONSTRAINT_ID],
+              },
+            }
+          : entry,
+      ),
+    };
+    const ownerKey = rawTest({
+      id: "r4-owner-key",
+      requirementId: "R4",
+      targetKind: "computation",
+      roleId: "c.rate",
+      operation: "compute",
+      observes: "value",
+      input: { "f.member.title": "v" },
+      referenceData: ITEM_ROWS,
+      expected: ok("6"),
+    });
+    const calls: RecordedCall[] = [
+      ...c1Calls(),
+      structured(withR2Unresolved),
+      structured(acceptAll(remaining)),
+      structured(renamed(idsT2Response([...r1Tests(), ...r3Tests(), ...r4Tests(), ownerKey], remaining))),
+      structured({ declaration: RUN_YAML }),
+      structured(acceptAll(remaining)),
+    ];
+    const { result, recording } = await runScenario(calls, { flags: IDS_FLAGS });
+    expect(result.stopped).toBeNull();
+    expect(result.outcome.verdict).toBe("partial");
+    const [write] = writeOf(recording.structured);
+    if (write === undefined) throw new Error("前提が壊れた：B1 の要求が無い");
+    const block = dataBlockOf(write.input, WRITE_V11A_UNWRITABLE_DATA_NAME) as readonly { requirementId: string; rowIds: readonly string[] }[];
+    const memberEntity = TABLE_IDS.rows.find((row) => row.kind === "entity" && row.name === "member")?.id;
+    const memberTitle = TABLE_IDS.rows.find((row) => row.kind === "field" && row.name === "title" && row.entity === memberEntity)?.id;
+    expect(memberEntity).toBeDefined();
+    expect(memberTitle).toBeDefined();
+    const r2 = block.find((entry) => entry.requirementId === "R2");
+    expect(r2).toBeDefined();
+    expect(r2?.rowIds).not.toContain(memberTitle);
+    const carryOver = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.carryOver)["excluded_row_ids"] as readonly string[];
+    expect(carryOver).not.toContain(memberEntity);
+    expect(carryOver).not.toContain(memberTitle);
+  });
+
   it("(3) 0 件：了承済みの持ち越しだけの台本は、B1 の要求に塊も規則も無く今とバイト列で同じ", async () => {
     const acceptedPlan: ConfirmedPlan = {
       ...PLAN,
