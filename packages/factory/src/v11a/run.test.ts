@@ -3,7 +3,12 @@
 // 偽物の LLM（記録した応答）・偽物の判定・固定の時計で ①〜⑦ 相当を流す。外部の API は呼ばない。題材は
 // v1.1α の共通の題材（`__tests__/fixtures.ts`。担当者と項目の抽象的な題材）から、書けない要件 R5 を除いたもの。
 // パターンは P 番号でなく題材の要件 ID（R1〜R4）で書く。受入の題材の言葉は使わない。
-import { PLAN_SPEC_SCHEMA_VERSION, type ConfirmedPlan } from "@musunest/appspec-schema";
+import {
+  PLAN_SPEC_SCHEMA_VERSION,
+  VOCABULARY_FACTS,
+  VOCABULARY_FACT_RANKING_ORDER,
+  type ConfirmedPlan,
+} from "@musunest/appspec-schema";
 import { sha256Hex } from "@musunest/spec-engine";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -170,7 +175,7 @@ import {
   MAPPING_SCHEMA_NAME,
   mappingBundlesOf,
 } from "../v12/stages/mapping.js";
-import { VOCABULARY_SCHEMA_NAMES } from "../v12/stages/vocabulary.js";
+import { VOCABULARY_DATA_NAMES, VOCABULARY_SCHEMA_NAMES } from "../v12/stages/vocabulary.js";
 import { structuralReadingText } from "../v12/structural-meanings.js";
 import {
   FIELD_REPAIR_DIAGNOSTIC_DATA_NAME,
@@ -216,6 +221,30 @@ function withoutIdsReading(requests: readonly LlmStructuredRequest[]): readonly 
       ? { ...request, rules: request.rules.map((text) => text.replace(structuralReadingText(), "")) }
       : request,
   );
+}
+
+/**
+ * Issue #1089：旗 ids の C1 束 3（behaviors）の要求から、語彙の事実の塊 1 つを位置で外す（変更前 df15bd0 の
+ * 固定値と照らすため）。塊が無ければそのまま。束 3 以外に塊が無いことを確かめる。
+ */
+function withoutVocabularyFactsOn(request: LlmStructuredRequest): LlmStructuredRequest {
+  const opener = `\n<data name="${VOCABULARY_DATA_NAMES.facts}">`;
+  if (request.schemaName !== VOCABULARY_SCHEMA_NAMES.behaviors) {
+    expect(request.input.includes(opener)).toBe(false);
+    return request;
+  }
+  const start = request.input.indexOf(opener);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(request.input.indexOf(opener, start + 1), "語彙の事実の塊は 1 つ").toBe(-1);
+  const close = "\n</data>";
+  const end = request.input.indexOf(close, start);
+  expect(end).toBeGreaterThanOrEqual(0);
+  return { ...request, input: `${request.input.slice(0, start)}${request.input.slice(end + close.length)}` };
+}
+
+/** Issue #1089：旗 ids on の要求の列から、束 3 の語彙の事実の塊を位置で外す */
+function withoutVocabularyFacts(requests: readonly LlmStructuredRequest[]): readonly LlmStructuredRequest[] {
+  return requests.map(withoutVocabularyFactsOn);
 }
 
 /** Issue #806：旗 ids の C2 への 3 文（台帳の順。要求から位置で外して旧の指紋と照らす） */
@@ -844,6 +873,9 @@ function dataBlockOf(input: string, name: string): unknown {
   if (match === null) throw new Error(`データの塊が無い: ${name}`);
   return JSON.parse(match[1] ?? "null");
 }
+
+/** 要求の input に塊「語彙の事実」が現れる回数（Issue #1089） */
+const factBlockCountOf = (input: string): number => input.split(`<data name="${VOCABULARY_DATA_NAMES.facts}">`).length - 1;
 
 /** 並びの中に、`expected` が順に（間をあけてよい）現れるか */
 function containsInOrder(actual: readonly string[], expected: readonly string[]): boolean {
@@ -1760,6 +1792,48 @@ describe("旗 v12.ids：C1 語彙（3 束）→ C2 要件の写像 → J4 → C3
     ],
   };
   /**
+   * Issue #1089：旗 ids の C1 束 3（behaviors）の要求に語彙の事実（ranking-order）1 件を足したため、束 3 を通る
+   * 台本 (1)(2)(3)(4) C2 停止・(5) の要求の SHA-256 を取り直した値。旧の値は `BEFORE_DIGESTS_801` /
+   * `BEFORE_DIGESTS_800_801` に残す。塊を位置で外すと旧の値に戻ることを同じ試験で照らす
+   */
+  const BEFORE_DIGESTS_1089: Readonly<Record<string, readonly string[]>> = {
+    "(1) C1 の束 2 の初回が形で落ちてやり直しで通る": [
+      "865511262ad4b1eec243d96a87d5716fa5dac5794bcc0967769bd9fda0974edc",
+      "68ef6a89239bdc818759f7cac71e164122fe07351e47230cdaaa473bf22c9665",
+      "4d0311fd679547842769a19a5bf25ed1856157d38c9e2c83c10ee5756e4a2427",
+      "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9",
+      "e575ee2943955e7458a1a6cc6270e8967300299f9af4df9db4e8f38785f494f1",
+    ],
+    "(2) C2 の試行 1 が形で落ちて試行 2 で通る": [
+      "771d2acf15b3903ea4b81cd6e6fb4cd6d4600944a807484c985dacbb6128e7e6",
+      "e3d7a7c0ddc54deec945cf292f2a0311b13f829390b9cdadc8b1022906e5107f",
+      "f85f3e20c571cd489805f250b4389cdacf9cd96e4147d657d4163daa7379af75",
+      "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9",
+      "c8be607630dff4415097005dc4019066d50b3cc43426793be2d2dbbc925fb676",
+    ],
+    "(3) C2 の 2 回目が C2' に落ちて初回の表で持ち越す": [
+      "c2a1c208a549dd9320f05ca078149cff2c691f163c9de1ef9a53da25426de89c",
+      "4b521a13c9199048e8f1c4ea507c5e2fa114baf0a4df5fd74319790204f6796a",
+      "9c27ec08ee403a241fb2059223c87a470d04773b98d864d9e24850ed8722f23c",
+      "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9",
+      "5bb0dd43d3dfd24dff1251fb46f241b30ae10949a4a360e1b8a9ad5c92f81963",
+    ],
+    "(4) C2 が 2 回落ちて止まる": [
+      "14927cf4ff8e5b827eb9f11391b5c422f6b789ccb1ff6878608c6cc351fa25c1",
+      "62a0d8984a6a06d59674e2a3daf142cbf34425567d43c37c53461d94613f8a8e",
+      "f41aa461fca687a1280e5951f36656c894ef565b9f1c987e1dd90e2792cb4f23",
+      "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+      "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    ],
+    "(5) 形で 1 度も落ちない": [
+      "8a7be5d0b40243e22114d434e400f45dc55ff41add9d357888593eaa4d460aea",
+      "958e1dcb2de103b1d9358ed0e7af7bf6b7918a6478c15dfb0c9e5930d21f69ae",
+      "afc85ed708c08a0fedf0a42dc1424b34e4a86e4bd8fbd5db8ceda4bf2ef4d24a",
+      "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9",
+      "b9cdc24d6836b26f9d42b07c9185319786fc91c8d9b8eeef6704ad7982722a4e",
+    ],
+  };
+  /**
    * Issue #800：各復元（#795・#732・#663・#794・地図を外す）の後に残る T2 の枠の差だけを取り直した値。旧の値は各
    * `BEFORE_*` に残したまま、経路が変わる台本として新しい期待を直接固定する
    */
@@ -1825,6 +1899,8 @@ describe("旗 v12.ids：C1 語彙（3 束）→ C2 要件の写像 → J4 → C3
 
   it("(1)〜(5) の台本の段の記録・要約・LLM への要求・終了コード・納品物は、直す前（a61f2ce で測った SHA-256）と同じ（Issue #657）", async () => {
     const measured: Record<string, readonly string[]> = {};
+    /** Issue #1089：語彙の事実の塊だけを位置で外した要求の列。変更前 df15bd0 の固定値と照らす */
+    const measuredWithoutVocabularyFacts: Record<string, readonly string[]> = {};
     /** Issue #815：復元の順（#813 → #806 → #805 → #801 → #800）で #801 の段も戻した値。戻した旧の値と照らす */
     const measuredOld: Record<string, readonly string[]> = {};
     const measuredMaterials: Record<string, string> = {};
@@ -1841,7 +1917,9 @@ describe("旗 v12.ids：C1 語彙（3 束）→ C2 要件の写像 → J4 → C3
       // Issue #800：台帳に足した行の文と C2 の schema の欄を外して、旧の指紋と照らす
       // Issue #813：T2 の R-tsp-02 の新しい文と枠の免除の枝を #813 の前に戻す（#663 の上限の文の復元より前）
       // Issue #806：旗 ids の C2 への 3 文も位置で外して、旧の指紋と照らす
-      const restoredStructured = withoutWhenlessFrameField(withoutIdsC2Texts(withoutFrameFieldNormal(withoutValidationExpression(recording.structured))));
+      const restoredCurrent = withoutWhenlessFrameField(withoutIdsC2Texts(withoutFrameFieldNormal(withoutValidationExpression(recording.structured))));
+      // Issue #1089：語彙の事実の塊だけを位置で外した列（変更前 df15bd0 の固定値と照らす）
+      const restoredStructured = withoutVocabularyFacts(restoredCurrent);
       // Issue #801：骨組みの新しい形と R-w11-07 の ids の文を、直す前（#800）の形・文に組み直す（旧の指紋と照らす）。
       // #805 は台本 (1)〜(5) の経路を変えないので、この復元の順（#813 → #806 → #805 → #801 → #800）の #805 の段は空
       const oldShapeStructured = restoredStructured.map(restoreOldRequiredValidations);
@@ -1861,6 +1939,11 @@ describe("旗 v12.ids：C1 語彙（3 束）→ C2 要件の写像 → J4 → C3
         }),
       );
       measured[script.name] = await Promise.all(
+        [result.record, result.summary, { structured: restoredCurrent, tools: recording.tools }, result.summary.exit_code, files].map((value) =>
+          sha256Hex(JSON.stringify(value)),
+        ),
+      );
+      measuredWithoutVocabularyFacts[script.name] = await Promise.all(
         [result.record, result.summary, { structured: restoredStructured, tools: recording.tools }, result.summary.exit_code, files].map((value) =>
           sha256Hex(JSON.stringify(value)),
         ),
@@ -1905,7 +1988,12 @@ describe("旗 v12.ids：C1 語彙（3 束）→ C2 要件の写像 → J4 → C3
       }
     }
     // 今の等値の期待は、#801 の値（`_801`）で保つ（Issue #815）。`BEFORE_DIGESTS` は #801 の前の値のまま残す（字どおり戻すだけ）
-    expect(measured).toEqual({ ...BEFORE_DIGESTS_801, ...BEFORE_DIGESTS_800_801 });
+    // Issue #1089：束 3 に語彙の事実を足した台本は新しい値（`BEFORE_DIGESTS_1089`）、塊だけを位置で外すと変更前の値に戻る
+    expect(measured).toEqual({ ...BEFORE_DIGESTS_801, ...BEFORE_DIGESTS_800_801, ...BEFORE_DIGESTS_1089 });
+    expect(measuredWithoutVocabularyFacts).toEqual({ ...BEFORE_DIGESTS_801, ...BEFORE_DIGESTS_800_801 });
+    for (const [name, digests] of Object.entries(BEFORE_DIGESTS_1089)) {
+      expect(digests[2], name).not.toBe(({ ...BEFORE_DIGESTS_801, ...BEFORE_DIGESTS_800_801 })[name]?.[2]);
+    }
     // 復元の順に #801 の段も外した値は、戻した旧の値（`BEFORE_DIGESTS_800`＝#801 の前）に等しい
     expect(measuredOld).toEqual(BEFORE_DIGESTS_800);
     // `BEFORE_DIGESTS` も #801 の前の値のまま残す（字どおり戻すだけ）。#801 の値とは違うことを照らす
@@ -1929,8 +2017,10 @@ describe("旗 v12.ids：C1 語彙（3 束）→ C2 要件の写像 → J4 → C3
     expect(thirdRun.recording.structured[5]?.schemaName).toBe("mapping");
     const thirdDigest = await sha256Hex(
       JSON.stringify({
-        structured: withoutIdsReading(
-          withoutIdsLimit(withoutLinkedValidations(withoutIdsC2Texts(withoutWhenlessFrameField(withoutFrameFieldNormal(withoutValidationExpression(thirdRun.recording.structured)))))),
+        structured: withoutVocabularyFacts(
+          withoutIdsReading(
+            withoutIdsLimit(withoutLinkedValidations(withoutIdsC2Texts(withoutWhenlessFrameField(withoutFrameFieldNormal(withoutValidationExpression(thirdRun.recording.structured)))))),
+          ),
         ).filter((_, index) => index !== 5),
         tools: thirdRun.recording.tools,
       }),
@@ -1940,10 +2030,12 @@ describe("旗 v12.ids：C1 語彙（3 束）→ C2 要件の写像 → J4 → C3
     // 復元の順（#813 → #806 → #805 → #801 → #800）に #801 の段も足すと、戻した旧の値（#801 の前）に等しい
     const thirdDigestOld = await sha256Hex(
       JSON.stringify({
-        structured: withoutIdsReading(
-          withoutIdsLimit(
-            withoutLinkedValidations(
-              withoutIdsC2Texts(withoutWhenlessFrameField(withoutFrameFieldNormal(withoutValidationExpression(thirdRun.recording.structured).map(restoreOldRequiredValidations)))),
+        structured: withoutVocabularyFacts(
+          withoutIdsReading(
+            withoutIdsLimit(
+              withoutLinkedValidations(
+                withoutIdsC2Texts(withoutWhenlessFrameField(withoutFrameFieldNormal(withoutValidationExpression(thirdRun.recording.structured).map(restoreOldRequiredValidations)))),
+              ),
             ),
           ),
         ).filter((_, index) => index !== 5),
@@ -12239,5 +12331,83 @@ describe("v1.2 の通常 Build の repair・decl-check の HTTP 停止（Issue #
       [503, "http-5xx"],
     ]);
     expect(result.summary.failure).toEqual({ stage: "repair", kind: "http" });
+  });
+});
+
+describe("語彙の事実（Issue #1089）：旗の無い走りと本番経路", () => {
+  const IDS_FLAGS = { ledger: true, searchRepair: true, ids: true } as const;
+  const RANKING_ORDER = VOCABULARY_FACTS.facts.find((fact) => fact.id === VOCABULARY_FACT_RANKING_ORDER);
+  const OTHER_FACTS = VOCABULARY_FACTS.facts.filter((fact) => fact.id !== VOCABULARY_FACT_RANKING_ORDER);
+
+  it("旗の無い走り（旗を省いた v1.1a）の要求は、変更前 df15bd0 とバイト列で同じ（固定の SHA-256）。語彙の事実は載らない", async () => {
+    const { result, recording } = await runScenario([...head(), structured(acceptAll())]);
+    expect(result.outcome).toEqual({ result: "pass", verdict: "full" });
+    const digest = await sha256Hex(JSON.stringify({ structured: recording.structured, tools: recording.tools }));
+    expect(digest).toBe("12ffc13919f66c98e0a5cf7185a99dce0d8fd880a4bc95751b1742e683755636");
+    const text = JSON.stringify(recording.structured);
+    expect(text.includes(`<data name="${VOCABULARY_DATA_NAMES.facts}">`)).toBe(false);
+    expect(text.includes(RANKING_ORDER?.fact ?? "")).toBe(false);
+    expect(text.includes(RANKING_ORDER?.scope ?? "")).toBe(false);
+  });
+
+  it("本番経路（run.ts）の旗 v12.ids の走り：計算・操作・画面の束の要求にだけ語彙の事実がちょうど 1 つ載り、定義の ranking-order と同じ。ほかの 2 件は載らない", async () => {
+    const { result, recording } = await runScenario([...idsHead(), structured(acceptAll())], { flags: IDS_FLAGS });
+    expect(result.outcome).toEqual({ result: "pass", verdict: "full" });
+    const requests = recording.structured;
+    const ofSchema = (schemaName: string) => requests.filter((request) => request.schemaName === schemaName);
+    const behaviors = ofSchema(VOCABULARY_SCHEMA_NAMES.behaviors);
+    expect(behaviors).toHaveLength(1);
+    const behavior = behaviors[0]!;
+    expect(factBlockCountOf(behavior.input)).toBe(1);
+    expect(dataBlockOf(behavior.input, VOCABULARY_DATA_NAMES.facts)).toEqual(RANKING_ORDER);
+    expect(RANKING_ORDER).toBeDefined();
+    for (const fact of OTHER_FACTS) {
+      expect(behavior.input.includes(fact.fact), fact.id).toBe(false);
+      expect(behavior.input.includes(fact.scope), fact.id).toBe(false);
+      expect(behavior.input.includes(fact.id), fact.id).toBe(false);
+    }
+    for (const schemaName of [VOCABULARY_SCHEMA_NAMES.entities, VOCABULARY_SCHEMA_NAMES.fields]) {
+      const bundleRequests = ofSchema(schemaName);
+      expect(bundleRequests, schemaName).toHaveLength(1);
+      for (const request of bundleRequests) {
+        expect(factBlockCountOf(request.input), schemaName).toBe(0);
+        expect(request.input.includes(RANKING_ORDER?.fact ?? ""), schemaName).toBe(false);
+      }
+    }
+  });
+
+  it("本番経路（run.ts）の旗 v12.ids の形のやり直し：束 3 の初回とやり直しの要求に塊がそれぞれ 1 つだけ載り、前置きが保たれる", async () => {
+    const good = idsResponsesOf(LIST, TABLE_IDS, PROPERTY_LEDGER_VIEW_IDS);
+    const computations = good.behaviors["computations"] as readonly Record<string, unknown>[];
+    const badBehaviors = {
+      ...good.behaviors,
+      computations: computations.map((item, index) => (index === 0 ? { ...item, entity: "E9" } : item)),
+    };
+    const calls = [
+      structured(good.entities),
+      structured(good.fields),
+      structured(badBehaviors),
+      structured(good.behaviors),
+      ...idsHead().slice(3),
+      structured(acceptAll()),
+    ];
+    const { result, recording } = await runScenario(calls, { flags: IDS_FLAGS });
+    expect(result.outcome).toEqual({ result: "pass", verdict: "full" });
+    const behaviors = recording.structured.filter((request) => request.schemaName === VOCABULARY_SCHEMA_NAMES.behaviors);
+    expect(behaviors).toHaveLength(2);
+    const [first, second] = behaviors;
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+    if (first === undefined || second === undefined) return;
+    for (const [label, request] of [["初回", first], ["やり直し", second]] as const) {
+      expect(factBlockCountOf(request.input), label).toBe(1);
+      expect(dataBlockOf(request.input, VOCABULARY_DATA_NAMES.facts), label).toEqual(RANKING_ORDER);
+    }
+    expect(second.input.startsWith(first.input)).toBe(true);
+    expect(
+      recording.structured
+        .filter((request) => request.schemaName !== VOCABULARY_SCHEMA_NAMES.behaviors)
+        .every((request) => factBlockCountOf(request.input) === 0),
+    ).toBe(true);
   });
 });

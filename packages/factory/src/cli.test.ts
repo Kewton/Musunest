@@ -62,6 +62,7 @@ import {
 } from "./v12/stages/field-repair.js";
 import { REPAIR_DIAGNOSTIC_DATA_NAME } from "./stages/repair.js";
 import { STOP_DIAGNOSTICS_FILE } from "./v12/stop-diagnostics.js";
+import { VOCABULARY_DATA_NAMES, VOCABULARY_SCHEMA_NAMES } from "./v12/stages/vocabulary.js";
 import {
   ENVELOPE_SCHEMA,
   ENVELOPE_SCHEMA_NAME,
@@ -443,6 +444,55 @@ function withoutLinkedValidationsOn(request: LlmStructuredRequest): LlmStructure
         })();
   const rules = (request.rules ?? []).map((text) => (text === DECL_CHECK_IDS_R03_DEFINITION.text ? DECL_CHECK_OFF_R03_TEXT : text));
   return { ...request, input, rules };
+}
+
+/** Issue #1089：要求の input から語彙の事実の塊 1 つを位置で外す（無ければそのまま） */
+function withoutVocabularyFactsBlock(input: string): string {
+  const opener = `\n<data name="${VOCABULARY_DATA_NAMES.facts}">`;
+  const start = input.indexOf(opener);
+  if (start < 0) return input;
+  expect(input.indexOf(opener, start + 1), "語彙の事実の塊は 1 つ").toBe(-1);
+  const close = "\n</data>";
+  const end = input.indexOf(close, start);
+  if (end < 0) throw new Error("前提が壊れた：語彙の事実の塊の終わりが無い");
+  return `${input.slice(0, start)}${input.slice(end + close.length)}`;
+}
+
+/** Issue #1089：旗 ids on の要求から語彙の事実の塊を外す（束 3 の要求だけが持つことを確かめる） */
+function withoutVocabularyFactsOnRequest(request: LlmStructuredRequest): LlmStructuredRequest {
+  const input = withoutVocabularyFactsBlock(request.input);
+  if (request.schemaName === VOCABULARY_SCHEMA_NAMES.behaviors) {
+    expect(input !== request.input, "束 3 の要求に語彙の事実の塊がある").toBe(true);
+  } else {
+    expect(input, request.schemaName).toBe(request.input);
+  }
+  return input === request.input ? request : { ...request, input };
+}
+
+/** Issue #1089：要求の列（段の走りは JSON 文字列の並び、一気通貫は structured/tools）から語彙の事実の塊を外す */
+function withoutVocabularyFactsInRequests<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((entry) => {
+      if (typeof entry === "string") {
+        return JSON.stringify(withoutVocabularyFactsOnRequest(JSON.parse(entry) as LlmStructuredRequest));
+      }
+      return withoutVocabularyFactsOnRequest(entry as LlmStructuredRequest);
+    }) as T;
+  }
+  if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>;
+    if (Array.isArray(record["structured"])) {
+      return {
+        ...record,
+        structured: record["structured"].map((entry) =>
+          typeof entry === "string"
+            ? JSON.stringify(withoutVocabularyFactsOnRequest(JSON.parse(entry) as LlmStructuredRequest))
+            : withoutVocabularyFactsOnRequest(entry as LlmStructuredRequest),
+        ),
+      } as T;
+    }
+  }
+  return value;
 }
 
 // ── 引数の読み取り ───────────────────────────────────────────────
@@ -3379,12 +3429,15 @@ describe("部分の指紋の版 2（台帳の未対応の観測を上流の見�
     for (const path of written.filter((name) => name.startsWith("stage-checkpoint-"))) {
       upstream[path] = (JSON.parse(await fs.readFile(`${dir}/${path}`, "utf8")) as Record<string, any>)["versions"]["ledger_upstream"];
     }
+    const requestDigest = await sha256Hex(JSON.stringify(requests));
+    const requestDigestWithoutFacts = await sha256Hex(JSON.stringify(withoutVocabularyFactsInRequests(requests)));
     return {
       textOf,
       written,
       files,
       upstream,
-      requests: await sha256Hex(JSON.stringify(requests)),
+      requests: requestDigest,
+      requestsWithoutVocabularyFacts: requestDigestWithoutFacts,
       summary: await sha256Hex(summary),
       code,
     };
@@ -3503,8 +3556,35 @@ describe("部分の指紋の版 2（台帳の未対応の観測を上流の見�
   },
   };
   const BEFORE_UPSTREAM = V12_UPSTREAM_BEFORE_725;
-  /** 要求が変わってよい組（旗 ids と ledger が on の C2 のデータと規則だけ。差が C2 の要求だけであることは run.test.ts が照らす） */
-  const REQUESTS_CHANGED = new Set(["段の走り・ids と ledger が on", "一気通貫・ids と ledger が on"]);
+  /**
+   * 要求が変わってよい組（旗 ids が on の 4 組。ledger が on は C2 のデータと規則、Issue #1089 は旗 ids の走りの
+   * C1 の束 3 に語彙の事実を足した分。差は run.test.ts と下の「塊を外すと旧の値に戻る」照合が照らす）
+   */
+  const REQUESTS_CHANGED = new Set([
+    "段の走り・ids と ledger が on",
+    "段の走り・ids on・ledger off",
+    "一気通貫・ids と ledger が on",
+    "一気通貫・ids on・ledger off",
+  ]);
+  /**
+   * Issue #1089：旗 ids の走りの C1 束 3 に語彙の事実（ranking-order）1 件を足したため、旗 ids on の 4 組の要求の
+   * SHA-256 を取り直した値。旧の値は上の `BEFORE[..].requests` に残す
+   */
+  const REQUESTS_1089: Readonly<Record<string, string>> = {
+    "段の走り・ids と ledger が on": "d6369756ff4d60a39233256829269bdc9a052b5280a5b8b961d35b98ecfcbf77",
+    "段の走り・ids on・ledger off": "67772930ae4068422c5330c16a66bc1596f278537783280add785c65f4f0fb31",
+    "一気通貫・ids と ledger が on": "9f9480f84bc3f88bbff6749301531fd7b49f9a1aafd14aa1d8e5654546aed164",
+    "一気通貫・ids on・ledger off": "19c61be124c463a50a85c21b599c102297651242dff8a347c2593a55151bc91b",
+  };
+  /**
+   * Issue #1089：上の要求から語彙の事実の塊だけを位置で外した値（変更前 df15bd0 の固定値）。旗 ids off と
+   * ids on・ledger off の 4 組は上の `BEFORE[..].requests` と同じ値なので置かない。ids と ledger が on の 2 組は
+   * それ以前の Issue の差を含むのでここに df15bd0 の値を固定する
+   */
+  const REQUESTS_WITHOUT_VOCABULARY_FACTS_1089: Readonly<Record<string, string>> = {
+    "段の走り・ids と ledger が on": "bda6a9e99b0dfca99cdb2e162144fb982e4061909ba91d105c21872cf1686a11",
+    "一気通貫・ids と ledger が on": "f1628c7278cc3203b7ca7cbca6e9557c9f40a8ba10046e806f5888549ecab270",
+  };
   /**
    * 変わってよいファイル（申告した 3 つの欄を持つもの：t1-t2 の checkpoint と、それを宣言する記録）。Issue #735 で、版の call_limits の
    * 論理の枠を持つ t2-b1 の checkpoint、要約の v12_calls の C3 の束の欄を持つ納品物の要約と、その SHA-256 を載せる manifest を足した
@@ -3536,8 +3616,16 @@ describe("部分の指紋の版 2（台帳の未対応の観測を上流の見�
       expect(run.code, scenario.name).toBe(before.code);
       expect(run.summary, scenario.name).toBe(before.summary);
       expect(Object.keys(run.files), scenario.name).toEqual(Object.keys(before.files));
-      if (REQUESTS_CHANGED.has(scenario.name)) expect(run.requests, scenario.name).not.toBe(before.requests);
-      else expect(run.requests, scenario.name).toBe(before.requests);
+      if (REQUESTS_CHANGED.has(scenario.name)) {
+        expect(run.requests, scenario.name).toBe(REQUESTS_1089[scenario.name]);
+        expect(run.requests, scenario.name).not.toBe(before.requests);
+      } else {
+        expect(run.requests, scenario.name).toBe(before.requests);
+      }
+      // Issue #1089：語彙の事実の塊だけを位置で外すと、変更前 df15bd0 の固定値にそのまま戻る（旗 ids off は塊が無い）
+      expect(run.requestsWithoutVocabularyFacts, scenario.name).toBe(
+        REQUESTS_WITHOUT_VOCABULARY_FACTS_1089[scenario.name] ?? before.requests,
+      );
       // 変わったファイルは申告した欄を持つものだけ
       for (const [path, digest] of Object.entries(run.files)) {
         if (digest !== before.files[path]) expect(MAY_CHANGE.has(path), `${scenario.name}: ${path}`).toBe(true);
@@ -5856,7 +5944,9 @@ describe("段の走りの探索の出来事の列（旗 v12.ids・v12.search-rep
       next["rules"] = withoutLinkedRule(withoutClockRule(withoutR08(object["rules"] as readonly string[])));
     }
     if (typeof object["input"] === "string") {
-      next["input"] = withoutLinkedBlock(withoutClockBlock(withoutDiagnosticBlock(object["input"])));
+      const withoutFacts = withoutVocabularyFactsBlock(object["input"]);
+      if (withoutFacts !== object["input"]) expect(object["schemaName"]).toBe(VOCABULARY_SCHEMA_NAMES.behaviors);
+      next["input"] = withoutLinkedBlock(withoutClockBlock(withoutDiagnosticBlock(withoutFacts)));
     }
     const hadClockRule = Array.isArray(object["rules"]) && (object["rules"] as readonly string[]).includes(IDS_R13_TEXT.after);
     const hadClockBlock = typeof object["input"] === "string" && object["input"] !== withoutClockBlock(object["input"]);
@@ -6155,7 +6245,13 @@ describe("段の走りの探索の出来事の列（旗 v12.ids・v12.search-rep
     const restoredStage =
       entry.kind === "stage" && Array.isArray(requests) && (requests as readonly unknown[]).every((text) => typeof text === "string")
         ? await (async () => {
-            const objectRequests = (requests as readonly string[]).map((text) => JSON.stringify(withoutWhenlessFrameField(withoutFrameFieldNormal(JSON.parse(text)))));
+            const objectRequests = (requests as readonly string[]).map((text) =>
+              JSON.stringify(
+                withoutVocabularyFactsOnRequest(
+                  withoutWhenlessFrameField(withoutFrameFieldNormal(JSON.parse(text))) as LlmStructuredRequest,
+                ),
+              ),
+            );
             const objectStrippedRequests = withoutDiagnostics(objectRequests);
             return {
               whole: await sha256Hex(JSON.stringify({ files, requests: objectRequests, code, line }).replaceAll(directory, "<tmp>")),
@@ -6403,6 +6499,20 @@ describe("段の走りの探索の出来事の列（旗 v12.ids・v12.search-rep
   const BEFORE_761_REQUESTS_826: Readonly<Record<string, string>> = {
     "stage-search-repair-off": "8abcc6e38b63ec296e309c3efbd92e21d0ff4df95c7342e4945e7bf62f2a91f3",
   };
+  /**
+   * Issue #1089：旗 ids の C1 束 3 に語彙の事実（ranking-order）1 件を足したため、束 3 を通る 7 経路の全出力の
+   * 指紋を取り直した値。旧の値は上の `BEFORE_746*`・`BEFORE_748_BASE*` に残す。`withoutDiagnostics` で塊だけを
+   * 位置で外すと旧の値に戻ることを試験で照らす
+   */
+  const BEFORE_1089_DIGESTS: Readonly<Record<string, string>> = {
+    "stage-search-repair-off": "7234edceddb8f11675e7afb43b04b6984c3311cd45ac026b8843fc49138f336f",
+    "whole-adopting": "5762f43c8c4a99bea1a95960d9c9f1f72d12e268edbdbd6f59503853870a1000",
+    "whole-mixed": "9dfa554328962483fd5f61787111746afc345aa05d82b7583e83052999d307b7",
+    "whole-recounts": "6a9e44e4ef99f74c41221e434407b60a3d50cb6fd76c4a7d860d590f38402436",
+    "whole-search-repair-off": "d3e938d2bfe18615e243bfa749dce3b1453f74a2ec4cb5c2196d1b190eb809c2",
+    "whole-sets": "ce037e9e3636a455eea25f10d7d932a0fd6e88ac619e1261364e3a5fcda8d4e6",
+    "whole-stagnation": "c628c1e9ea9d9de8188bf6c5b67f0432971cd812edd9854890f204cb37f47371",
+  };
   /** Issue #806：ids on の経路の、診断の塊と R-fr-08 を外した全出力の取り直した値（旧値は上の #800 の値） */
   const BEFORE_761_RAW_806: Readonly<Record<string, string>> = {
     "stage-stagnation": "51528472071d324516f55b59946075dec5be761e405aa68022d38474aa6dd2d0",
@@ -6580,7 +6690,10 @@ describe("段の走りの探索の出来事の列（旗 v12.ids・v12.search-rep
       if (restoredStage !== undefined) restoredStages[entry.name] = restoredStage;
     }
     // 今の等値の期待は #801 の値（`_801`）で保つ（Issue #815）。`_800` は #801 の前（db91af3）に戻した値
-    expect(digests).toEqual({ ...BEFORE_746, ...BEFORE_746_801, ...BEFORE_746_806, ...BEFORE_746_813, ...BEFORE_746_826 });
+    expect(digests).toEqual({ ...BEFORE_746, ...BEFORE_746_801, ...BEFORE_746_806, ...BEFORE_746_813, ...BEFORE_746_826, ...BEFORE_1089_DIGESTS });
+    for (const [name, digest] of Object.entries(BEFORE_1089_DIGESTS)) {
+      expect(digest, name).not.toBe(({ ...BEFORE_746, ...BEFORE_746_801, ...BEFORE_746_806, ...BEFORE_746_813, ...BEFORE_746_826 })[name]);
+    }
     // Issue #815：復元の順（#813 → #806 → #805 → #801 → #800）に #801 の段も外した要求の列が、戻した旧の値と等しい。
     // 文字列のままの経路では #813 の枠の塊（改行がエスケープされている）を戻せないので `stage-search-repair-off` だけを除き、
     // その 1 つは #813 の JSON.parse の経路（`restoredStage` と同じ入口）に #806・#801 を重ねて別に照らす（下）。
@@ -6717,7 +6830,10 @@ describe("段の走りの探索の出来事の列（旗 v12.ids・v12.search-rep
       budgetDerivedSets[entry.name] = budgetDerived;
       searched[entry.name] = hasSearch;
     }
-    expect(digests).toEqual({ ...BEFORE_748_BASE, ...BEFORE_748_BASE_801, ...BEFORE_748_BASE_806, ...BEFORE_748_BASE_813, ...BEFORE_748_BASE_826 });
+    expect(digests).toEqual({ ...BEFORE_748_BASE, ...BEFORE_748_BASE_801, ...BEFORE_748_BASE_806, ...BEFORE_748_BASE_813, ...BEFORE_748_BASE_826, ...BEFORE_1089_DIGESTS });
+    for (const [name, digest] of Object.entries(BEFORE_1089_DIGESTS)) {
+      expect(digest, name).not.toBe(({ ...BEFORE_748_BASE, ...BEFORE_748_BASE_801, ...BEFORE_748_BASE_806, ...BEFORE_748_BASE_813, ...BEFORE_748_BASE_826 })[name]);
+    }
     // Issue #815：復元の順に #801 の段も外した要求の列が、戻した旧の値と等しい。`stage-search-repair-off` は
     // #813 の JSON.parse の経路（`restoredStage` と同じ入口）に #806・#801 を重ねて別に照らす（下）
     expect(withoutOne(oldStrippedRequestDigests, "stage-search-repair-off")).toEqual(
