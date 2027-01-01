@@ -615,6 +615,27 @@ describe("B3' の引用だけの誤り（旗 ids on。Issue #1094）", () => {
     if (!unquoted.outcome.ok) expect(unquoted.outcome.failure.kind).toBe("malformed");
   });
 
+  it.each([
+    ["後ろが受理", accept("R4")],
+    ["後ろが拒否", reject("R4", "mismatch", "全体の率")],
+  ] as const)(
+    "2 回目の重複：先の判定が引用だけの誤った拒否で、%sなら、まとめず止まり重なりの問題が載る（Issue #1094）",
+    async (_label, later) => {
+      const first = badQuoteOf("R4");
+      const second = {
+        judgments: [accept("R1"), accept("R2"), accept("R3"), reject("R4", "mismatch", BAD_QUOTE), later],
+      };
+      const { outcome, requests } = await run(FIXTURE_YAML, [first, second], LIST, IDS_ON);
+      expect(requests).toHaveLength(2);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe("malformed");
+      if (outcome.failure.kind !== "malformed") return;
+      expect(outcome.failure.attempts).toBe(2);
+      expect(outcome.failure.problems.map((problem) => problem.message)).toContain("同じ要件の判定が重なっている");
+    },
+  );
+
   it("ids off は引用だけの誤りをまとめず、2 回続けば今までどおり malformed にする", async () => {
     const bad = badQuoteOf("R4");
     const { outcome, requests } = await run(FIXTURE_YAML, [bad, bad]);
