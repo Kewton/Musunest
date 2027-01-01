@@ -103,6 +103,11 @@ export interface C3StopDiagnostic {
    * 補った試行だけにこの欄を付け、補わなかった記録には欄を出さない（変更前と同じ直列化にする）。
    */
   readonly filled_from_first?: readonly string[];
+  /**
+   * 引用だけが確かめられなかった拒否を、引用の無い拒否にした要件 ID（対象の順。Issue #1094）。
+   * 引用だけの誤りをまとめた試行だけにこの欄を付け、無かった記録には欄を出さない（変更前と同じ直列化にする）。
+   */
+  readonly unquoted_rejections?: readonly string[];
 }
 
 export type StopDiagnostic = C2StopDiagnostic | C3StopDiagnostic;
