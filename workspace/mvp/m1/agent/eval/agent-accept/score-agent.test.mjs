@@ -6226,22 +6226,26 @@ test("要確認の印（#1102）：同じ相手を指す並びが 2 つの宣言
     addRun(out, "P7-r5", { spec: PASS_D_LIST });
     addRun(out, "P7-r6", { spec: STATIC_NG });
     addRun(out, "P7-r7", {});
-    conditions(out, [1, 2, 3, 4, 5, 6, 7].map((n) => `P7-r${n}`));
+    addRun(out, "P7-r8", { spec: twoLists("attendees", "attendees").replace("        label: 2 つ目\n", "") }); // 表示名が無くても同じ印
+    conditions(out, [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `P7-r${n}`));
     const stdout = scoreRun(out, REVIEW_SET).stdout, full = readScore(out), def = loadDef(join(ev, "subjects/v2/D.json"));
     for (const [i, [checked, counted, verdict]] of combos.entries()) {
       const row = rowOf(full, `P7-r${i + 1}`), name = `検査 ${checked}・回数 ${counted}`;
       assert.deepEqual(row.needs_review, [{ entity: "game", target: "member", fields: ["attendees", "second"] }], name);
       assert.equal(row.verdict, verdict, name);
       const direct = await score(engine, join(out, `P7-r${i + 1}`, "bundle/artifacts/app.spec.yaml"), def);
-      assert.deepEqual([row.spec_verdict, row.fulfilled, row.writable_total], [direct.verdict, direct.fulfilled, direct.writable_total], name);
+      const failed = Object.entries(direct.checks).filter(([, ok]) => !ok).map(([k]) => k);
+      assert.deepEqual([row.spec_verdict, row.fulfilled, row.writable_total, row.failed], [direct.verdict, direct.fulfilled, direct.writable_total, failed], name);
+      assert.deepEqual(row.fulfillment_v2, { fulfilled: direct.fulfilled, total: direct.writable_total, total_from: "structure:list" }, name);
     }
     assert.deepEqual(rowOf(full, "P7-r5").needs_review, []);
     assert.equal(rowOf(full, "P7-r5").verdict, "PASS");
+    assert.deepEqual(rowOf(full, "P7-r8").needs_review, rowOf(full, "P7-r1").needs_review);
     assert.equal(rowOf(full, "P7-r6").needs_review, null, "静的 NG");
     assert.equal(rowOf(full, "P7-r7").needs_review, null, "宣言が無い");
-    const counts = { runs: 7, marked: 4, pass: 2, fail: 2, not_applicable: 2 };
+    const counts = { runs: 8, marked: 5, pass: 3, fail: 2, not_applicable: 2 };
     assert.deepEqual(full.needs_review, counts);
-    assert.ok(stdout.includes("4/7 本（機械の PASS 2・不合格 2）・対象外 2 本"));
+    assert.ok(stdout.includes("5/8 本（機械の PASS 3・不合格 2）・対象外 2 本"));
     const a = JSON.parse(scoreRun(out, [...REVIEW_SET, "--anonymous"]).stdout), text = JSON.stringify(a);
     assert.deepEqual(a.needs_review, counts);
     for (const word of ["attendees", "second", "game", "member", "P7"]) assert.ok(!text.includes(word), `匿名の出力に ${word}`);
@@ -6258,4 +6262,15 @@ test("要確認の印（#1102）：相手の違う並び・別々の entity の�
   assert.deepEqual(marks(entity("a", { p: list("m"), q: list("n"), r: list("m"), s: list("n"), t: list("m") }), entity("b", { u: list("a"), v: list("a") })), [
     { entity: "a", target: "m", fields: ["p", "r", "t"] }, { entity: "a", target: "n", fields: ["q", "s"] }, { entity: "b", target: "a", fields: ["u", "v"] },
   ]);
+});
+
+test("要確認の印（#1102）：相手の無い並び（文字列の並び）には付けず、表示名の有無で結果が変わらない", async () => {
+  const engine = await import(pathToFileURL(join(repo, "packages/spec-engine/dist/index.js")).href);
+  const withText = (label) => once(PASS_D_LIST, "        label: 参加する人\n", `        label: 参加する人\n${["tags", "memo"].map((n) => (label ? `      ${n}:\n        type: list\n        label: ${n}\n` : `      ${n}: list\n`)).join("")}`);
+  for (const label of [true, false]) {
+    const n = await engine.normalizeSpec(withText(label));
+    assert.equal(n.ok, true, JSON.stringify(n.diagnostics));
+    assert.ok(["tags", "memo"].every((name) => name in n.app.spec.entities.find((e) => e.name === "game").fields), "足した並びが正規化後に残る");
+    assert.deepEqual(parallelListsOf(n.app.spec), [], `表示名 ${label}`);
+  }
 });

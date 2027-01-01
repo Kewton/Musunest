@@ -658,11 +658,12 @@ const pass = (r) => !r.generation_failed && r.verdict === "PASS";
 // ── 要確認の印（#1102。README §10.7.2）：採点は名前を見ないので、同じ相手を指す参照の並びを 1 つの entity が 2 つ以上持つと、
 //    どの判定がどちらの並びを見るべきかを決められない（正しい使い分けと取り違えが、入れ替えただけの同じ形になる）。
 //    合否・充足・構造の選び方は変えず、人が読むべき本に印を付けるだけ。条件は型と参照先だけで、名前・表示名・題材は見ない
-/** 正規化した宣言（normalizeSpec の app.spec）から、同じ相手を指す参照の並びの組を集める。無ければ [] */
+/** 正規化した宣言（normalizeSpec の app.spec）から、同じ相手を指す参照の並びの組を集める。無ければ []。
+ * 相手（of）の無い並び（文字列の並び）は数えない：表示名の有無で正規化後の形が変わる（"list" の 1 語か { type, label }） */
 export function parallelListsOf(spec) {
   return spec.entities.flatMap((e) => {
     const byTarget = new Map();
-    for (const [name, f] of Object.entries(e.fields)) if (isObj(f) && f.type === "list") byTarget.set(f.of, [...(byTarget.get(f.of) ?? []), name]);
+    for (const [name, f] of Object.entries(e.fields)) if (isObj(f) && f.type === "list" && typeof f.of === "string") byTarget.set(f.of, [...(byTarget.get(f.of) ?? []), name]);
     return [...byTarget].filter(([, fields]) => fields.length >= 2).map(([target, fields]) => ({ entity: e.name, target, fields }));
   });
 }
@@ -3266,8 +3267,8 @@ async function main() {
     const ec = mb.exit_classes, rtp = mb.return_to_plan;
     console.log(`Build だけの集計: ${mb.denominator}・終了 ${EXIT_CLASSES.map((k) => `${k} ${ec[k]}`).join("・")}・unknown ${ec.unknown}・exit 2 ${mb.exit_2}（包みの拒否 ${mb.envelope_refusals}）・差し戻し ${rtp.rate}（食い違い ${rtp.inconsistent}・記録なし ${rtp.unrecorded}）・組との照合の食い違い ${mb.frozen_match.mismatched}/${mb.frozen_match.checked}・PASS ${mb.pass}・時間 ${st4(mb.duration_ms, "ms")}・費用 ${st4(mb.usd, " USD")}`);
   }
-  // 内外の表と試験の分類（#539）。既存の行は変えず、指紋・漏斗・pass^k の行の前に 1 行
   console.log(needsReviewText(full.needs_review)); // #1102
+  // 内外の表と試験の分類（#539）。既存の行は変えず、指紋・漏斗・pass^k の行の前に 1 行
   console.log(agreementText(full.agreement, full.test_findings));
   console.log(fingerprintText(fingerprints, set));
   // 漏斗と pass^k（#538）。既存の行のあとに 1 行ずつ
