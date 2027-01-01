@@ -12,8 +12,9 @@ import { envelopeStageFor } from "../../schema-envelope.js";
 import { createRecordingClient, makeGateway } from "../../stages/__tests__/prompt.js";
 import { ruleDefinitionDefects, SHAPE_PROBLEMS_DATA_NAME } from "../../stages/prompt.js";
 import { strictSchemaProblems } from "../../stages/schema-strict.test.js";
-import { FIXTURE_DOCUMENTS, FIXTURE_YAML, fixtureList, fixtureTable, fixtureYaml } from "../../v11a/__tests__/fixtures.js";
-import { requiredValidationsOf, validationWorldOfDocument } from "../../v11a/bind-by-id.js";
+import { FIXTURE_DOCUMENTS, FIXTURE_YAML, fixtureList, fixtureTable, fixtureYaml, normalizedFixture } from "../../v11a/__tests__/fixtures.js";
+import { bindTestsById, requiredValidationsOf, validationReferencesExactly, validationWorldOfDocument } from "../../v11a/bind-by-id.js";
+import { linkedValidationsByRequirement } from "../../v11a/run.js";
 import { canonicalJson } from "../../v11a/names.js";
 import type { TestObserves } from "../../v11a/stages/test-spec.js";
 import { expectNoAcceptanceMaterial } from "../../stages/__tests__/prompt.js";
@@ -73,6 +74,10 @@ const closeItem = (when: string): string =>
   ["- name: closeItem", "  entity: item", "  kind: update", "  set:", "    kind: beta", `  when: ${when}`].join("\n");
 const CLOSE = "action:item.closeItem";
 const RATE = "computation:rate";
+
+/** 追加する検査の本文 1 つ（Issue #1092 の 4 か所の一致の試験で使う） */
+const addedValidationBody = (name: string, expression: string): string =>
+  [`- name: ${name}`, "  entity: item", `  expression: ${expression}`].join("\n");
 
 /** 段を 1 回流す（記録した応答で） */
 async function runWith(calls: readonly RecordedCall[], mismatches: readonly string[] = ["r3-when", "r4-rate"]) {
@@ -345,7 +350,7 @@ describe("旗 v12.ids の欄だけの直し：追加の場所を enum とデー�
     };
     const { outcome, recording, failures } = await runIds([structured(answer)], EMPTY_YAML, ["v-normal", "v-abnormal", "r3-when"]);
     expect(outcome).toEqual({ ok: true, value: { replacements: answer.replacements, disputes: [], rejected: [] } });
-    expect(failures.additions).toEqual([{ key: AMOUNT, entity: "item", targets: ["amount"], name: "amount" }]);
+    expect(failures.additions).toEqual([{ key: AMOUNT, entity: "item", targets: ["amount"] }]);
     const [request] = recording.structured;
     if (request === undefined) throw new Error("前提が壊れた：要求が無い");
     expect(enumOf(request.schema)).toEqual([AMOUNT, CLOSE]);
@@ -370,7 +375,7 @@ describe("旗 v12.ids の欄だけの直し：追加の場所を enum とデー�
 
   const good = { replacements: [{ location: AMOUNT, element: validationBody("amount", "amount > 0") }], disputes: [] };
   const badShapes: readonly (readonly [string, string, string, string])[] = [
-    ["要求と違う名前の追加（名前で結ぶ種類）", AMOUNT, validationBody("positive", "amount > 0"), FIELD_REPAIR_PROBLEMS.wrongName],
+    ["対象と違う項目だけを参照する追加（名前は問わない）", AMOUNT, validationBody("positive", "title > 0"), FIELD_REPAIR_PROBLEMS.wrongReference],
     ["存在しない entity の名前を書いた追加", AMOUNT, validationBody("amount", "amount > 0").replace("entity: item", "entity: nowhere"), FIELD_REPAIR_PROBLEMS.wrongName],
     ["検査 2 つの追加", AMOUNT, `${validationBody("amount", "amount > 0")}\n${validationBody("other", "amount > 1")}`, FIELD_REPAIR_PROBLEMS.wrongKind],
     ["検査以外の要素（計算の欄）の追加", AMOUNT, validationBody("amount", "amount > 0", ["  type: number"]), FIELD_REPAIR_PROBLEMS.notValidation],
@@ -637,5 +642,111 @@ describe("旗 v12.ids：追加の本文を entity と参照の集合で照らす
     expect(merged.source).toContain("expression: rate + amount > 0");
     const wrong = mergeReplacements(SOURCE, [{ location: KEY, element: body("positive", "amount > 0") }], spans.spans, [...ADDITIONS]);
     expect(wrong).toEqual({ ok: false, refusal: MERGE_REFUSALS.added });
+  });
+});
+
+// ── 旗 v12.ids：4 か所が同じ宣言に同じ検査を指す（結び付け・直す場所・追加の照合・宣言の点検。Issue #1092）──
+
+describe("旗 v12.ids（Issue #1092）：結び付け・直す場所・追加の検査の照合・宣言の点検が同じ検査を指す", () => {
+  const suite: TestSuite = { tests: [{ ...test("v-amount", "R1", "field", "f.item.amount", "validate") }] };
+  const observes = new Map<string, TestObserves>([["v-amount", "validation"]]);
+  const required = () => requiredValidationsOf(TABLE, suite, observes);
+  const EMPTY = fixtureYaml({ validation: false });
+  const WITH_POSITIVE = EMPTY.replace(
+    "validations: []\n",
+    ["validations:", "  - name: positive", "    entity: item", "    expression: amount > 0", ""].join("\n"),
+  );
+  const locateOf = (source: string) =>
+    locateFailures({
+      source,
+      table: TABLE,
+      suite,
+      staticCheckPassed: true,
+      diagnostics: [],
+      correspondenceMisses: [],
+      rejections: [],
+      unmarked: [],
+      mismatches: [{ testId: "v-amount" }],
+      unresolved: [],
+      ids: { observes, requiredValidations: required() },
+    });
+
+  it("名前が違って式がその項目だけを参照する検査が在るとき、結び付け・場所・宣言の点検の名前が同じ検査（positive）を指す", async () => {
+    const app = await normalizedFixture(WITH_POSITIVE);
+    const bindings = bindTestsById(app, TABLE, suite, { ids: true, observes }).bindings;
+    expect(bindings.get("v-amount")).toEqual({
+      kind: "bound",
+      testId: "v-amount",
+      location: { kind: "validation", entity: "item", name: "positive" },
+    });
+    const located = locateOf(WITH_POSITIVE);
+    expect(located.located.map((failure) => failure.locations)).toEqual([["validation:item.positive"]]);
+    expect(located.additions).toEqual([]);
+    const linked = linkedValidationsByRequirement(suite, required(), ["R1"], TABLE, app);
+    expect(linked).toEqual([
+      { requirementId: "R1", validations: [{ entity: "item", targets: ["amount"], name: "positive", conflict: false }] },
+    ]);
+    // 参照の集合の述語も同じ（追加の検査の照合が使う）
+    const read = readSpecDocument(WITH_POSITIVE);
+    if (!read.ok) throw new Error("前提が壊れた：宣言が読めない");
+    expect(
+      validationReferencesExactly(
+        validationWorldOfDocument(read.document as Record<string, unknown>),
+        "item",
+        "amount > 0",
+        ["amount"],
+      ),
+    ).toBe(true);
+  });
+
+  it("検査が無い宣言では追加の場所は名前を求めず参照の集合で照らす。足して直した版では 4 か所とも同じ検査（positive）を指す", async () => {
+    const located = locateOf(EMPTY);
+    expect(located.additions).toEqual([{ key: "validation:item.amount", entity: "item", targets: ["amount"] }]);
+    const read = declarationSpans(EMPTY);
+    if (!read.ok) throw new Error("前提が壊れた：宣言が読めない");
+    const world = validationWorldOfDocument(read.document);
+    const context = {
+      locations: located.locations,
+      spans: read.spans,
+      source: SOURCE,
+      testIds: new Set<string>(),
+      additions: located.additions ?? [],
+      world,
+      takenNames: new Set(TABLE.rows.map((row) => row.name)),
+    };
+    // 名前が表の名前と違ってよく、式が対象の項目だけを参照すれば通る
+    const accepted = { replacements: [{ location: "validation:item.amount", element: addedValidationBody("positive", "amount > 0") }], disputes: [] };
+    expect(checkFieldRepairAnswer(accepted, context)).toEqual({
+      ok: true,
+      value: { replacements: accepted.replacements, disputes: [], rejected: [] },
+    });
+    // 表の名前を奪う・違う項目を参照するは固定文で落とす
+    expect(
+      checkFieldRepairAnswer(
+        { replacements: [{ location: "validation:item.amount", element: addedValidationBody("amount", "amount > 0") }], disputes: [] },
+        context,
+      ),
+    ).toEqual({ ok: false, problems: [{ field: "replacements[0].element", message: FIELD_REPAIR_PROBLEMS.takenName }] });
+    expect(
+      checkFieldRepairAnswer(
+        { replacements: [{ location: "validation:item.amount", element: addedValidationBody("positive", "title > 0") }], disputes: [] },
+        context,
+      ),
+    ).toEqual({ ok: false, problems: [{ field: "replacements[0].element", message: FIELD_REPAIR_PROBLEMS.wrongReference }] });
+    // マージして直した版: 結び付け・直す場所・宣言の点検の名前が、足した検査 positive に揃う
+    const merged = mergeReplacements(EMPTY, accepted.replacements, read.spans, located.additions);
+    if (!merged.ok) throw new Error(`断られた: ${merged.refusal}`);
+    const app = await normalizedFixture(merged.source);
+    expect(bindTestsById(app, TABLE, suite, { ids: true, observes }).bindings.get("v-amount")).toEqual({
+      kind: "bound",
+      testId: "v-amount",
+      location: { kind: "validation", entity: "item", name: "positive" },
+    });
+    const after = locateOf(merged.source);
+    expect(after.located.map((failure) => failure.locations)).toEqual([["validation:item.positive"]]);
+    expect(after.additions).toEqual([]);
+    expect(linkedValidationsByRequirement(suite, required(), ["R1"], TABLE, app)).toEqual([
+      { requirementId: "R1", validations: [{ entity: "item", targets: ["amount"], name: "positive", conflict: false }] },
+    ]);
   });
 });

@@ -81,10 +81,24 @@ export interface IdBindings {
  *
  *   - selector の `roleId` が表に無い → `unbound`（`no-mapping`）
  *   - 試験の対象の種類が表の行の種類と合わない・所属 entity の行が引けない → `unbound`（`no-candidate`）
- *   - validate の試験 → 所属 entity の検査のうち、**行の名前と同じ名前**の検査を探す（M-03。v1 と同じ）
+ *   - validate の試験 → 所属 entity の検査のうち、**行の名前と同じ名前**の検査を探す（M-03。v1 と同じ）。
+ *     旗 `v12.ids` の走りでは、検査を観測する項目の validate の試験に限り、同じ名前の検査が無ければ同じ entity で
+ *     式がちょうどその項目だけを参照する検査に結ぶ（候補 1 つなら結び、0 なら今の不一致、2 つ以上なら未解決。Issue #1092）
  *   - 場所が宣言に無い → `unbound`（`no-candidate`）
  */
-export function bindTestsById(app: NormalizedAppSpec, table: NameTable, suite: TestSuite): IdBindings {
+export interface BindTestsByIdOptions {
+  /** 旗 `v12.ids` の走り。項目の validate の試験を、名前が合わないときだけ参照の集合で結ぶ（Issue #1092） */
+  readonly ids?: boolean;
+  /** 観測する性質の写像。旗 `v12.ids` の新しい道を、検査を観測する試験に限る（Issue #1092） */
+  readonly observes?: ReadonlyMap<string, TestObserves>;
+}
+
+export function bindTestsById(
+  app: NormalizedAppSpec,
+  table: NameTable,
+  suite: TestSuite,
+  options: BindTestsByIdOptions = {},
+): IdBindings {
   const rowById = new Map(table.rows.map((row) => [row.id, row] as const));
   const verificationById = new Map(table.verification.map((entry) => [entry.requirementId, entry] as const));
   const expressionRequirements = validationExpressionRequirementsOf(table);
@@ -111,21 +125,22 @@ export function bindTestsById(app: NormalizedAppSpec, table: NameTable, suite: T
         unbound(test.id, "ambiguous", "同じ entity で同じ対象の集合を持つ要件が複数あり、検査が 1 つに決まらない");
         continue;
       }
-      const wanted = targetNameSet(requirement.targets);
-      const candidates = world.validations.filter((validation) => {
-        if (validation.entity !== requirement.entity) return false;
-        const references = validationReference(world, validation);
-        return references !== null && sameNameSet(references, wanted);
+      const selected = selectValidationOf({
+        world,
+        entity: requirement.entity,
+        targets: requirement.targets,
+        requestedName: null,
+        allowReferenceFallback: true,
       });
-      if (candidates.length === 0) {
+      if (selected.kind === "none") {
         unbound(test.id, "no-candidate", "式がちょうど対象の項目を参照する検査が宣言に無い");
         continue;
       }
-      if (candidates.length > 1) {
+      if (selected.kind === "ambiguous") {
         unbound(test.id, "ambiguous", "式がちょうど対象の項目を参照する検査が複数あり、1 つに決まらない");
         continue;
       }
-      const location: DeclarationLocation = { kind: "validation", entity: requirement.entity, name: candidates[0]!.name };
+      const location: DeclarationLocation = { kind: "validation", entity: requirement.entity, name: selected.name };
       if (!declarationHasLocation(app, location)) {
         unbound(test.id, "no-candidate", "表の ID が指す場所が宣言に無い");
         continue;
@@ -134,12 +149,38 @@ export function bindTestsById(app: NormalizedAppSpec, table: NameTable, suite: T
       continue;
     }
     // ほかの種類の validate の試験の場所は `requiredValidationLocation` 1 つが決める（M-03。v1 と同じ。Issue #666）
-    const location: DeclarationLocation | undefined =
+    const required: DeclarationLocation | undefined =
       test.operation === "validate"
         ? requiredValidationLocation(table, test)
         : row.kind === test.target.kind
           ? locationOfRow(table, row)
           : undefined;
+    let location = required;
+    if (
+      test.operation === "validate" &&
+      required !== undefined &&
+      required.entity !== null &&
+      row.kind === "field" &&
+      options.ids === true
+    ) {
+      const observed = options.observes?.get(test.id);
+      if (observed !== undefined && VALIDATION_OBSERVES.has(observed)) {
+        // 名前が合う検査を先に採り、無いときだけ式がちょうど対象の項目を参照する検査に結ぶ（Issue #1092）
+        const selected = selectValidationOf({
+          world,
+          entity: required.entity,
+          targets: [required.name],
+          requestedName: required.name,
+          allowReferenceFallback: true,
+        });
+        if (selected.kind === "ambiguous") {
+          unbound(test.id, "ambiguous", "式がちょうど対象の項目を参照する検査が複数あり、1 つに決まらない");
+          continue;
+        }
+        location =
+          selected.kind === "linked" ? { kind: "validation", entity: required.entity, name: selected.name } : undefined;
+      }
+    }
     if (location === undefined || !declarationHasLocation(app, location)) {
       unbound(test.id, "no-candidate", "表の ID が指す場所が宣言に無い");
       continue;
@@ -328,12 +369,70 @@ export function referenceFieldNamesOf(
   return failed ? null : result;
 }
 
-/** 宣言の検査（validation）の式が参照する項目の集合（引けなければ null） */
-function validationReference(
+/**
+ * 検査の式が、同じ entity の項目のうち `targets` の集合**だけ**を参照するか（Issue #1092）。構文解析か名前解決に
+ * 失敗した式は false（候補にしない）。結び付け・直す場所・追加した検査の照合・B3' が同じ述語を使う
+ */
+export function validationReferencesExactly(
+  world: ValidationWorld,
+  entity: string | null,
+  expression: string,
+  targets: readonly string[],
+): boolean {
+  if (entity === null) return false;
+  const references = referenceFieldNamesOf(world, entity, expression);
+  return references !== null && sameNameSet(references, targetNameSet(targets));
+}
+
+/** 宣言の検査 1 つが、対象の項目の集合だけを参照するか */
+function validationMatchesTargets(
   world: ValidationWorld,
   validation: ValidationWorld["validations"][number],
-): ReadonlySet<string> | null {
-  return referenceFieldNamesOf(world, validation.entity, validation.expression);
+  targets: readonly string[],
+): boolean {
+  return validationReferencesExactly(world, validation.entity, validation.expression, targets);
+}
+
+/** 宣言の検査から、entity と対象に結び付く 1 つを選んだ結果（Issue #1092） */
+export type ValidationSelection =
+  | { readonly kind: "linked"; readonly name: string }
+  | { readonly kind: "none" }
+  | { readonly kind: "ambiguous" };
+
+/** 結び付く検査を選ぶ問い（`selectValidationOf`） */
+export interface ValidationSelectionQuery {
+  readonly world: ValidationWorld;
+  readonly entity: string | null;
+  readonly targets: readonly string[];
+  /** 名前で結ぶ契約の要求する検査の名前。null なら名前一致を見ない（検査の式の要件） */
+  readonly requestedName: string | null;
+  /** 名前一致が無いときに、同じ entity で式が対象だけを参照する検査を探すか */
+  readonly allowReferenceFallback: boolean;
+}
+
+/**
+ * 宣言の検査から、entity と対象に結び付く 1 つを決める（純粋。Issue #1092）。結び付け（`bindTestsById`）・直す場所
+ * （`locateFailures`）・追加した検査の照合（`field-repair.ts` の参照の集合）・B3' の結び付いた検査の名前
+ * （`linkedValidationsByRequirement`）が同じ決まりを使う。
+ *
+ *   - 名前で結ぶ契約で `requestedName` がその entity の検査に在れば、それが結び付く（式がほかの項目も参照しても先に採る）
+ *   - 無ければ、`allowReferenceFallback` が真のときだけ、同じ entity で式が `targets` の集合だけを参照する検査を探す
+ *   - 候補が 1 つなら結び、0 なら `none`、2 つ以上なら `ambiguous`（先頭を選ばない）
+ */
+export function selectValidationOf(query: ValidationSelectionQuery): ValidationSelection {
+  const { world, entity, targets, requestedName, allowReferenceFallback } = query;
+  if (entity === null) return { kind: "none" };
+  const inEntity = world.validations.filter((validation) => validation.entity === entity);
+  if (requestedName !== null) {
+    if (inEntity.some((validation) => validation.name === requestedName)) {
+      return { kind: "linked", name: requestedName };
+    }
+  }
+  if (!allowReferenceFallback) return { kind: "none" };
+  const candidates = inEntity.filter((validation) => validationMatchesTargets(world, validation, targets));
+  if (candidates.length === 1) return { kind: "linked", name: candidates[0]!.name };
+  if (candidates.length > 1) return { kind: "ambiguous" };
+  return { kind: "none" };
 }
 
 /** 要件の対象の項目を、名前の集合にする */

@@ -7748,8 +7748,15 @@ describe("窓口の条件（Issue #665）：ids off の要約・診断・stage-r
 
 describe("旗 v12.ids：B1（初回・作り直し）と直す段に、その時点の有効な組から導いた要る検査の骨組みを渡す（Issue #666）", () => {
   const IDS_ONLY = { ledger: true, ids: true };
-  /** 検査の名前だけを表の項目の名前と別にした宣言（同じ式。結び付けは名前で結ぶので結ばない） */
+  /**
+   * 検査の名前だけを表の項目の名前と別にした宣言（同じ式）。旗 ids では式が対象の項目だけを参照するので結び付く
+   * （Issue #1092 が #666 の「名前だけ違う検査は結び直さない」を覆す）
+   */
   const RENAMED_YAML = replaced(RUN_YAML, "  - name: amount\n    entity: item", "  - name: positive\n    entity: item");
+  /** 名前だけ別で式が誤っている宣言（参照の集合では結び付くが、B4 の不一致は残る） */
+  const RENAMED_WRONG_YAML = replaced(RENAMED_YAML, "    expression: amount > 0\n", "    expression: amount <= 0\n");
+  /** 名前は同じで式が誤っている宣言（直す段を 2 回空振りさせて作り直しへ進める台本に使う） */
+  const WRONG_VALIDATION_YAML = replaced(RUN_YAML, "    expression: amount > 0\n", "    expression: amount <= 0\n");
   const R07 = WRITE_V11A_RULE_DEFINITIONS.find((definition) => definition.id === "R-w11-07");
   const writeOf = (requests: readonly LlmStructuredRequest[]) => requests.filter((request) => request.schemaName === WRITE_V11A_SCHEMA_NAME);
   type Entry = {
@@ -7805,9 +7812,9 @@ describe("旗 v12.ids：B1（初回・作り直し）と直す段に、その時
     expectNoAcceptanceMaterial([write.input, ...(write.rules ?? [])]);
   });
 
-  it("書かない台本（検査の名前だけ別）：初版は今までどおり不一致になり（結び直さない）、直す段の入力の末尾に B1 と同じ骨組みが載る。直した版が骨組みどおりなら full", async () => {
+  it("書かない台本（検査の名前だけ別・式は同じ）：旗 ids は参照の集合で結び、初版で不一致 0・full。B1 の要求には骨組みと旗 ids の R-w11-07", async () => {
     const reports = spyRunTests();
-    const { result, recording } = await runScenario([...idsHead({ yaml: RENAMED_YAML }), structured(acceptAll()), repairDone(RUN_YAML), structured(acceptAll())], {
+    const { result, recording } = await runScenario([...idsHead({ yaml: RENAMED_YAML }), structured(acceptAll())], {
       flags: IDS_ONLY,
     });
     const [write] = writeOf(recording.structured);
@@ -7815,18 +7822,20 @@ describe("旗 v12.ids：B1（初回・作り直し）と直す段に、その時
     const skeleton = dataBlockOf(write.input, WRITE_V11A_REQUIRED_VALIDATIONS_DATA_NAME) as readonly Entry[];
     const testIds = skeleton.flatMap((entry) => entry.testIds);
     expect(testIds.length).toBeGreaterThan(0);
-    expect(reports[0]?.mismatches).toEqual(expect.arrayContaining(testIds));
-    expect(recording.tools.length).toBeGreaterThan(0);
-    for (const request of recording.tools) {
-      expect(dataBlockOf(request.input, repairStage.REPAIR_REQUIRED_VALIDATIONS_DATA_NAME)).toEqual(skeleton);
-      expect(request.input.lastIndexOf("<data name=")).toBe(request.input.indexOf(`<data name="${repairStage.REPAIR_REQUIRED_VALIDATIONS_DATA_NAME}">`));
-      expect(request.rules).toEqual(repairStage.REPAIR_RULES);
-    }
+    expect(write.rules).toContain(WRITE_V11A_IDS_R07_DEFINITION.text);
+    expect(reports[0]?.mismatches.filter((id) => testIds.includes(id))).toEqual([]);
+    expect(reports[0]?.unresolved.filter((id) => testIds.includes(id))).toEqual([]);
+    expect(recording.tools).toEqual([]);
     expect(result.outcome).toEqual({ result: "pass", verdict: "full" });
   });
 
-  it("書かない台本のまま直しても名前が別なら不一致が残り、full は出ない（骨組みを渡しても結び付かない版は今までどおり不一致）", async () => {
-    const { result } = await runScenario([...idsHead({ yaml: RENAMED_YAML }), structured(acceptAll()), repairDone(RENAMED_YAML), structured(acceptAll())], { flags: IDS_ONLY });
+  it("書かない台本（検査の名前だけ別・式が誤り）：参照の集合で結び付くが式が誤りなので不一致は残り、full は出ない", async () => {
+    const reports = spyRunTests();
+    const { result } = await runScenario(
+      [...idsHead({ yaml: RENAMED_WRONG_YAML }), structured(acceptAll()), repairDone(RENAMED_WRONG_YAML), structured(acceptAll())],
+      { flags: IDS_ONLY },
+    );
+    expect(reports[0]?.mismatches.length).toBeGreaterThan(0);
     expect(result.outcome.verdict).not.toBe("full");
   });
 
@@ -7851,9 +7860,9 @@ describe("旗 v12.ids：B1（初回・作り直し）と直す段に、その時
   it("作り直し（旗 search-repair と ids）：作り直しの B1 の要求も「固定した試験」の後に同じ骨組みを持ち、R-w11-07 は旗 ids の文", async () => {
     const { result, recording } = await runScenario(
       [
-        ...idsHead({ yaml: RENAMED_YAML }),
+        ...idsHead({ yaml: WRONG_VALIDATION_YAML }),
         structured(acceptAll()),
-        // 手 4e（#667）：要求する検査（item.amount）が宣言に無く entity が在るので、往復は追加の場所への欄だけの直しになる。
+        // 検証の式が誤って不一致があり、置換の場所（validation:item.amount）への欄だけの直しになる。
         // 何も返さない直し（同じ版）を 2 回で停滞させ、作り直しへ進める
         structured({ replacements: [], disputes: [] }),
         structured(acceptAll()),
@@ -7904,14 +7913,37 @@ describe("旗 v12.ids：要求する検査が宣言に無い失敗を追加の�
   const IDS_SEARCH = { flags: { ledger: true, searchRepair: true, ids: true } };
   /** 初版：検査 0 */
   const NOVAL_YAML = replaced(RUN_YAML, "validations:\n  - name: amount\n    entity: item\n    expression: amount > 0\n", "validations: []\n");
-  /** 正しい版：金額と題名の検査 */
-  const FIXED_YAML = replaced(RUN_YAML, "    expression: amount > 0\n", "    expression: amount > 0\n  - name: title\n    entity: item\n    expression: title != \"\"\n");
+  /** off の全文の直しが書く版（名前で結ぶ契約なので項目と同じ名前の検査） */
+  const FIXED_YAML_OFF = replaced(RUN_YAML, "    expression: amount > 0\n", "    expression: amount > 0\n  - name: title\n    entity: item\n    expression: title != \"\"\n");
+  /** 項目の検査の追加で使う、表の名前を奪わない名前（追加の場所では名前を求めない。Issue #1092） */
+  const ADDED_AMOUNT_NAME = "checkAmount";
+  const ADDED_TITLE_NAME = "checkTitle";
+  /** 追加した検査の置換の場所（足した検査の名前の範囲） */
+  const TITLE_SPAN = `validation:item.${ADDED_TITLE_NAME}`;
+  /** 正しい版：金額と題名の検査（追加の場所では名前を求めないので、表の名前を奪わない名前で足す） */
+  const FIXED_YAML = replaced(
+    NOVAL_YAML,
+    "validations: []\n",
+    [
+      "validations:",
+      `  - name: ${ADDED_AMOUNT_NAME}`,
+      "    entity: item",
+      "    expression: amount > 0",
+      `  - name: ${ADDED_TITLE_NAME}`,
+      "    entity: item",
+      "    expression: title != \"\"",
+      "",
+    ].join("\n"),
+  );
   const AMOUNT = "validation:item.amount";
   const TITLE = "validation:item.title";
   const body = (name: string, expression: string): string => [`- name: ${name}`, "  entity: item", `  expression: ${expression}`].join("\n");
   const add = (amount: string, title: string | null = "title != \"\""): RecordedCall =>
     structured({
-      replacements: [{ location: AMOUNT, element: body("amount", amount) }, ...(title === null ? [] : [{ location: TITLE, element: body("title", title) }])],
+      replacements: [
+        { location: AMOUNT, element: body(ADDED_AMOUNT_NAME, amount) },
+        ...(title === null ? [] : [{ location: TITLE, element: body(ADDED_TITLE_NAME, title) }]),
+      ],
       disputes: [],
     });
   /** R1 の validate の試験 4 件（金額の正常・異常・境界と、題名の正常） */
@@ -7954,7 +7986,7 @@ describe("旗 v12.ids：要求する検査が宣言に無い失敗を追加の�
 
   it("二点測定（前）：ids off（search-repair だけ on）の同じ初版は場所なし 4 で全文の直しの段（道具付き）へ流れる。記録に追加の欄が無い", async () => {
     const { result, recording } = await runScenario(
-      [...head({ yaml: NOVAL_YAML, t2: t2Response([...r1Four(), ...r2Tests(), ...r3Tests(), ...r4Tests()]) }), structured(acceptAll()), repairDone(FIXED_YAML), structured(acceptAll())],
+      [...head({ yaml: NOVAL_YAML, t2: t2Response([...r1Four(), ...r2Tests(), ...r3Tests(), ...r4Tests()]) }), structured(acceptAll()), repairDone(FIXED_YAML_OFF), structured(acceptAll())],
       SEARCH,
     );
     expect(recording.tools).toHaveLength(1);
@@ -7987,13 +8019,13 @@ describe("旗 v12.ids：要求する検査が宣言に無い失敗を追加の�
         structured(acceptAll()),
         add("amount > 0", "title == \"\""),
         structured(acceptAll()),
-        structured({ replacements: [{ location: TITLE, element: body("title", "title != \"\"") }], disputes: [] }),
+        structured({ replacements: [{ location: TITLE_SPAN, element: body(ADDED_TITLE_NAME, "title != \"\"") }], disputes: [] }),
         structured(acceptAll()),
       ],
       IDS_SEARCH,
     );
     const fields = fieldRequests(recording.structured);
-    expect(fields.map(locationEnumOf)).toEqual([[AMOUNT, TITLE], [TITLE]]);
+    expect(fields.map(locationEnumOf)).toEqual([[AMOUNT, TITLE], [TITLE_SPAN]]);
     expect(roundsOf(result.bundle)).toEqual([
       { hand: "field-repair", locations: 2, unlocated: 0, refused: null, additions: 2 },
       { hand: "field-repair", locations: 1, unlocated: 0, refused: null, additions: 0 },
@@ -8008,7 +8040,7 @@ describe("旗 v12.ids：要求する検査が宣言に無い失敗を追加の�
   });
 
   it("負例 (d)：存在しない entity の名前を書いた追加は形で落ち、1 回だけ直させる（続けば malformed で段が止まる）", async () => {
-    const wrong = structured({ replacements: [{ location: AMOUNT, element: body("amount", "amount > 0").replace("entity: item", "entity: nowhere") }], disputes: [] });
+    const wrong = structured({ replacements: [{ location: AMOUNT, element: body(ADDED_AMOUNT_NAME, "amount > 0").replace("entity: item", "entity: nowhere") }], disputes: [] });
     const { result } = await runScenario([...head667(), structured(acceptAll()), wrong, add("amount > 0"), structured(acceptAll())], IDS_SEARCH);
     expect(result.outcome).toEqual({ result: "pass", verdict: "full" });
     // 1 往復に論理 1（形 1 を含めて応答 2）のまま
@@ -8022,9 +8054,9 @@ describe("旗 v12.ids：要求する検査が宣言に無い失敗を追加の�
     // spec-engine の読み取りは `{ }` の写像を読めないので、読める中身のある流れの書き方は名前だけの並びで、静的チェックに落ちる。
     // 静的チェックに落ちた版は追加の場所を作らない（場所の純粋な試験は locate.test.ts）。挿し込みを断って往復を消費する経路は無い
     const flow = replaced(NOVAL_YAML, "validations: []\n", "validations: [amount]\n");
-    const on = await runScenario([...head667(flow), structured(acceptAll()), repairDone(FIXED_YAML), structured(acceptAll())], IDS_SEARCH);
+    const on = await runScenario([...head667(flow), structured(acceptAll()), repairDone(FIXED_YAML_OFF), structured(acceptAll())], IDS_SEARCH);
     const off = await runScenario(
-      [...head({ yaml: flow, t2: t2Response([...r1Four(), ...r2Tests(), ...r3Tests(), ...r4Tests()]) }), structured(acceptAll()), repairDone(FIXED_YAML), structured(acceptAll())],
+      [...head({ yaml: flow, t2: t2Response([...r1Four(), ...r2Tests(), ...r3Tests(), ...r4Tests()]) }), structured(acceptAll()), repairDone(FIXED_YAML_OFF), structured(acceptAll())],
       SEARCH,
     );
     for (const run of [on, off]) {
@@ -8042,7 +8074,7 @@ describe("旗 v12.ids：要求する検査が宣言に無い失敗を追加の�
       structured(acceptAll()),
       add("amount > 0", "title == \"\""),
       structured(acceptAll()),
-      structured({ replacements: [{ location: TITLE, element: body("title", "title != \"\"") }], disputes: [] }),
+      structured({ replacements: [{ location: TITLE_SPAN, element: body(ADDED_TITLE_NAME, "title != \"\"") }], disputes: [] }),
       structured(acceptAll()),
     ];
     const first = await runScenario(script(), IDS_SEARCH);
@@ -8419,10 +8451,10 @@ describe("⑥ 直すの段の effort の口（repair。Issue #751）：実行口
   });
 
   it("(4) ほかの段の effort は変わらない：repair を指定しても B1 の作り直しは write の指定に従い、B3' は adapter の設定のまま", async () => {
-    // 検査の名前だけ別の初版 → 欄だけの直しが 2 回空振りして停滞 → B1 の作り直し（declare 全文）→ 通る
-    const RENAMED = replaced(RUN_YAML, "  - name: amount\n    entity: item", "  - name: positive\n    entity: item");
+    // 検証の式が誤った初版 → 欄だけの直しが 2 回空振りして停滞 → B1 の作り直し（declare 全文）→ 通る
+    const WRONG_VALIDATION = replaced(RUN_YAML, "    expression: amount > 0\n", "    expression: amount <= 0\n");
     const calls = [
-      ...idsHead({ yaml: RENAMED }),
+      ...idsHead({ yaml: WRONG_VALIDATION }),
       structured(acceptAll()),
       structured({ replacements: [], disputes: [] }),
       structured(acceptAll()),
@@ -11831,15 +11863,15 @@ describe("(13) 書けないと判断した要件と理由を B1 に渡し、置�
   });
 
   it("(5) 作り直し：空の文脈での作り直しの B1 にも、同じ塊と規則（塊は残った失敗の一覧の前、規則は作り直しの規則の前）がある", async () => {
-    // 検査の名前だけを表の項目の名前と別にした宣言（同じ式。結び付かない）→ 欄だけの直しが 2 回空振り → 作り直し
-    const renamedYaml = replaced(NO_CLOSE_YAML, "  - name: amount\n    entity: item", "  - name: positive\n    entity: item");
+    // 検証の式が誤った宣言 → 欄だけの直しが 2 回空振り → 作り直し
+    const wrongYaml = replaced(NO_CLOSE_YAML, "    expression: amount > 0\n", "    expression: amount <= 0\n");
     const { result, recording } = await runScenario(
       [
         ...c1Calls(),
         structured(withR3Unresolved([FIXTURE_CONSTRAINT_ID])),
         structured(acceptAll(REMAINING)),
         structured(remainingT2()),
-        structured({ declaration: renamedYaml }),
+        structured({ declaration: wrongYaml }),
         structured(acceptAll(REMAINING)),
         structured({ replacements: [], disputes: [] }),
         structured(acceptAll(REMAINING)),
