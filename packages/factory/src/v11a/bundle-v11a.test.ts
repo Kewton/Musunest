@@ -27,7 +27,7 @@ import {
   documentsVersionOf,
 } from "./bundle-v11a.js";
 import type { FailureAttribution, StageRecord } from "../record.js";
-import { deriveCarryOver } from "./carry-over.js";
+import { deriveCarryOver, type SemanticJudgment } from "./carry-over.js";
 import { countViolations, type SearchRepairRecord } from "../v12/search-repair.js";
 import { coverageUnitsOf } from "./coverage.js";
 import { nameTableSha256 } from "./names.js";
@@ -607,6 +607,42 @@ describe("持ち越しの記録の non_requirements（T1'' が受理した要件
       contractVersion: "v0.2",
     });
     expect(v11a).toMatchObject({ ok: true });
+  });
+
+  it("引用の無い拒否（quote: \"\"）を含む checkpoint は、t1-t2 と t2-b1 の照合を通り、判定と持ち越しをそのまま返す（Issue #1094）", async () => {
+    const tableSha256 = await nameTableSha256(TABLE);
+    const planList = requirementsFromPlan(PLAN);
+    const judgments: readonly SemanticJudgment[] = JUDGMENTS.map((judgment) =>
+      judgment.requirementId === "R3" ? { requirementId: "R3", verdict: "reject", kind: "mismatch", quote: "" } : judgment,
+    );
+    const carryOver = await deriveCarryOver({ list: planList, table: TABLE, semanticCheck: { tableSha256, judgments } });
+    expect(carryOver.entries).toContainEqual({
+      requirementId: "R3",
+      reasons: [{ origin: "semantic-check", reason: "mismatch" }],
+    });
+    for (const boundary of ["t1-t2", "t2-b1"] as const) {
+      const texts = await written((checkpoint) => {
+        (checkpoint["semantic_check"] as Record<string, unknown>)["judgments"] = judgments;
+        const carry = checkpoint["carry_over"] as Record<string, unknown>;
+        carry["entries"] = carryOver.entries;
+        carry["excluded_row_ids"] = carryOver.excludedRowIds;
+        carry["remaining_requirement_ids"] = carryOver.remainingRequirementIds;
+        if (carryOver.nonRequirements === undefined) delete carry["non_requirements"];
+        else carry["non_requirements"] = carryOver.nonRequirements;
+        withV12Versions()(checkpoint);
+      }, boundary);
+      const verified = await verifyV12(texts, { start: boundary === "t1-t2" ? "test-spec" : "write" });
+      if (!verified.ok) throw new Error(`通るはず：${verified.code}`);
+      expect(verified.resume.semanticCheck.judgments).toEqual(judgments);
+      expect(verified.resume.carryOver.entries).toEqual(carryOver.entries);
+      expect(verified.resume.semanticCheck.judgments.find((judgment) => judgment.requirementId === "R3")).toEqual({
+        requirementId: "R3",
+        verdict: "reject",
+        kind: "mismatch",
+        quote: "",
+      });
+      expect(JSON.stringify(verified.resume)).not.toContain("見つからない引用");
+    }
   });
 
   // ── 段へ渡した文書の中身の指紋（旗 ids。Issue #875）──────────────────────────────

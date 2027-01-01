@@ -265,6 +265,36 @@ describe("C3 の 1 回目からの補完の診断（Issue #1086）", () => {
       expect("filled_from_first" in record).toBe(false);
     }
   });
+
+  it("引用だけの誤りの拒否をまとめた試行だけ unquoted_rejections を持ち、引用の本文を写さない（Issue #1094）", async () => {
+    const badQuote = `見つからない引用_${SENTINEL}`;
+    const bad = {
+      judgments: [
+        { requirementId: "R1", verdict: "reject", kind: "missing-target", quote: badQuote },
+        retryAcceptOutput("R2"),
+      ],
+    };
+    const recording = createCheckedRecordingClient([bad, bad].map(recordedStructured));
+    const collected = sink();
+    const outcome = await runSemanticCheck(
+      inputOf(makeGateway(recording.client), { onStopDiagnostic: collected.onStopDiagnostic }),
+    );
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.judgments).toEqual([
+      { requirementId: "R1", verdict: "reject", kind: "missing-target", quote: "" },
+      { requirementId: "R2", verdict: "accept" },
+    ]);
+    const saved = retrySavedRecords(collected.records);
+    expect(saved).toHaveLength(2);
+    const [attempt1, attempt2] = saved as C3StopDiagnostic[];
+    expect(attempt1?.status).toBe("recovered");
+    expect(attempt1 !== undefined && "unquoted_rejections" in attempt1).toBe(false);
+    expect(attempt2?.status).toBe("accepted");
+    expect(attempt2?.unquoted_rejections).toEqual(["R1"]);
+    expectSameKeySet(attempt2 ?? {}, [...ALLOWED_C3, "unquoted_rejections"]);
+    expect(serializeStopDiagnostics(saved)).not.toContain(SENTINEL);
+  });
 });
 
 describe("診断の投影は制御を変えない（Issue #898。H4-diagnostic-control-invariant）", () => {

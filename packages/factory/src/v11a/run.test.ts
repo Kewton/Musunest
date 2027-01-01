@@ -866,6 +866,9 @@ const countStage = (result: { record: { stages: readonly { stage: string }[] } }
   stageIds(result).filter((id) => id === stage).length;
 const schemaNames = (requests: readonly LlmStructuredRequest[]): readonly string[] =>
   requests.map((request) => request.schemaName);
+/** 要求の直列化に目印の文字列を含むものを選ぶ（誤った引用の文が下流へ出ないことの照合に使う。Issue #1094） */
+const sentinelRequests = (requests: readonly LlmStructuredRequest[], sentinel: string) =>
+  requests.filter((request) => JSON.stringify(request).includes(sentinel));
 
 /** データの塊の中身（JSON）を読む */
 function dataBlockOf(input: string, name: string): unknown {
@@ -3358,6 +3361,314 @@ describe("旗 v12.ids：C1 語彙（3 束）→ C2 要件の写像 → J4 → C3
     expect((texts.checkpoint["versions"] as Record<string, unknown>)["ledger_upstream"]).toBeNull();
     expect(await verifiedBy(before, "write", texts)).toMatchObject({ ok: true });
     expect(await verifiedBy(downstream, "write", texts)).toEqual(version);
+  });
+
+  // ── 引用だけの誤りを引用の無い拒否にまとめる走り（Issue #1094）────────────────────────
+  describe("旗 v12.ids：引用だけの誤りを引用の無い拒否にまとめる走り（Issue #1094）", () => {
+    const C3_BAD_QUOTE = "表の点検の誤った引用_1094";
+    const DECL_BAD_QUOTE = "宣言の点検の誤った引用_1094";
+    const ITEM_ENTITY_ID = CODE_RENAME.get("e.item") ?? "e.item";
+    /** R3 が entity の行も所属させる表（B3' の拒否を場所に写せず、探索 on で直す段の道具を呼ばせる） */
+    const R3_ENTITY_TABLE: NameTable = {
+      ...TABLE_IDS,
+      ownership: TABLE_IDS.ownership.map((entry) =>
+        entry.requirementId === "R3"
+          ? { ...entry, roles: [...entry.roles, { id: ITEM_ENTITY_ID, basis: "stated" as const, reason: null }] }
+          : entry,
+      ),
+    };
+    const badC3 = judgments(IDS, { R3: ["unnecessary-ownership", C3_BAD_QUOTE] });
+    const badC3Round2 = judgments(["R3"], { R3: ["unnecessary-ownership", C3_BAD_QUOTE] });
+    const badDecl = judgments(IDS, { R3: ["mismatch", DECL_BAD_QUOTE] });
+    const tableCalls = (): RecordedCall[] => [
+      ...vocabularyCalls(),
+      structured(good().mapping),
+      structured(badC3),
+      structured(badC3),
+      structured(onlyEntries("R3")),
+      structured(badC3Round2),
+      ...tailFor(["R1", "R2", "R4"]),
+    ];
+
+    it("表の点検の走り全体：1 回目の表で引用の誤りが 2 回続き、作り直した後の点検でも引用の誤りが出て予算が尽きていても、止まらず R3 の持ち越しで一部に終わる", async () => {
+      const { result, recording } = await runScenario(tableCalls(), { flags: IDS_FLAGS });
+      expect(result.stopped).toBeNull();
+      expect(result.outcome.verdict).toBe("partial");
+      expect(carryEntriesOf(result.bundle)).toEqual([
+        { requirementId: "R3", reasons: [{ origin: "semantic-check", reason: "unnecessary-ownership" }] },
+      ]);
+      // C3 の要求は 3 本（回 1 の試行 1・2 と、予算が尽きた回 2 の試行 1）。回 2 は聞き直さない
+      expect(requestsOf(recording, SEMANTIC_CHECK_SCHEMA_NAME)).toHaveLength(3);
+      expect(requestsOf(recording, "mapping")).toHaveLength(2);
+      expect(countStage(result, "semantic-check")).toBe(2);
+      expect(countStage(result, "mapping")).toBe(2);
+      const semanticCheckSummary = (
+        result.summary as unknown as { readonly v12_calls?: { readonly semantic_check?: unknown } }
+      ).v12_calls?.semantic_check;
+      expect(semanticCheckSummary).toEqual({
+        rounds: [
+          { round: 1, bundles: 1 },
+          { round: 2, bundles: 1 },
+        ],
+        shape_retries: { limit: 1, used: 1, remaining: 0, by: [{ round: 1, bundle: 0 }] },
+      });
+      expect(result.record.stages.filter((record) => record.stage === "semantic-check").map((record) => [record.status, record.retries])).toEqual([
+        ["ok", { communication: 0, shape: 1, content: 0 }],
+        ["ok", { communication: 0, shape: 0, content: 0 }],
+      ]);
+      // 引用の無い拒否は C2 の作り直しの要求に quote: "" で載り、誤った引用の文は載らない
+      const mapping2 = requestsOf(recording, "mapping")[1]!;
+      expect(dataBlockOf(mapping2.input, "表の点検の拒否")).toEqual([
+        { requirementId: "R3", kind: "unnecessary-ownership", quote: "" },
+      ]);
+      expect(mapping2.input).not.toContain(C3_BAD_QUOTE);
+      // 納品物・診断の判定は quote: ""。誤った引用の文は残らない
+      const semanticArtifact = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.semanticCheck) as {
+        readonly rounds: readonly { readonly judgments: readonly { requirementId: string; verdict: string; kind?: string; quote?: string }[] }[];
+      };
+      expect(semanticArtifact.rounds).toHaveLength(2);
+      for (const round of semanticArtifact.rounds) {
+        expect(round.judgments.find((judgment) => judgment.requirementId === "R3")).toEqual({
+          requirementId: "R3",
+          verdict: "reject",
+          kind: "unnecessary-ownership",
+          quote: "",
+        });
+      }
+      const stopRecords = diagnosticOf(result.diagnostics, STOP_DIAGNOSTICS_FILE)["records"] as readonly {
+        round: number;
+        attempt: number;
+        status: string;
+        unquoted_rejections?: readonly string[];
+      }[];
+      expect(stopRecords.map((record) => [record.round, record.attempt, record.status, record.unquoted_rejections ?? null])).toEqual([
+        [1, 1, "recovered", null],
+        [1, 2, "accepted", ["R3"]],
+        [2, 1, "accepted", ["R3"]],
+      ]);
+      // 誤った引用の文は、同じ点検の聞き直しの要求（前回の応答）にだけ載る
+      const withSentinel = sentinelRequests(recording.structured, C3_BAD_QUOTE);
+      expect(withSentinel).toHaveLength(1);
+      expect(withSentinel[0]?.schemaName).toBe(SEMANTIC_CHECK_SCHEMA_NAME);
+      expect(withSentinel[0]?.input).toContain("前回の応答");
+      expect(JSON.stringify(recording.structured.filter((request) => !withSentinel.includes(request)))).not.toContain(C3_BAD_QUOTE);
+      expect(JSON.stringify(recording.tools)).not.toContain(C3_BAD_QUOTE);
+      expect(JSON.stringify(result.bundle?.artifacts)).not.toContain(C3_BAD_QUOTE);
+      expect(JSON.stringify(result.diagnostics)).not.toContain(C3_BAD_QUOTE);
+    });
+
+    it("宣言の点検の走り全体（探索の旗 off）：引用の誤りが続いても修復・持ち越しを経て一部に終わり、誤った引用の文を下流へ渡さない", async () => {
+      const { result, recording } = await runScenario(
+        [
+          ...idsHead({ table: R3_ENTITY_TABLE }),
+          structured(badDecl),
+          structured(badDecl),
+          repairDone(RUN_YAML),
+          structured(badDecl),
+          structured(badDecl),
+        ],
+        { flags: { ledger: true, ids: true } },
+      );
+      expect(result.stopped).toBeNull();
+      expect(result.outcome.verdict).toBe("partial");
+      expect(result.summary.stop_reason).toBe("stagnation");
+      expect(carryEntriesOf(result.bundle)).toEqual([
+        { requirementId: "R3", reasons: [{ origin: "decl-check", reason: "mismatch" }] },
+      ]);
+      expect(countStage(result, "decl-check")).toBe(2);
+      expect(recording.tools).toHaveLength(1);
+      expect(dataBlockOf(recording.tools[0]!.input, repairStage.DECLARATION_REJECTIONS_DATA_NAME)).toEqual([
+        { requirementId: "R3", kind: "mismatch", quote: "" },
+      ]);
+      const declRequests = requestsOf(recording, DECL_CHECK_SCHEMA_NAME);
+      expect(declRequests).toHaveLength(4);
+      const withSentinel = sentinelRequests(declRequests, DECL_BAD_QUOTE);
+      expect(withSentinel).toHaveLength(2);
+      for (const request of withSentinel) expect(request.input).toContain("前回の応答");
+      expect(JSON.stringify(declRequests.filter((request) => !withSentinel.includes(request)))).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(recording.tools)).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(recording.structured.filter((request) => request.schemaName !== DECL_CHECK_SCHEMA_NAME))).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(result.bundle?.artifacts)).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(result.diagnostics)).not.toContain(DECL_BAD_QUOTE);
+      const versions = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.declCheck)["versions"] as readonly {
+        readonly judgments: readonly { requirementId: string; verdict: string; kind?: string; quote?: string }[];
+      }[];
+      expect(versions).toHaveLength(2);
+      for (const version of versions) {
+        expect(version.judgments.find((judgment) => judgment.requirementId === "R3")).toEqual({
+          requirementId: "R3",
+          verdict: "reject",
+          kind: "mismatch",
+          quote: "",
+        });
+      }
+    });
+
+    it("宣言の点検の走り全体（探索の旗 on）：引用の誤りが続いても修復・作り直しを経て一部に終わり、誤った引用の文を下流へ渡さない", async () => {
+      const { result, recording } = await runScenario(
+        [
+          ...idsHead({ table: R3_ENTITY_TABLE }),
+          structured(badDecl),
+          structured(badDecl),
+          repairDone(RUN_YAML),
+          structured(badDecl),
+          structured(badDecl),
+          repairDone(RUN_YAML),
+          structured(badDecl),
+          structured(badDecl),
+          structured({ declaration: RUN_YAML }),
+          structured(badDecl),
+          structured(badDecl),
+          repairDone(RUN_YAML),
+          structured(badDecl),
+          structured(badDecl),
+        ],
+        { flags: IDS_FLAGS },
+      );
+      expect(result.stopped).toBeNull();
+      expect(result.outcome.verdict).toBe("partial");
+      expect(result.summary.stop_reason).toBe("stagnation");
+      expect(carryEntriesOf(result.bundle)).toEqual([
+        { requirementId: "R3", reasons: [{ origin: "decl-check", reason: "mismatch" }] },
+      ]);
+      expect(countStage(result, "decl-check")).toBe(5);
+      expect(recording.tools).toHaveLength(3);
+      expect(recording.structured.filter((request) => request.schemaName === WRITE_V11A_SCHEMA_NAME)).toHaveLength(2);
+      for (const tool of recording.tools) {
+        expect(dataBlockOf(tool.input, repairStage.DECLARATION_REJECTIONS_DATA_NAME)).toEqual([
+          { requirementId: "R3", kind: "mismatch", quote: "" },
+        ]);
+      }
+      const declRequests = requestsOf(recording, DECL_CHECK_SCHEMA_NAME);
+      expect(declRequests).toHaveLength(10);
+      const withSentinel = sentinelRequests(declRequests, DECL_BAD_QUOTE);
+      expect(withSentinel).toHaveLength(5);
+      for (const request of withSentinel) expect(request.input).toContain("前回の応答");
+      expect(JSON.stringify(declRequests.filter((request) => !withSentinel.includes(request)))).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(recording.tools)).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(recording.structured.filter((request) => request.schemaName !== DECL_CHECK_SCHEMA_NAME))).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(result.bundle?.artifacts)).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(result.diagnostics)).not.toContain(DECL_BAD_QUOTE);
+      const versions = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.declCheck)["versions"] as readonly {
+        readonly judgments: readonly { requirementId: string; verdict: string; kind?: string; quote?: string }[];
+      }[];
+      expect(versions).toHaveLength(5);
+      for (const version of versions) {
+        expect(version.judgments.find((judgment) => judgment.requirementId === "R3")).toEqual({
+          requirementId: "R3",
+          verdict: "reject",
+          kind: "mismatch",
+          quote: "",
+        });
+      }
+    });
+
+    it("引用の無い拒否が欄だけの直しの要求へ流れ、診断の引用は空で誤った引用の文を渡さず、走りが止まらない（Issue #1094）", async () => {
+      const badDeclR4 = judgments(IDS, { R4: ["mismatch", DECL_BAD_QUOTE] });
+      const { result, recording } = await runScenario(
+        [
+          ...idsHead(),
+          structured(badDeclR4),
+          structured(badDeclR4),
+          structured({ replacements: [], disputes: [] }),
+          structured(acceptAll()),
+        ],
+        { flags: IDS_FLAGS },
+      );
+      const fieldRequests = recording.structured.filter((request) => request.schemaName === FIELD_REPAIR_SCHEMA_NAME);
+      expect(fieldRequests).toHaveLength(1);
+      expect(recording.tools).toHaveLength(0);
+      expect(result.stopped).toBeNull();
+      expect(result.outcome.verdict).toBe("full");
+      expect(result.summary.stop_reason).toBe("completed");
+      const request = fieldRequests[0]!;
+      const diagnostic = dataBlockOf(request.input, FIELD_REPAIR_DIAGNOSTIC_DATA_NAME) as {
+        readonly rejections: readonly {
+          readonly requirementId: string;
+          readonly rejections: readonly { readonly requirementId: string; readonly kind: string; readonly quote: string }[];
+        }[];
+      };
+      expect(diagnostic.rejections).toContainEqual({
+        requirementId: "R4",
+        rejections: [{ requirementId: "R4", kind: "mismatch", quote: "" }],
+      });
+      expect(request.input).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(diagnostic)).not.toContain(DECL_BAD_QUOTE);
+    });
+
+    it("引用の無い拒否を含む t1-t2・t2-b1 の checkpoint から、走りを再開できる", async () => {
+      const { result } = await runScenario(tableCalls(), { flags: IDS_FLAGS, collectBoundaries: true });
+      const resumeOf = async (materials: BoundaryMaterials, start: "test-spec" | "write"): Promise<ResumeMaterials> => {
+        const checkpoint = buildStageCheckpoint({
+          materials,
+          versions: { vocabulary: "v1", contract: "v0.2", prompt: "v1.1a", factory: "0.0.0" },
+          planSha256: "a".repeat(64),
+          sourceSha256: "b".repeat(64),
+        });
+        const record = {
+          schema_version: STAGE_RUN_RECORD_SCHEMA,
+          checkpoints: [{ boundary: materials.boundary, path: "cp.json", output_digest: await stageOutputDigest(checkpoint) }],
+        };
+        const verified = await verifyStageInput({
+          start,
+          checkpointText: stageJsonText(checkpoint),
+          recordText: JSON.stringify(record),
+          checkpointFile: "cp.json",
+          plan: PLAN,
+          planSha256: "a".repeat(64),
+          sourceSha256: "b".repeat(64),
+          vocabularyVersion: "v1",
+          contractVersion: "v0.2",
+        });
+        if (!verified.ok) throw new Error(`通るはず：${verified.code}`);
+        return verified.resume;
+      };
+      const t1t2 = result.boundaries?.find((entry) => entry.boundary === "t1-t2");
+      const t2b1 = result.boundaries?.find((entry) => entry.boundary === "t2-b1");
+      if (t1t2 === undefined || t2b1 === undefined) throw new Error("前提が壊れた：境界が無い");
+      for (const materials of [t1t2, t2b1]) {
+        expect(materials.semanticCheck.judgments.find((judgment) => judgment.requirementId === "R3")).toEqual({
+          requirementId: "R3",
+          verdict: "reject",
+          kind: "unnecessary-ownership",
+          quote: "",
+        });
+        expect(materials.carryOver.entries).toEqual([
+          { requirementId: "R3", reasons: [{ origin: "semantic-check", reason: "unnecessary-ownership" }] },
+        ]);
+      }
+      const tail = tailFor(["R1", "R2", "R4"]);
+      const resumeT1T2 = await resumeOf(t1t2, "test-spec");
+      expect(resumeT1T2.semanticCheck.judgments.find((judgment) => judgment.requirementId === "R3")).toEqual({
+        requirementId: "R3",
+        verdict: "reject",
+        kind: "unnecessary-ownership",
+        quote: "",
+      });
+      const fromT1T2Recording = createCheckedRecordingClient(tail);
+      const fromT1T2 = await runStageRangeV11a({
+        ...inputOf(fromT1T2Recording.client),
+        flags: IDS_FLAGS,
+        range: { start: "test-spec", end: "judge" },
+        resume: resumeT1T2,
+      });
+      expect(fromT1T2.stopped).toBeNull();
+      expect(fromT1T2.judgeVerdict).toBe("partial");
+      expect(fromT1T2.finalCarryOver).toEqual([
+        { requirementId: "R3", reasons: [{ origin: "semantic-check", reason: "unnecessary-ownership" }] },
+      ]);
+      const resumeT2B1 = await resumeOf(t2b1, "write");
+      const fromT2B1Recording = createCheckedRecordingClient(tail.slice(1));
+      const fromT2B1 = await runStageRangeV11a({
+        ...inputOf(fromT2B1Recording.client),
+        flags: IDS_FLAGS,
+        range: { start: "write", end: "judge" },
+        resume: resumeT2B1,
+      });
+      expect(fromT2B1.stopped).toBeNull();
+      expect(fromT2B1.judgeVerdict).toBe("partial");
+      expect(fromT2B1.finalCarryOver).toEqual(fromT1T2.finalCarryOver);
+    });
   });
 });
 
