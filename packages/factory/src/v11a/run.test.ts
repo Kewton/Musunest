@@ -7839,6 +7839,27 @@ describe("旗 v12.ids：B1（初回・作り直し）と直す段に、その時
     expect(result.outcome.verdict).not.toBe("full");
   });
 
+  it("道具付きの直しに渡る要る検査の骨組みは B1 に渡した骨組みと等しく、入力の末尾に 1 つ載る（不一致が残る版から直して full）", async () => {
+    const reports = spyRunTests();
+    const { result, recording } = await runScenario(
+      [...idsHead({ yaml: RENAMED_WRONG_YAML }), structured(acceptAll()), repairDone(RUN_YAML), structured(acceptAll())],
+      { flags: IDS_ONLY },
+    );
+    expect(reports[0]?.mismatches.length).toBeGreaterThan(0);
+    const [write] = writeOf(recording.structured);
+    if (write === undefined) throw new Error("前提が壊れた：B1 の要求が無い");
+    const skeleton = dataBlockOf(write.input, WRITE_V11A_REQUIRED_VALIDATIONS_DATA_NAME);
+    expect(recording.tools.length).toBeGreaterThan(0);
+    for (const request of recording.tools) {
+      expect(dataBlockOf(request.input, repairStage.REPAIR_REQUIRED_VALIDATIONS_DATA_NAME)).toEqual(skeleton);
+      expect(request.input.lastIndexOf("<data name=")).toBe(
+        request.input.indexOf(`<data name="${repairStage.REPAIR_REQUIRED_VALIDATIONS_DATA_NAME}">`),
+      );
+      expect(request.rules).toEqual(repairStage.REPAIR_RULES);
+    }
+    expect(result.outcome).toEqual({ result: "pass", verdict: "full" });
+  });
+
   it("off（旗を省いた走り・ledger だけ on）：同じ台本で B1・直す段に骨組みの塊が無く、R-w11-07 は元の文", async () => {
     const offRuns = [
       await runScenario([...head({ yaml: RENAMED_YAML }), structured(acceptAll()), repairDone(RUN_YAML), structured(acceptAll())]),
@@ -12441,5 +12462,91 @@ describe("語彙の事実（Issue #1089）：旗の無い走りと本番経路",
         .filter((request) => request.schemaName !== VOCABULARY_SCHEMA_NAMES.behaviors)
         .every((request) => factBlockCountOf(request.input) === 0),
     ).toBe(true);
+  });
+});
+
+// ── 旗 v12.ids：結び付いた検査の名前の射影（entity の試験・候補 2 つ以上。Issue #1092）──────────────
+
+describe("旗 v12.ids：linkedValidationsByRequirement は entity の試験に別名の検査を結ばず、項目でも候補が 2 つ以上なら名前を null にする（Issue #1092）", () => {
+  it("entity の試験は別名の検査が在っても結び付く名前が null、項目の試験は候補が 2 つなら null", async () => {
+    const base = fixtureTable();
+    const amountRow = base.rows.find((row) => row.id === "f.item.amount");
+    if (amountRow === undefined) throw new Error("前提が壊れた：項目 amount の行が無い");
+    // entity の試験: 項目 item を持ち、式が item だけを参照する別名の検査 positive が在る
+    const entityTable: NameTable = { ...base, rows: [...base.rows, { ...amountRow, id: "f.item.item", name: "item" }] };
+    const entitySource = fixtureYaml({ validation: false })
+      .replace(
+        "      amount:\n        type: number\n",
+        "      item:\n        type: number\n      amount:\n        type: number\n",
+      )
+      .replace(
+        "validations: []\n",
+        ["validations:", "  - name: positive", "    entity: item", "    expression: item > 0", ""].join("\n"),
+      );
+    const entityApp = await normalizedFixture(entitySource);
+    const entitySuite: TestSuite = {
+      tests: [
+        {
+          id: "v-entity",
+          target: { requirementId: "R1", kind: "entity", roleId: "e.item" },
+          kind: "normal",
+          operation: "validate",
+          clock: "2026-09-16T12:00:00+09:00",
+          input: null,
+          referenceData: [],
+          expected: { kind: "ok", value: null },
+        },
+      ],
+    };
+    const entityObserves = new Map<string, TestObserves>([["v-entity", "validation"]]);
+    expect(
+      linkedValidationsByRequirement(
+        entitySuite,
+        requiredValidationsOf(entityTable, entitySuite, entityObserves),
+        ["R1"],
+        entityTable,
+        entityApp,
+      ),
+    ).toEqual([{ requirementId: "R1", validations: [{ entity: "item", targets: ["item"], name: null, conflict: false }] }]);
+
+    // 項目の試験: 同じ項目だけを参照する別名の検査が 2 つ（先頭を選ばず null）
+    const fieldSource = fixtureYaml({ validation: false }).replace(
+      "validations: []\n",
+      [
+        "validations:",
+        "  - name: positive",
+        "    entity: item",
+        "    expression: amount > 0",
+        "  - name: nonzero",
+        "    entity: item",
+        "    expression: amount != 0",
+        "",
+      ].join("\n"),
+    );
+    const fieldApp = await normalizedFixture(fieldSource);
+    const fieldSuite: TestSuite = {
+      tests: [
+        {
+          id: "v-amount",
+          target: { requirementId: "R1", kind: "field", roleId: "f.item.amount" },
+          kind: "normal",
+          operation: "validate",
+          clock: "2026-09-16T12:00:00+09:00",
+          input: {},
+          referenceData: [],
+          expected: { kind: "ok", value: true },
+        },
+      ],
+    };
+    const fieldObserves = new Map<string, TestObserves>([["v-amount", "validation"]]);
+    expect(
+      linkedValidationsByRequirement(
+        fieldSuite,
+        requiredValidationsOf(base, fieldSuite, fieldObserves),
+        ["R1"],
+        base,
+        fieldApp,
+      ),
+    ).toEqual([{ requirementId: "R1", validations: [{ entity: "item", targets: ["amount"], name: null, conflict: false }] }]);
   });
 });

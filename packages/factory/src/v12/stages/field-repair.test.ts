@@ -396,6 +396,24 @@ describe("旗 v12.ids の欄だけの直し：追加の場所を enum とデー�
     expect(twice.recording.structured).toHaveLength(2);
   });
 
+  it("形の検査（entity の追加の場所）：要求と違う名前の検査は wrongName で落ち、直れば受ける", async () => {
+    const wrong = { replacements: [{ location: ITEM, element: validationBody("other", "amount < 100") }], disputes: [] };
+    const fixed = { replacements: [{ location: ITEM, element: validationBody("item", "amount < 100") }], disputes: [] };
+    const accepted = await runIds([structured(wrong), structured(fixed)], FIXTURE_YAML, ["v-entity"]);
+    expect(accepted.failures.additions).toEqual([{ key: ITEM, entity: "item", targets: ["item"], name: "item" }]);
+    expect(accepted.recording.structured).toHaveLength(2);
+    const second = accepted.recording.structured[1];
+    if (second === undefined) throw new Error("前提が壊れた：要求が 2 つ無い");
+    expect(JSON.parse(dataBlockOf(second.input, SHAPE_PROBLEMS_DATA_NAME))).toContainEqual({
+      field: "replacements[0].element",
+      message: FIELD_REPAIR_PROBLEMS.wrongName,
+    });
+    expect(accepted.outcome.ok).toBe(true);
+    const twice = await runIds([structured(wrong), structured(wrong)], FIXTURE_YAML, ["v-entity"]);
+    expect(twice.outcome.ok).toBe(false);
+    if (!twice.outcome.ok) expect(twice.outcome.failure.kind).toBe("malformed");
+  });
+
   it("形の検査：旗 ids の走りの置換の場所（検査）に検査以外の要素 → 固定文で落とす。off の置換の場所は今のまま（検査の欄を照らさない）", async () => {
     const replaceGood = { replacements: [{ location: AMOUNT, element: validationBody("amount", "amount > 1") }], disputes: [] };
     const notValidation = { replacements: [{ location: AMOUNT, element: validationBody("amount", "amount > 1", ["  type: number"]) }], disputes: [] };
