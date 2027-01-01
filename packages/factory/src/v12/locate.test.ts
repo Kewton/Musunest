@@ -309,7 +309,7 @@ describe("旗 v12.ids の場所（純粋）：validate の試験は結び付け�
       ["test-unresolved", "v-abnormal", ["validation:item.amount"]],
     ]);
     expect(result.locations).toEqual(["validation:item.amount"]);
-    expect(result.additions).toEqual([{ key: "validation:item.amount", entity: "item", targets: ["amount"], name: "amount" }]);
+    expect(result.additions).toEqual([{ key: "validation:item.amount", entity: "item", targets: ["amount"] }]);
     expect(canRepairFields(result)).toBe(true);
     // 二点測定の「前」：off（ids を渡さない）は同じ失敗が全部場所なし（no-element）で、欄だけの直しを使えない
     const off = locateFailures(input({ suite, source: NO_VALIDATION_YAML, mismatches: [{ testId: "v-normal" }], unresolved: [{ testId: "v-abnormal" }] }));
@@ -402,10 +402,10 @@ describe("旗 v12.ids の場所（純粋）：validate の試験は結び付け�
     expect(result.located).toEqual([]);
     expect(result.unlocated.map((failure) => [failure.testId, failure.reason])).toEqual([["v-amount", "no-element"]]);
     expect(canRepairFields(result)).toBe(false);
-    // 同じ検査を並びの書き方にすれば追加の場所になる（対照）
-    const block = withValidations(["  - name: positive", "    entity: item", "    expression: amount > 0"]);
+    // 同じ検査を並びの書き方にし、式が対象の項目だけを参照しなければ追加の場所になる（対照。名前は求めない）
+    const block = withValidations(["  - name: positive", "    entity: item", "    expression: title != \"\""]);
     expect(locateFailures(idsInput(suite, { source: block, mismatches: [{ testId: "v-amount" }] })).additions).toEqual([
-      { key: "validation:item.amount", entity: "item", targets: ["amount"], name: "amount" },
+      { key: "validation:item.amount", entity: "item", targets: ["amount"] },
     ]);
   });
 
@@ -455,13 +455,14 @@ describe("旗 v12.ids の場所（純粋）：validate の試験は結び付け�
     expect(result.unlocated.map((failure) => failure.kind)).toEqual(["static-check"]);
   });
 
-  it("(e) 結び付かない別名の検査が在っても選び直さない：要求する名前の追加の場所になり、別名の検査は場所の選択肢に入らない", () => {
+  it("(e) 名前が違っても式がその項目だけを参照する検査が 1 つなら結び付き、その検査の場所になる（#666 の決定を #1092 で覆す）", () => {
     const source = withValidations(["  - name: positive", "    entity: item", "    expression: amount > 0"]);
     const suite: TestSuite = { tests: [vtest("v-amount", "f.item.amount")] };
     const result = locateFailures(idsInput(suite, { source, mismatches: [{ testId: "v-amount" }] }));
-    expect(result.locations).toEqual(["validation:item.amount"]);
-    expect(result.additions).toEqual([{ key: "validation:item.amount", entity: "item", targets: ["amount"], name: "amount" }]);
-    expect(result.locations).not.toContain("validation:item.positive");
+    expect(result.locations).toEqual(["validation:item.positive"]);
+    expect(result.located.map((failure) => failure.locations)).toEqual([["validation:item.positive"]]);
+    expect(result.additions).toEqual([]);
+    expect(result.unlocated).toEqual([]);
   });
 
   it("(8) 同じ入力から 2 回同じ結果。ids off（ids を渡さない）の結果は追加の欄を持たない", () => {
@@ -470,7 +471,7 @@ describe("旗 v12.ids の場所（純粋）：validate の試験は結び付け�
     const value = idsInput(suite, failures);
     expect(JSON.stringify(locateFailures(value))).toBe(JSON.stringify(locateFailures(value)));
     expect(locateFailures(value).additions).toEqual([
-      { key: "validation:item.amount", entity: "item", targets: ["amount"], name: "amount" },
+      { key: "validation:item.amount", entity: "item", targets: ["amount"] },
       { key: "validation:item.item", entity: "item", targets: ["item"], name: "item" },
     ]);
     expect("additions" in locateFailures(input({ suite, ...failures }))).toBe(false);
@@ -505,7 +506,7 @@ describe("旗 v12.ids の場所（純粋）：validate の試験は結び付け�
     }
     expect([...bound.values()].map((entry) => entry.kind)).toEqual(["bound", "bound", "unbound", "unbound"]);
     expect(result.additions).toEqual([
-      { key: "validation:item.title", entity: "item", targets: ["title"], name: "title" },
+      { key: "validation:item.title", entity: "item", targets: ["title"] },
       { key: "validation:member.member", entity: "member", targets: ["member"], name: "member" },
     ]);
   });
@@ -935,5 +936,105 @@ describe("題材の言葉の走査（Issue #553・#667 で足した・直した�
       "../index.ts",
     ];
     expectNoAcceptanceMaterial(files.map((file) => nodeFs.readFileSync(new URL(file, import.meta.url), "utf8")));
+  });
+});
+
+// ── 旗 v12.ids：名前が違っても式がその項目だけを参照する検査に結ぶ（Issue #1092）──────────────────────────
+
+describe("旗 v12.ids の場所（Issue #1092）：名前が違っても式が対象の項目だけを参照する検査に写し、候補 2 つ以上は選ばない", () => {
+  const suite = (): TestSuite => ({ tests: [vtest("v-amount", "f.item.amount")] });
+  const validationObserves = new Map<string, TestObserves>([["v-amount", "validation"]]);
+  const boundOf = async (source: string, inputSuite: TestSuite, observes: ReadonlyMap<string, TestObserves>) =>
+    bindTestsById(await normalizedFixture(source), TABLE, inputSuite, { ids: true, observes }).bindings;
+
+  it("名前が違って式がその項目だけを参照する検査が 1 つなら、置換の場所は結び付けと同じ検査になる（追加の場所にしない）", async () => {
+    const inputSuite = suite();
+    const observes = validationObserves;
+    const source = withValidations(["  - name: positive", "    entity: item", "    expression: amount > 0"]);
+    const result = locateFailures(idsInput(inputSuite, { source, mismatches: [{ testId: "v-amount" }] }, observes));
+    expect(result.located.map((failure) => failure.locations)).toEqual([["validation:item.positive"]]);
+    expect(result.unlocated).toEqual([]);
+    expect(result.additions).toEqual([]);
+    const bindings = await boundOf(source, inputSuite, observes);
+    expect(bindings.get("v-amount")).toEqual({
+      kind: "bound",
+      testId: "v-amount",
+      location: { kind: "validation", entity: "item", name: "positive" },
+    });
+  });
+
+  it("同じ項目だけを参照する検査が 2 つ以上なら、場所なし（no-element）で追加の場所も作らない（先頭を選ばない）", () => {
+    const inputSuite = suite();
+    const observes = validationObserves;
+    const source = withValidations([
+      "  - name: positive",
+      "    entity: item",
+      "    expression: amount > 0",
+      "  - name: nonzero",
+      "    entity: item",
+      "    expression: amount != 0",
+    ]);
+    const result = locateFailures(idsInput(inputSuite, { source, mismatches: [{ testId: "v-amount" }] }, observes));
+    expect(result.located).toEqual([]);
+    expect(result.additions).toEqual([]);
+    expect(result.unlocated.map((failure) => [failure.testId, failure.reason])).toEqual([["v-amount", "no-element"]]);
+  });
+
+  it("ほかの項目も参照する検査しか無ければ結ばず、追加の場所（名前を持たない）になる", () => {
+    const inputSuite = suite();
+    const observes = validationObserves;
+    const source = withValidations(["  - name: mixed", "    entity: item", "    expression: amount > 0 and title != \"\""]);
+    const result = locateFailures(idsInput(inputSuite, { source, mismatches: [{ testId: "v-amount" }] }, observes));
+    expect(result.located.map((failure) => failure.locations)).toEqual([["validation:item.amount"]]);
+    expect(result.additions).toEqual([{ key: "validation:item.amount", entity: "item", targets: ["amount"] }]);
+  });
+
+  it("対象が entity の試験は旗 ids でも名前一致だけ。同じ参照の集合の別名検査が在っても置換の場所にしない", async () => {
+    const base = fixtureTable();
+    const amountRow = base.rows.find((row) => row.id === "f.item.amount");
+    if (amountRow === undefined) throw new Error("前提が壊れた：項目 amount の行が無い");
+    const table: NameTable = { ...base, rows: [...base.rows, { ...amountRow, id: "f.item.item", name: "item" }] };
+    const source = withValidations([
+      "  - name: positive",
+      "    entity: item",
+      "    expression: item > 0",
+    ]).replace("      amount:\n        type: number\n", "      item:\n        type: number\n      amount:\n        type: number\n");
+    const inputSuite: TestSuite = { tests: [vtest("v-entity", "e.item", "entity"), vtest("v-field", "f.item.item")] };
+    const observes = new Map<string, TestObserves>([
+      ["v-entity", "validation"],
+      ["v-field", "validation"],
+    ]);
+    const result = locateFailures(input({ table, source, suite: inputSuite, ids: { observes, requiredValidations: requiredValidationsOf(table, inputSuite, observes) }, mismatches: [{ testId: "v-entity" }, { testId: "v-field" }] }));
+    expect(result.located.map((failure) => [failure.testId, failure.locations])).toEqual([["v-field", ["validation:item.positive"]]]);
+    expect(result.unlocated.map((failure) => [failure.testId, failure.reason])).toEqual([["v-entity", "no-element"]]);
+    expect(result.additions).toEqual([]);
+    const bindings = bindTestsById(await normalizedFixture(source), table, inputSuite, { ids: true, observes }).bindings;
+    expect(bindings.get("v-field")).toMatchObject({ kind: "bound", location: { kind: "validation", entity: "item", name: "positive" } });
+    expect(bindings.get("v-entity")).toMatchObject({ kind: "unbound", cause: "no-candidate" });
+  });
+
+  it("既定値・選択肢の集合・写像に無い validate の試験には新しい道を当てない（旗 on と off の場所が同じ）", () => {
+    const inputSuite: TestSuite = {
+      tests: [vtest("v-default", "f.item.amount"), vtest("v-options", "f.item.amount"), vtest("v-unmapped", "f.item.amount")],
+    };
+    const observes = new Map<string, TestObserves>([
+      ["v-default", "default-value"],
+      ["v-options", "enum-membership" as unknown as TestObserves],
+    ]);
+    const source = withValidations(["  - name: positive", "    entity: item", "    expression: amount > 0"]);
+    const value = idsInput(inputSuite, { source, mismatches: inputSuite.tests.map((entry) => ({ testId: entry.id })) }, observes);
+    const on = locateFailures(value);
+    const { ids: _ids, ...offInput } = value;
+    const off = locateFailures(offInput);
+    expect(on.unlocated.map((failure) => [failure.testId, failure.reason])).toEqual([
+      ["v-default", "no-element"],
+      ["v-options", "no-element"],
+      ["v-unmapped", "no-element"],
+    ]);
+    expect(on.located).toEqual([]);
+    expect(on.additions).toEqual([]);
+    expect(off.unlocated.map((failure) => [failure.testId, failure.reason])).toEqual(
+      on.unlocated.map((failure) => [failure.testId, failure.reason]),
+    );
   });
 });

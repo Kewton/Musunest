@@ -140,9 +140,9 @@ import {
   correspondenceFromTable,
   extraElementsOf,
   markRows,
-  referenceFieldNamesOf,
   requiredValidationsOf,
   sameNameSet,
+  selectValidationOf,
   validationWorldOf,
   type RequiredValidation,
 } from "./bind-by-id.js";
@@ -789,24 +789,35 @@ export function linkedValidationsByRequirement(
 ): readonly DeclLinkedValidations[] {
   const verificationById = new Map((table?.verification ?? []).map((entry) => [entry.requirementId, entry] as const));
   const world = app === undefined ? undefined : validationWorldOf(app);
-  /** この宣言で一意に結び付いた検査の名前（候補 0・2 つ以上・競合は null。Issue #801） */
+  const testById = new Map(suite.tests.map((test) => [test.id, test] as const));
+  /** この宣言で一意に結び付いた検査の名前（候補 0・2 つ以上・競合は null。Issue #801・#1092） */
   const nameOf = (entry: RequiredValidation): string | null => {
     if (verificationById.get(entry.requirementId)?.kind === "validation-expression") {
       if (entry.conflict || world === undefined) return null;
-      const wanted = new Set(entry.targets);
-      const candidates = world.validations.filter((validation) => {
-        if (validation.entity !== entry.entity) return false;
-        const references = referenceFieldNamesOf(world, validation.entity, validation.expression);
-        return references !== null && sameNameSet(references, wanted);
+      const selected = selectValidationOf({
+        world,
+        entity: entry.entity,
+        targets: entry.targets,
+        requestedName: null,
+        allowReferenceFallback: true,
       });
-      return candidates.length === 1 ? (candidates[0]?.name ?? null) : null;
+      return selected.kind === "linked" ? selected.name : null;
     }
     // 名前で結ぶ契約のままの種類：対象の行の名前と同じ名前の検査が宣言に在れば、それが結び付く名前。
+    // 旗 `v12.ids` の項目の validate の試験は、同じ名前が無ければ式が参照する項目の集合で結ぶ（Issue #1092）。
     // 宣言を渡さない呼び出し（射影の単体）では、対象の名前をそのまま検査の名前として返す
     const name = entry.targets[0];
     if (name === undefined) return null;
     if (world === undefined) return name;
-    return world.validations.some((validation) => validation.entity === entry.entity && validation.name === name) ? name : null;
+    const kind = entry.testIds.map((testId) => testById.get(testId)?.target.kind).find((targetKind) => targetKind !== undefined);
+    const selected = selectValidationOf({
+      world,
+      entity: entry.entity,
+      targets: entry.targets,
+      requestedName: name,
+      allowReferenceFallback: kind === "field",
+    });
+    return selected.kind === "linked" ? selected.name : null;
   };
   const requirementOfTest = new Map(suite.tests.map((test) => [test.id, test.target.requirementId] as const));
   const byRequirement = new Map<string, DeclLinkedValidations["validations"][number][]>();
@@ -2040,6 +2051,7 @@ async function runV11a(
       observes: testSpec.observes,
       ...withLedger,
       ...withReach,
+      ...(flags.ids ? { ids: true } : {}),
     });
     /** いまの評価の文脈（棄却で外した後の組・持ち越しを除いた一覧と所属） */
     const contextNow = (): EvaluationContext => ({
@@ -2053,7 +2065,14 @@ async function runV11a(
       carry = await carryOverStep(() => composeCarryOver(list, table, baseCarry, addedCarry));
       if (carry.allCarried) stopAtCarryOver(allCarriedProblemOf(carry));
       pruned = await carryOverStep(() => pruneForCarryOver(list, table, carry, withoutOverturned()));
-      evaluator = createV11aEvaluator({ table, excludedRowIds: carry.excludedRowIds, observes: testSpec.observes, ...withLedger, ...withReach });
+      evaluator = createV11aEvaluator({
+        table,
+        excludedRowIds: carry.excludedRowIds,
+        observes: testSpec.observes,
+        ...withLedger,
+        ...withReach,
+        ...(flags.ids ? { ids: true } : {}),
+      });
     };
     const addCarry = (requirementId: string, reason: CarryOverReason): void => {
       const listed = addedCarry.get(requirementId) ?? [];

@@ -18,7 +18,9 @@ import {
   referenceFieldNamesOf,
   requiredValidationLocation,
   requiredValidationsOf,
+  selectValidationOf,
   validationExpressionRequirementsOf,
+  validationReferencesExactly,
   validationWorldOf,
   type MarkReference,
 } from "./bind-by-id.js";
@@ -639,5 +641,319 @@ describe("検査の式が参照する項目の集合と、名前によらない�
     expect(requirements.get("R2")?.conflict).toBe(true);
     expect(requirements.get("R1")?.targets).toEqual(["amount", "rate"]);
     expect(normalizedTargetsKey("item", ["rate", "amount"])).toBe(normalizedTargetsKey("item", ["amount", "rate"]));
+  });
+});
+
+// ── 旗 v12.ids：名前が違っても、式がその項目だけを参照する検査に結び付ける（Issue #1092）──────────────
+
+describe("旗 v12.ids：名前が違い式がちょうどその項目だけを参照する検査に結ぶ（Issue #1092）", () => {
+  const table = fixtureTable();
+  const validateSuite = () => suiteOf(validateTest("v-normal", "normal"), validateTest("v-abnormal", "abnormal"));
+  const idsOptions = (suite: TestSuite, overrides: Readonly<Record<string, TestObserves>> = {}) => ({
+    ids: true as const,
+    observes: observesOf(suite, overrides),
+  });
+
+  it("名前が違っても、式がちょうどその項目だけを参照する検査が 1 つなら結び付く。旗の無い走りは名前で結ぶまま", async () => {
+    const suite = validateSuite();
+    const observes = observesOf(suite);
+    const app = await normalizedFixture(withValidations(["positive", "item", "amount > 0"]));
+    const on = bindTestsById(app, table, suite, { ids: true, observes }).bindings;
+    for (const id of ["v-normal", "v-abnormal"]) {
+      expect(on.get(id)).toEqual({
+        kind: "bound",
+        testId: id,
+        location: { kind: "validation", entity: "item", name: "positive" },
+      });
+    }
+    const off = bindTestsById(app, table, suite).bindings;
+    expect([...off]).toEqual([...bindTestsByIdBefore(app, table, suite)]);
+    for (const id of ["v-normal", "v-abnormal"]) {
+      expect(off.get(id)).toEqual({
+        kind: "unbound",
+        testId: id,
+        cause: "no-candidate",
+        detail: "表の ID が指す場所が宣言に無い",
+      });
+    }
+    // 旗が false・観測する性質の写像だけなら、旗の無い走りと同じ
+    expect([...bindTestsById(app, table, suite, { ids: false, observes }).bindings]).toEqual([...off]);
+    expect([...bindTestsById(app, table, suite, idsOptions(suite)).bindings]).toEqual([...on]);
+  });
+
+  it("名前が合う検査があるときは、式がほかの項目だけを参照しても名前を先に採る（変更前と同じ）", async () => {
+    const suite = validateSuite();
+    const observes = observesOf(suite);
+    const app = await normalizedFixture(withValidations(["amount", "item", "title != \"\""], ["positive", "item", "amount > 0"]));
+    const on = bindTestsById(app, table, suite, { ids: true, observes }).bindings;
+    const off = bindTestsById(app, table, suite).bindings;
+    for (const id of ["v-normal", "v-abnormal"]) {
+      expect(on.get(id)).toEqual({
+        kind: "bound",
+        testId: id,
+        location: { kind: "validation", entity: "item", name: "amount" },
+      });
+      expect(on.get(id)).toEqual(off.get(id));
+    }
+    expect([...off]).toEqual([...bindTestsByIdBefore(app, table, suite)]);
+  });
+
+  it("名前が合う検査が無く、ほかの項目も参照する検査しか無ければ結ばない（詳細文も変えない）", async () => {
+    const suite = validateSuite();
+    const observes = observesOf(suite);
+    const app = await normalizedFixture(withValidations(["mixed", "item", "amount > 0 and title != \"\""]));
+    const on = bindTestsById(app, table, suite, { ids: true, observes }).bindings;
+    const off = bindTestsById(app, table, suite).bindings;
+    for (const id of ["v-normal", "v-abnormal"]) {
+      expect(on.get(id)).toEqual({
+        kind: "unbound",
+        testId: id,
+        cause: "no-candidate",
+        detail: "表の ID が指す場所が宣言に無い",
+      });
+      expect(on.get(id)).toEqual(off.get(id));
+    }
+    expect([...off]).toEqual([...bindTestsByIdBefore(app, table, suite)]);
+  });
+
+  it("同じ項目だけを参照する検査が 2 つ以上なら選ばない（ambiguous。先頭を選ばない）", async () => {
+    const suite = validateSuite();
+    const observes = observesOf(suite);
+    const app = await normalizedFixture(withValidations(["positive", "item", "amount > 0"], ["nonzero", "item", "amount != 0"]));
+    const on = bindTestsById(app, table, suite, { ids: true, observes }).bindings;
+    for (const id of ["v-normal", "v-abnormal"]) {
+      expect(on.get(id)).toEqual({
+        kind: "unbound",
+        testId: id,
+        cause: "ambiguous",
+        detail: "式がちょうど対象の項目を参照する検査が複数あり、1 つに決まらない",
+      });
+    }
+    const off = bindTestsById(app, table, suite).bindings;
+    expect([...off]).toEqual([...bindTestsByIdBefore(app, table, suite)]);
+    for (const id of ["v-normal", "v-abnormal"]) expect(off.get(id)).toMatchObject({ kind: "unbound", cause: "no-candidate" });
+  });
+
+  it("別 entity に同じ名前の項目が在っても、entity が違えばその検査に結ばない", async () => {
+    const suite = suiteOf(
+      validateTest("i-title", "normal", "f.item.title", "R2"),
+      validateTest("m-title", "normal", "f.member.title", "R2"),
+    );
+    const observes = observesOf(suite);
+    const app = await normalizedFixture(withValidations(["positive", "item", "title != \"\""]));
+    const on = bindTestsById(app, table, suite, { ids: true, observes }).bindings;
+    expect(on.get("i-title")).toEqual({
+      kind: "bound",
+      testId: "i-title",
+      location: { kind: "validation", entity: "item", name: "positive" },
+    });
+    expect(on.get("m-title")).toEqual({
+      kind: "unbound",
+      testId: "m-title",
+      cause: "no-candidate",
+      detail: "表の ID が指す場所が宣言に無い",
+    });
+    const off = bindTestsById(app, table, suite).bindings;
+    expect([...off]).toEqual([...bindTestsByIdBefore(app, table, suite)]);
+  });
+
+  it("既定値・選択肢の集合・写像に無い validate の試験には新しい道を当てない（結果も詳細文も旗の無い走りと同じ）", async () => {
+    const suite = suiteOf(
+      validateTest("v-ok", "normal"),
+      validateTest("d-default", "normal"),
+      validateTest("e-options", "normal"),
+      validateTest("u-unmapped", "normal"),
+    );
+    const observes = new Map<string, TestObserves>([
+      ["v-ok", "validation"],
+      ["d-default", "default-value"],
+      ["e-options", "enum-membership" as TestObserves],
+    ]);
+    const app = await normalizedFixture(withValidations(["positive", "item", "amount > 0"]));
+    const on = bindTestsById(app, table, suite, { ids: true, observes }).bindings;
+    expect(on.get("v-ok")).toEqual({
+      kind: "bound",
+      testId: "v-ok",
+      location: { kind: "validation", entity: "item", name: "positive" },
+    });
+    const off = bindTestsById(app, table, suite).bindings;
+    for (const id of ["d-default", "e-options", "u-unmapped"]) {
+      expect(on.get(id)).toEqual({
+        kind: "unbound",
+        testId: id,
+        cause: "no-candidate",
+        detail: "表の ID が指す場所が宣言に無い",
+      });
+      expect(on.get(id)).toEqual(off.get(id));
+      expect(off.get(id)).toEqual(bindTestsByIdBefore(app, table, suite).get(id));
+    }
+  });
+
+  it("対象が entity の試験は旗 ids でも名前一致だけ。同じ名前の項目が在っても、項目の行の試験だけが参照の集合で結び付く", async () => {
+    const base = fixtureTable();
+    const amountRow = base.rows.find((row) => row.id === "f.item.amount");
+    if (amountRow === undefined) throw new Error("前提が壊れた：項目 amount の行が無い");
+    const withItemField: NameTable = {
+      ...base,
+      rows: [...base.rows, { ...amountRow, id: "f.item.item", name: "item" }],
+    };
+    const source = withValidations(["positive", "item", "item > 0"]).replace(
+      "      amount:\n        type: number\n",
+      "      item:\n        type: number\n      amount:\n        type: number\n",
+    );
+    expect(source).not.toBe(withValidations(["positive", "item", "item > 0"]));
+    const app = await normalizedFixture(source);
+    const suite = suiteOf(
+      validateTest("ve", "normal", "e.item", "R1", "entity"),
+      validateTest("vf", "normal", "f.item.item", "R1"),
+    );
+    const observes = observesOf(suite);
+    const on = bindTestsById(app, withItemField, suite, { ids: true, observes }).bindings;
+    // 項目 item の試験は、式が項目 item だけを参照する positive に結び付く
+    expect(on.get("vf")).toEqual({
+      kind: "bound",
+      testId: "vf",
+      location: { kind: "validation", entity: "item", name: "positive" },
+    });
+    // entity item の試験は requiredValidationLocation の名前 item のまま。参照の集合へ広げない
+    expect(on.get("ve")).toEqual({
+      kind: "unbound",
+      testId: "ve",
+      cause: "no-candidate",
+      detail: "表の ID が指す場所が宣言に無い",
+    });
+    const off = bindTestsById(app, withItemField, suite).bindings;
+    expect([...off]).toEqual([...bindTestsByIdBefore(app, withItemField, suite)]);
+    for (const id of ["ve", "vf"]) expect(off.get(id)).toMatchObject({ kind: "unbound", cause: "no-candidate" });
+  });
+
+  it("参照の集合: 計算を 2 段辿る・ほかの項目を含む・定数式・部分集合・構文/解決の失敗・循環は同じ述語で決まる", () => {
+    const world = validationWorldOf(expressionApp([]));
+    expect(validationReferencesExactly(world, "item", "double > 0", ["amount"])).toBe(true);
+    expect(validationReferencesExactly(world, "item", "quad > 0", ["amount"])).toBe(true);
+    expect(validationReferencesExactly(world, "item", "amount + rate > 0", ["amount"])).toBe(false);
+    expect(validationReferencesExactly(world, "item", "amount > 0", ["amount", "rate"])).toBe(false);
+    expect(validationReferencesExactly(world, "item", "1 > 0", ["amount"])).toBe(false);
+    expect(validationReferencesExactly(world, "item", "amount >", ["amount"])).toBe(false);
+    expect(validationReferencesExactly(world, "item", "missing > 0", ["amount"])).toBe(false);
+    const cyclic = validationWorldOf(
+      expressionApp([], [
+        { name: "a", expression: "b * 2" },
+        { name: "b", expression: "a * 2" },
+      ]),
+    );
+    expect(validationReferencesExactly(cyclic, "item", "a > 0", ["amount"])).toBe(false);
+    expect(validationReferencesExactly(world, null, "amount > 0", ["amount"])).toBe(false);
+  });
+
+  it("selectValidationOf: 名前一致を先に採り、名前が無ければ参照の集合で 1 つだけ選ぶ。0 は none、2 つ以上は ambiguous", () => {
+    const world = (validations: readonly { readonly name: string; readonly expression: string }[]) =>
+      validationWorldOf(expressionApp(validations));
+    // 計算を挟んだ 1 件だけが候補
+    expect(
+      selectValidationOf({
+        world: world([{ name: "doubleCheck", expression: "double > 0" }]),
+        entity: "item",
+        targets: ["amount"],
+        requestedName: null,
+        allowReferenceFallback: true,
+      }),
+    ).toEqual({ kind: "linked", name: "doubleCheck" });
+    // 定数式は候補に数えない（有効な候補 1 つ）
+    expect(
+      selectValidationOf({
+        world: world([
+          { name: "constant", expression: "1 > 0" },
+          { name: "oneField", expression: "amount > 0" },
+        ]),
+        entity: "item",
+        targets: ["amount"],
+        requestedName: null,
+        allowReferenceFallback: true,
+      }),
+    ).toEqual({ kind: "linked", name: "oneField" });
+    // ほかの項目も参照する検査しか無ければ none
+    expect(
+      selectValidationOf({
+        world: world([{ name: "mixed", expression: "amount + rate > 0" }]),
+        entity: "item",
+        targets: ["amount"],
+        requestedName: null,
+        allowReferenceFallback: true,
+      }),
+    ).toEqual({ kind: "none" });
+    // 2 つ以上は先頭を選ばない
+    expect(
+      selectValidationOf({
+        world: world([
+          { name: "one", expression: "amount > 0" },
+          { name: "two", expression: "double > 0" },
+        ]),
+        entity: "item",
+        targets: ["amount"],
+        requestedName: null,
+        allowReferenceFallback: true,
+      }),
+    ).toEqual({ kind: "ambiguous" });
+    // 名前一致は、式が参照する項目が違っても先に採る
+    expect(
+      selectValidationOf({
+        world: world([
+          { name: "amount", expression: "rate > 0" },
+          { name: "other", expression: "amount > 0" },
+        ]),
+        entity: "item",
+        targets: ["amount"],
+        requestedName: "amount",
+        allowReferenceFallback: true,
+      }),
+    ).toEqual({ kind: "linked", name: "amount" });
+    // 参照の集合への拡張を許さない（旗の無い走り・entity）なら名前一致だけ
+    expect(
+      selectValidationOf({
+        world: world([{ name: "other", expression: "amount > 0" }]),
+        entity: "item",
+        targets: ["amount"],
+        requestedName: "amount",
+        allowReferenceFallback: false,
+      }),
+    ).toEqual({ kind: "none" });
+    expect(
+      selectValidationOf({
+        world: world([{ name: "other", expression: "amount > 0" }]),
+        entity: "item",
+        targets: ["amount"],
+        requestedName: null,
+        allowReferenceFallback: true,
+      }),
+    ).toEqual({ kind: "linked", name: "other" });
+    expect(
+      selectValidationOf({
+        world: world([{ name: "other", expression: "amount > 0" }]),
+        entity: null,
+        targets: ["amount"],
+        requestedName: null,
+        allowReferenceFallback: true,
+      }),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("その他の宣言でも、旗の無い走りの結び付けは直す前の関数の結果と深く等しい", async () => {
+    const suite = validateSuite();
+    const sources = [
+      withValidations(["positive", "item", "amount > 0"]),
+      withValidations(["positive", "item", "amount <= 0"]),
+      withValidations(["amount", "item", "title != \"\""], ["positive", "item", "amount > 0"]),
+      withValidations(["mixed", "item", "amount > 0 and title != \"\""]),
+      withValidations(["positive", "item", "amount > 0"], ["nonzero", "item", "amount != 0"]),
+      withValidations(["constant", "item", "1 > 0"], ["oneField", "item", "amount > 0"]),
+    ];
+    for (const source of sources) {
+      const app = await normalizedFixture(source);
+      expect([...bindTestsById(app, table, suite).bindings]).toEqual([...bindTestsByIdBefore(app, table, suite)]);
+      expect([...bindTestsById(app, table, suite, { ids: false, observes: observesOf(suite) }).bindings]).toEqual([
+        ...bindTestsByIdBefore(app, table, suite),
+      ]);
+    }
   });
 });

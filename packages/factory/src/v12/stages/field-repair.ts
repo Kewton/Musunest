@@ -44,8 +44,7 @@ import { REPAIR_ANSWER_SCHEMA, checkRepairAnswer } from "../../stages/repair.js"
 import { utf8ByteLength } from "../../stages/write.js";
 import { canonicalJson } from "../../v11a/names.js";
 import {
-  referenceFieldNamesOf,
-  sameNameSet,
+  validationReferencesExactly,
   validationWorldOfDocument,
   type ValidationWorld,
 } from "../../v11a/bind-by-id.js";
@@ -269,8 +268,7 @@ function additionProblem(
   if (typeof name === "string" && takenNames.has(name)) return FIELD_REPAIR_PROBLEMS.takenName;
   const expression = item["expression"];
   if (world === undefined || typeof expression !== "string") return FIELD_REPAIR_PROBLEMS.wrongReference;
-  const references = referenceFieldNamesOf(world, addition.entity, expression);
-  if (references === null || !sameNameSet(references, new Set(addition.targets))) {
+  if (!validationReferencesExactly(world, addition.entity, expression, addition.targets)) {
     return FIELD_REPAIR_PROBLEMS.wrongReference;
   }
   return null;
@@ -603,8 +601,7 @@ export function mergeReplacements(
       if (addition.name !== undefined) return item["name"] === addition.name;
       const expression = item["expression"];
       if (mergedWorld === undefined || typeof expression !== "string") return false;
-      const references = referenceFieldNamesOf(mergedWorld, addition.entity, expression);
-      return references !== null && sameNameSet(references, new Set(addition.targets));
+      return validationReferencesExactly(mergedWorld, addition.entity, expression, addition.targets);
     });
     if (!placed) return { ok: false, refusal: MERGE_REFUSALS.added };
     beforeValues = { ...(beforeValues as Record<string, unknown>), validations: beforeList };
