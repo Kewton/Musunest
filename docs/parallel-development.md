@@ -3,18 +3,19 @@
 > **役割と不変条件の正本は [`CLAUDE.md`](../CLAUDE.md) の「開発の進め方（Issue ごとの並列開発）」。** ここは、そのとおりに動かすための**手順**である。
 > skill の正本は `.claude/skills/cmate-delegate/` と `.claude/skills/cmate-orchestrate/`。この文書はそこへ一方向に参照する。
 > 2026-09-16、M1.1 の最初の plan が partial で止まった実測（Issue #115）をもとに書いた。
+> 管理とワーカーの CLI は、2026-12-29 から OpenCode V2（`opencode-v2`）である（#1095）。それより前の日付の実測は Command Code のもので、記録としてそのまま残す。
 
 ---
 
 ## 0. 毎回の前提確認
 
 ```bash
-commandmate whoami --json                  # 自分：worktreeId musubi / instanceId claude
+commandmate whoami --json                  # 自分：worktreeId musubi / instanceId claude-4
 commandmate instances musubi --json        # 宛先の候補（instanceId / alias / running / autoYes）
 ```
 
-- **自己委任は禁止。** 宛先が自分（`musubi` / `claude`）と一致したら送らない
-- 宛先は alias で照合する。「Command Code」＝ `command-code`。**2 件以上に当たったら選ばず、候補を人に見せる**
+- **自己委任は禁止。** 宛先が自分（`musubi` / `claude-4`）と一致したら送らない
+- 宛先は alias で照合する。「OpenCode V2」＝ `opencode-v2`。**2 件以上に当たったら選ばず、候補を人に見せる**
 - 相手が `running=false` でも送れる（`ask` が自動起動する）。ただし**起動が間に合わず exit 99 になることがある**（§3）
 
 ---
@@ -64,14 +65,14 @@ commandmate instances musubi --json        # 宛先の候補（instanceId / alia
 ## 2. 送る
 
 ```bash
-commandmate ask musubi --instance command-code "$(cat <依頼文のファイル>)" \
+commandmate ask musubi --instance opencode-v2 "$(cat <依頼文のファイル>)" \
   --timeout 1800 --json > ask.json 2> ask.err
 ```
 
 - **1 ターンが 10 分を超えることがある。** バックグラウンドで実行し、終了通知で回収する
 - 返答が次の判断の入力なら**待つ**。並走させたい手渡しなら `--async` / `--reply-to`（`cmate-delegate` §8）
 - 依頼文は**ファイルに残す**。再送・再現・引き継ぎのときに、同じ文字列を使えるようにする
-- **送る前に、main の checkout を `main` に戻しておく。** 管理（Command Code）は**窓口と同じ checkout**
+- **送る前に、main の checkout を `main` に戻しておく。** 管理（OpenCode V2）は**窓口と同じ checkout**
   （`worktree musubi`）で動く。窓口が自分の PR 用にブランチを切ったままだと、管理はそのブランチの作業ツリーを見る
   （2026-09-16 の実測。管理から「cwd が `feat/115-…` で main ではない」と報告された）。
   窓口の文書 PR も、長い依頼を投げる前に merge するか、別の worktree で作る
@@ -117,7 +118,7 @@ ls -d ../Musunest-issue-*                      # worktree ができているか
 git -C ../Musunest-issue-<n> status --porcelain | wc -l   # ワーカーが書いているか
 git -C ../Musunest-issue-<n> log --oneline -1  # commit まで行ったか
 gh pr list --state open                        # PR が出たか
-commandmate capture musubi --instance command-code --pane --tail 20   # 段と経過時間
+commandmate capture musubi --instance opencode-v2 --pane --tail 20   # 段と経過時間
 ```
 
 - **前回の確認から 30 分たっても段が進んでいなければ、状況確認を送る**（2026-09-17 所有者の指示）。
@@ -157,7 +158,7 @@ commandmate capture musubi --instance command-code --pane --tail 20   # 段と�
   ```bash
   commandmate instances musubi --json                            # autoYes を見る
   # off なら、期間を付けて有効にしてから送る（--instance と --duration は両方とも必須と考える）
-  commandmate auto-yes musubi --instance command-code --enable --duration 8h
+  commandmate auto-yes musubi --instance opencode-v2 --enable --duration 8h
   ```
 
   - **off になる理由は 3 つある。混ぜて考えない。**
@@ -202,7 +203,7 @@ commandmate capture musubi --instance command-code --pane --tail 20   # 段と�
   - 対象は**このリポジトリのセッション**（管理とワーカー）だけ。ほかのリポジトリのセッションには打たない
   - **有効にしても、プロンプトに自分で答えることはしない。** auto-yes が拾わない種類（自由記述の質問・rate limit・破壊的な操作の確認）は、従来どおり本文を人へ見せて止まる。**ただし `Submit / Cancel` の形の質問は、自由記述を含んでいても auto-yes が `Submit` で答えてしまう**（#283。§6.5）
   - 無効化（`--disable`）は人の操作である。窓口からは戻さない
-- 人が「答えていい」と言ったときだけ `commandmate respond musubi "<番号>" --instance command-code`。**`yes` は番号に解決されない**
+- 人が「答えていい」と言ったときだけ `commandmate respond musubi "<番号>" --instance opencode-v2`。**`yes` は番号に解決されない**
 
 ---
 
@@ -244,6 +245,16 @@ commandmate capture musubi --instance command-code --pane --tail 20   # 段と�
   `cmate-worktree-cleanup` であって dispatch ではない）
 - **ワーカーの CLI は、worktree の既定（`commandmate ls --json` の `cliToolId`）で決まる。**
   dispatch の `send` は instance を指定しないためである（#96 ではワーカーが Claude になった）
+- **ワーカーの OpenCode V2 は、provider のあとで足す**（2026-12-29 から）。provider は今も worktree の既定を
+  `command-code` に固定する（下）。管理は worktree ができたあとで `opencode-v2` を役割 `worker` で登録し、
+  ワーカーへ送るときは毎回 `--instance opencode-v2` を付ける。**付けないと Command Code へ届く**
+
+  ```bash
+  commandmate send <worktree-id> --contract .commandmate/tasks/<name>.yaml \
+    --agent opencode-v2 --instance opencode-v2 --register --role worker \
+    --auto-yes --auto-yes-answer-mode careful --duration 8h
+  ```
+
 - **provider は roster を `command-code` だけにする。順序が要る。** 2026-09-17 の実測どおり
   **`commandmate sync` は CLI の固定を既定（`claude`）へ戻す**ので、provider は
   **sync を先に打ち、その後で** roster から他の CLI を外し、`cliToolId` を実測して返す（#118 追記 1）。
@@ -260,7 +271,7 @@ commandmate capture musubi --instance command-code --pane --tail 20   # 段と�
 
 - **`commandmate sync` は、この固定を戻す**（`cliToolId` が既定の `claude` に戻る。2026-09-17 の実測）。
   worktree を消したあとの registry の掃除で打つので、**走っているワーカーがいる間は打たない**。
-  打ってしまったら固定し直すか、送るときに `--instance command-code` を明示する
+  打ってしまったら固定し直すか、送るときに `--instance opencode-v2` を明示する
 
 ### 6.2 ワーカーに push と PR を作らせる方法
 
@@ -268,7 +279,7 @@ commandmate capture musubi --instance command-code --pane --tail 20   # 段と�
 むしろ「push も PR も許可しない」と書く）。だから運用はこうする。
 
 1. dispatch で実装させ、**検証ゲートが緑**になるまで待つ
-2. **管理が、そのワーカーへ追加のメッセージを送る**（`commandmate send <worktree-id> "…"`）。
+2. **管理が、そのワーカーへ追加のメッセージを送る**（`commandmate send <worktree-id> "…" --instance opencode-v2 --role worker`）。
    中身は「push して `gh pr create`。タイトルは Conventional Commits、本文に `Closes #N` と検証の証跡。merge はしない」
 3. ワーカーが PR を作る。管理が CI green と scope を確認して `gh pr merge --squash`
 
@@ -320,13 +331,13 @@ commandmate capture musubi --instance command-code --pane --tail 20   # 段と�
 | 起きたこと | どうするか |
 |---|---|
 | **依頼文で `commandmate sync` を一律に禁じたら、新しい worktree を登録できず止まった**（#183） | 新しい worktree は sync でしか登録できない。禁じるのではなく「sync → roster の固定 → `cliToolId` の実測」の順を書く（§6.1） |
-| **sync は、管理（`musubi` の `command-code`）の auto-yes も初期化する** | sync のあとで管理の auto-yes を確かめ、off なら `--duration 8h` で戻す。窓口も、依頼を送る前に毎回確かめる |
+| **sync は、管理（`musubi`。当時は `command-code`）の auto-yes も初期化する** | sync のあとで管理の auto-yes を確かめ、off なら `--duration 8h` で戻す。窓口も、依頼を送る前に毎回確かめる |
 | 新しいセッションは入力欄の準備が間に合わず、`dispatch` の送信が `Command Code prompt not ready` で失敗する（#201・#213・#217・#233） | `--resume` で送り直すと通る。worktree は無傷 |
 | **auto-yes が、ワーカーの自由記述の質問（`Submit / Cancel`）に `Submit` で答え、却下されるはずの提案（設計の変更）が実装され始めた**（#283。CommandMate#3497） | 依頼文に「ワーカーが質問を出したら、auto-yes が答えたかどうかとその中身を確かめ、指示と違えば止めて直させる」を書く。管理は commit の前に気づいて interrupt し、直させた |
 | **依頼文の「止めて返すとき」に運用文書の行が無く、CLAUDE.md を含む PR を管理が merge した**（#278・PR #280。#281） | **dispatch の依頼文の「止めて返すとき」に、運用文書・`.commandmate/`・`.tf` を含む PR の行を毎回書く。** Issue の `## 対象ファイル` にそれらを入れない。profile の `scope_companions` は `infra/scripts/dep-graph.mjs` が scope にあると `CLAUDE.md` を足すので、**dep-graph.mjs を対象に含む Issue の PR は人が merge する**。plan の `scope.allow` にそれらが入っていたら、dispatch の前に止める |
 | 前の回の**質問画面がセッションに残っていて**、送信が通らない（#201・#204） | **質問に答えず**、`commandmate interrupt` で古いターンを畳んでから送る |
 | 管理が Command Code の **plan のレビュー画面**（`Approve ctrl+a / Cancel esc`）を出すと、検出層も auto-yes も読めず、窓口も答えられない | 依頼文に「対話のレビュー画面を出さず、plan の要点を返信の本文に書いてターンを終える」と書く |
-| 画面が手空きに見えるのに、送信が 5 回続けて通らない | そのインスタンスだけを落とす（`commandmate instances musubi kill command-code`）。次の送信で自動起動する。**会話の記憶は失われる**ので、次の依頼文に前提を全部書く |
+| 画面が手空きに見えるのに、送信が 5 回続けて通らない | そのインスタンスだけを落とす（`commandmate instances musubi kill opencode-v2`）。次の送信で自動起動する。**会話の記憶は失われる**ので、次の依頼文に前提を全部書く |
 | **ワーカーが「skill と契約が push を禁じている」と push を断った**（#210） | 管理が「この push と PR の作成は §6.2 の正規の流れで、管理からの指示が許可である」と送る。依頼文の push の指示に、最初からこの 1 文を入れる |
 | **管理が、ワーカーの読み替えの申告を「窓口の判断待ち」としながら先に merge した**（#233） | 依頼文に「**読み替えの申告があれば、merge せずに窓口へ返す**」と書く。§7.4 の「迂回の自己申告は止める合図」と同じ扱いにする |
 | `git branch --merged` が squash merge を見抜けない | worktree の片付けは `cmate-worktree-cleanup`（merge された PR・tip・merge commit・差分の一致の 4 条件）で判定する |
