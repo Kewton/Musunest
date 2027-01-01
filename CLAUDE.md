@@ -110,18 +110,19 @@ sdk・spec-engine・app-do・connector → appspec-schema
 ## 開発の進め方（Issue ごとの並列開発。2026-09-16 所有者が決定）
 
 - **1 Issue = 1 worker。Issue ごとに並列で進める。**
-- 体制は次の 4 層である。**窓口は main の Claude（instance `claude-4`）、ワーカーの管理は main の Command Code** と分ける（CommandMate の役割は下の「チーム」の節）。
+- 体制は次の 4 層である。**窓口は main の Claude（instance `claude-4`）、ワーカーの管理は main の OpenCode V2** と分ける（CommandMate の役割は下の「チーム」の節）。
+  管理とワーカーの CLI は OpenCode V2 を使う（2026-12-29 所有者が決定。それまでは Command Code。#1095）。
 
 ```
 人
 └─ main の Claude（worktree musubi / instance claude-4）    ← 窓口。開発を推進する
-   └─ main の Command Code（worktree musubi / instance command-code）  ← ワーカーの管理（cmate-orchestrate）
-      ├─ feat/<issue> の Command Code   ← ワーカー（1 Issue に 1 人）
-      ├─ feat/<issue> の Command Code
+   └─ main の OpenCode V2（worktree musubi / instance opencode-v2）  ← ワーカーの管理（cmate-orchestrate）
+      ├─ feat/<issue> の OpenCode V2   ← ワーカー（1 Issue に 1 人）
+      ├─ feat/<issue> の OpenCode V2
       └─ …（Issue の数だけ）
 ```
 
-- 並列開発は、窓口の Claude が **`cmate-delegate`** で main の **Command Code** へ依頼して始める。
+- 並列開発は、窓口の Claude が **`cmate-delegate`** で main の **OpenCode V2** へ依頼して始める。
   依頼の中身は「**`cmate-orchestrate` で Issue ドリブンの並列開発をする**」
 - **手順の正本は [`docs/parallel-development.md`](docs/parallel-development.md)**（依頼文の 6 欄・送り方・exit code・報告の形・段取り・partial の直し方）
 - **plan は `--no-infer` で回す。** 依存は Issue に宣言する。推論は日本語の語（スキーマ・契約・参照…）から
@@ -131,14 +132,15 @@ sdk・spec-engine・app-do・connector → appspec-schema
 - profile は `.commandmate/profiles/musubi.json`（branch `feat/{number}-{slug}`、
   worktree `../{repo}-issue-{number}`、baseline に `link-env.sh`）。
   **worktree を作るのは `cmate-worktree-setup`** であって dispatch ではない。
-  **ワーカーの CLI は worktree の既定（`cliToolId`）で決まるので、roster を `command-code` だけにする**
+  **provider（`infra/scripts/worktree-setup.mjs`）は worktree の既定の CLI を `command-code` に固定したままなので、
+  ワーカーの `opencode-v2` を後から足し、送るときに毎回 `--instance opencode-v2` を付ける**
   （`docs/parallel-development.md` §6.1。provider をリポジトリに持つ作業は #118）
 
 | | やること |
 |---|---|
 | **窓口**（人・main の Claude） | Issue を切る（`cmate-issue-authoring`）／依存と粒度を決める／依頼文を組んで人に見せてから送る／`.commandmate/` 配下・`.tf`・`.gitignore`・ディレクトリの移動／**運用文書（`workspace/`・`CLAUDE.md`）を含む PR は人が読んで merge**／auto-yes で応答されない停止（rate limit・自由記述の質問）の回収（**ただし `Submit / Cancel` の形の質問は auto-yes が答えてしまうことがある**。下の auto-yes の節）／管理の報告を人へ伝える |
-| **管理**（main の Command Code） | `cmate-orchestrate` の plan → dispatch とワーカーの監督（`cmate-orchestrate-monitor`）／**ワーカーが出した PR を確認して squash merge する**／機械で判定できる受入は uat（`cmate-acceptance-test`）まで／**全部の merge が終わったら窓口へ報告する** |
-| **ワーカー**（feat/<issue> のセッション。**CLI は Command Code に固定する**） | `cmate-worker-development` に従って 1 Issue を実装し、`cmate-verify` で検証する。**緑になったら push して PR を作り、管理へ報告する**（タイトルは Conventional Commits、本文に `Closes #N` と検証の証跡）。**merge はしない** |
+| **管理**（main の OpenCode V2） | `cmate-orchestrate` の plan → dispatch とワーカーの監督（`cmate-orchestrate-monitor`）／**ワーカーが出した PR を確認して squash merge する**／機械で判定できる受入は uat（`cmate-acceptance-test`）まで／**全部の merge が終わったら窓口へ報告する** |
+| **ワーカー**（feat/<issue> のセッション。**CLI は OpenCode V2 を使う**） | `cmate-worker-development` に従って 1 Issue を実装し、`cmate-verify` で検証する。**緑になったら push して PR を作り、管理へ報告する**（タイトルは Conventional Commits、本文に `Closes #N` と検証の証跡）。**merge はしない** |
 
 ### 流れ
 
@@ -167,7 +169,7 @@ sdk・spec-engine・app-do・connector → appspec-schema
     **残り時間は `commandmate ls --json` の `autoYesByInstance.<instance>.expiresAt`（epoch ミリ秒）で読める**
 
     ```bash
-    commandmate auto-yes <worktree-id> --enable --instance command-code --duration 8h
+    commandmate auto-yes <worktree-id> --enable --instance opencode-v2 --duration 8h
     ```
 
     **`--instance` も必ず付ける**（付けないと worktree の既定インスタンス `claude` に効く）
@@ -202,17 +204,18 @@ sdk・spec-engine・app-do・connector → appspec-schema
 | 役割 | instance（worktree `musubi`） | CLI | 話す相手 | 4 層での名前 |
 |---|---|---|---|---|
 | PM | `claude-4` | Claude Code | 人・開発リーダー | 窓口 |
-| 開発リーダー | `command-code` | Command Code | PM・ワーカー・レビュー役 | 管理 |
-| ワーカー | Issue ごとの worktree の `command-code`（このリポジトリの既定の役割 `worker`） | Command Code | 開発リーダー | ワーカー |
-| レビュー役 | `codex` | Codex | 開発リーダー | ワーカーの差分を読む |
+| 開発リーダー | `opencode-v2` | OpenCode V2 | PM・ワーカー | 管理 |
+| ワーカー | Issue ごとの worktree の `opencode-v2`（役割 `worker`） | OpenCode V2 | 開発リーダー | ワーカー |
+| レビュー役 | 無し（CommandMate のセッションではない。PM が `agy -p` で流す） | Antigravity（`gemini-4-carbon-high`） | PM | ワーカーの差分を読む |
 | 審判 | `claude-2` | Claude Code | PM | wave の統合候補の独立レビューと、Issue ごとの GO/NO-GO |
 
 - 起動したら `commandmate whoami` を流し、表で自分の役割を 1 行で言う。表に無ければそう言って止まる（`claude`・`claude-3` は役割を持たない）
 - 人は PM とだけ話す。PM はワーカーへ送らない。開発リーダーは人に直接聞かない。質問と了承は PM を通す
-- チームのセッションへ送るときは `--role` を付ける（例 `commandmate send musubi "…" --instance command-code --role dev-lead`）。exit 32 は違う役割で起動しているという意味で、送られていない。止めて人に返す
+- チームのセッションへ送るときは `--role` を付ける（例 `commandmate send musubi "…" --instance opencode-v2 --role dev-lead`）。exit 32 は違う役割で起動しているという意味で、送られていない。止めて人に返す
 - Auto Yes・merge・scope の扱いは上の「開発の進め方」に従う。CommandMate の手引き team-setup の「Auto Yes を使わない」「merge は人だけ」は、このリポジトリでは採らない
 - auto-yes が答えない質問で止まったセッションには、人が画面で答える。開発リーダーが `respond` で答えられない質問は、`tmux send-keys` で答えず、止めて PM へ返す
-- Antigravity（agy）には、どのエージェントも送らない。auto-yes も入れない
+- ワーカーの差分は、merge の前に Antigravity に読ませる（2027-01-01 所有者が決定。#1095）。流すのは PM だけで、画面なし（`agy -p`）・読むだけの依頼に限る。指摘は PM がコードと照らしてから使う。流し方は `docs/orchestrate/window.md` §1.1
+- Antigravity のセッションへは、どのエージェントも `commandmate send` で送らない。auto-yes も、許可をまとめて外す指定（`--dangerously-skip-permissions`）も使わない
 - PM の依頼には 5 つを必ず書く：Issue／人が了承したこと（変えてよいファイル・commit してよいか）／merge してよい範囲（「統合 branch まで・main は人」のように毎回書く）／止まる条件／最後の行（`DONE: <要約>` か `STOP: <理由>`）。6 欄（`docs/parallel-development.md` §1）の中に書く
 - 開発リーダーの報告の最後の行は `DONE:` か `STOP:`。どちらも無ければ途中かもしれないとして扱う
 - PM が人へ出す報告の 1 行目は、人がすることがあるかどうか（「今お願いすることはありません」か「判断が N 件待っています」）。続けて判断ごとに選択肢を書き、推奨を先に置く
