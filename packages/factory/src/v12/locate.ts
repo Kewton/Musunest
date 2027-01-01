@@ -24,10 +24,9 @@ import type { CorrespondenceMiss, DeclarationLocation, StructuralCheckOutcome } 
 import type { RoutedFailure } from "../stages/run-tests.js";
 import {
   VALIDATION_OBSERVES,
-  referenceFieldNamesOf,
   requiredValidationLocation,
   rowLocation,
-  sameNameSet,
+  selectValidationOf,
   validationWorldOfDocument,
   type RequiredValidation,
   type ValidationWorld,
@@ -416,7 +415,7 @@ export function locateFailures(input: LocateInput): FailureLocations {
   const world: ValidationWorld | undefined = document === null ? undefined : validationWorldOfDocument(document);
   const verificationById = new Map(input.table.verification.map((entry) => [entry.requirementId, entry] as const));
   const canAddValidations = document !== null && insertableValidationsSection(input.source, document);
-  const additionOf = additionCandidates(input, document, spans);
+  const additionOf = additionCandidates(input, document, spans, world);
   const additions: ValidationAddition[] = [];
   const pushAddition = (addition: ValidationAddition): void => {
     if (!additions.some((entry) => entry.key === addition.key)) additions.push(addition);
@@ -431,16 +430,17 @@ export function locateFailures(input: LocateInput): FailureLocations {
     if (entry === undefined || entry.entity === null || world === undefined) return { ok: false, reason: "no-element" };
     // 競合（同じ entity で同じ対象の集合を持つ要件が複数）は、宣言の候補の数に依らず未解決（場所なし）
     if (entry.conflict) return { ok: false, reason: "no-element" };
-    const wanted = new Set(entry.targets);
-    const candidates = world.validations.filter((validation) => {
-      if (validation.entity !== entry.entity) return false;
-      const references = referenceFieldNamesOf(world, validation.entity, validation.expression);
-      return references !== null && sameNameSet(references, wanted);
+    const selected = selectValidationOf({
+      world,
+      entity: entry.entity,
+      targets: entry.targets,
+      requestedName: null,
+      allowReferenceFallback: true,
     });
-    if (candidates.length === 1) {
-      return resolveLocation(spans, { kind: "validation", entity: entry.entity, name: candidates[0]!.name });
+    if (selected.kind === "linked") {
+      return resolveLocation(spans, { kind: "validation", entity: entry.entity, name: selected.name });
     }
-    if (candidates.length > 1) return { ok: false, reason: "no-element" };
+    if (selected.kind === "ambiguous") return { ok: false, reason: "no-element" };
     // 候補 0（同じ参照の集合の検査が宣言に無い）：骨組みに競合なし・その entity が在る・挿し込める節があるときだけ追加の場所
     if (!world.entities.some((entity) => entity.name === entry.entity) || !canAddValidations) {
       return { ok: false, reason: "no-element" };
@@ -459,9 +459,26 @@ export function locateFailures(input: LocateInput): FailureLocations {
         return expressionResolution(test, testId);
       }
       // 旗 ids：ほかの種類の validate の試験は、要求する検査の場所を結び付けと同じ関数で決める（entity の行は、その entity の
-      // 名前の検査）。在れば置換の場所、無ければ追加の候補（条件を満たすものだけ）、どちらでもなければ場所なし（推測しない）
+      // 名前の検査、項目の行は名前が無ければ式がその項目だけを参照する検査。Issue #1092）。在れば置換の場所、無ければ追加の
+      // 候補（条件を満たすものだけ）、どちらでもなければ場所なし（推測しない）
       const required = requiredValidationLocation(input.table, test);
       if (required === undefined) return { ok: false, reason: "no-element" };
+      const observed = input.ids.observes.get(testId);
+      if (world !== undefined && base.kind === "field" && observed !== undefined && VALIDATION_OBSERVES.has(observed)) {
+        const selected = selectValidationOf({
+          world,
+          entity: required.entity,
+          targets: [required.name],
+          requestedName: required.name,
+          allowReferenceFallback: true,
+        });
+        if (selected.kind === "ambiguous") return { ok: false, reason: "no-element" };
+        if (selected.kind === "linked") {
+          const linked = resolveLocation(spans, { kind: "validation", entity: required.entity, name: selected.name });
+          if (linked.ok) return linked;
+          return { ok: false, reason: "no-element" };
+        }
+      }
       const replace = resolveLocation(spans, required);
       if (replace.ok) return replace;
       const addition = additionOf.get(test.id);
@@ -511,6 +528,7 @@ function additionCandidates(
   input: LocateInput,
   document: Record<string, unknown> | null,
   spans: readonly DeclarationSpan[],
+  world: ValidationWorld | undefined,
 ): ReadonlyMap<string, ValidationAddition> {
   const candidates = new Map<string, ValidationAddition>();
   const ids = input.ids;
@@ -541,13 +559,24 @@ function additionCandidates(
         candidate.testIds.includes(testId),
     );
     if (entry === undefined || entry.conflict) continue;
+    if (world !== undefined) {
+      const selected = selectValidationOf({
+        world,
+        entity: required.entity,
+        targets: [required.name],
+        requestedName: required.name,
+        allowReferenceFallback: test.target.kind === "field",
+      });
+      if (selected.kind !== "none") continue;
+    }
     if (spanOf(spans, required) !== undefined) continue;
     if (validationNames.has(required.name) || !entityNames.has(required.entity)) continue;
     candidates.set(testId, {
       key: spanKey("validation", required.entity, required.name),
       entity: required.entity,
       targets: [required.name],
-      name: required.name,
+      // 項目の試験の追加の場所は名前を求めず、式が参照する項目の集合で照らす（Issue #1092）。entity の試験は名前で結ぶまま
+      ...(test.target.kind === "entity" ? { name: required.name } : {}),
     });
   }
   // (v) 同じ名前で（entity）の違う候補は全部外す

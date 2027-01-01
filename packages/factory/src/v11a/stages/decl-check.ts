@@ -12,8 +12,10 @@
 // 所属の行の印か参照先を引き当てられない要件（印が無い・参照先の経路が null・所属の行が無い）は、**呼ぶ前に
 // 対象から外し**、戻り値で「文脈なし」（`unmarked`）として返す。受理しない。持ち越すのは A5 である。
 //
-// 完全性と引用の実在は T1'' と同じ（`checkJudgmentsShape`）。結果は宣言の SHA-256（原文の SHA-256。
-// run.ts と同じ）に結ぶ。版ごとの掛け直しと回数（`declChecks`）は A5 が担う。
+// 完全性と引用の実在は T1'' と同じ（`checkJudgmentsShape`）。ただし旗 `v12.ids` の走り（`linkedValidations` を渡したとき）の
+// 2 回目で、誤りが引用の誤りと判定の欠落だけのときは、T1'' と同じ `composeSecondJudgments` で要件ごとにまとめる（引用だけが
+// 誤りの拒否は引用の無い拒否。受理には倒さない。Issue #1094）。旗 off は今までの `checkJudgmentsShape` のまま。
+// 結果は宣言の SHA-256（原文の SHA-256。run.ts と同じ）に結ぶ。版ごとの掛け直しと回数（`declChecks`）は A5 が担う。
 import type { ConfirmedPlan, NormalizedAppSpec } from "@musunest/appspec-schema";
 import { sha256Hex } from "@musunest/spec-engine";
 import type { CallGateway } from "../../call.js";
@@ -30,7 +32,7 @@ import {
 import { extraElementsOf, markRows, type DeclarationMark } from "../bind-by-id.js";
 import type { DeclCheckResult, DeclJudgment } from "../carry-over.js";
 import type { NameTable } from "../names.js";
-import { checkJudgmentsShape, judgmentsSchema, quoteSources } from "./semantic-check.js";
+import { checkJudgmentsShape, checkJudgmentsShapeSourced, composeSecondJudgments, judgmentsSchema, quoteSources } from "./semantic-check.js";
 
 /** B3' の JSON Schema の名前 */
 export const DECL_CHECK_SCHEMA_NAME = "decl-check";
@@ -267,9 +269,27 @@ export async function runDeclCheck(input: DeclCheckInput): Promise<StageOutcome<
     maxOutputTokens: input.gateway.maxOutputTokens("decl-check"),
   });
   const sources = quoteSources(input.plan, input.list);
+  let attempt = 0;
+  let firstOutput: unknown;
   const answer = await callStructuredChecked(input.gateway, {
     request,
-    check: (output) => checkJudgmentsShape(output, targets, DECL_REJECTION_KINDS, sources),
+    check: (output) => {
+      if (!ids) return checkJudgmentsShape(output, targets, DECL_REJECTION_KINDS, sources);
+      attempt += 1;
+      if (attempt === 1) firstOutput = output;
+      const checked = checkJudgmentsShapeSourced(output, targets, DECL_REJECTION_KINDS, sources);
+      if (checked.ok) return checked;
+      if (
+        attempt > 1 &&
+        checked.classifications.every(
+          (classification) => classification === "missing-judgment" || classification === "bad-quote",
+        )
+      ) {
+        const composed = composeSecondJudgments(firstOutput, output, targets, DECL_REJECTION_KINDS, sources);
+        if (composed.composed.length === targets.length) return { ok: true, value: composed.composed };
+      }
+      return { ok: false, problems: checked.problems };
+    },
   });
   if (!answer.ok) return answer;
   return { ok: true, value: assemble(answer.value) };

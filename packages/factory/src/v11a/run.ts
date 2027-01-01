@@ -60,7 +60,7 @@
 // B3' の文脈なし・点検が尽きるか停滞したあとに残った拒否と、B6 の網羅の落ちは、版の輪の途中で足していく
 // ので `composeCarryOver` で重ねる（`deriveCarryOver` は 4 つの出どころを 1 回で受け、B3' の判定を
 // 「T1・T1'' のあとに残った全要件」に求める形なので、B6 で除いたあとの版の B3' の結果と組めない）。除く行の
-// 規則（その要件だけが所属させる行）とぶら下がりの検査は A1 と同じ関数（`ownersByRowId`・
+// 規則（その要件だけが所属させる行から参照の閉じを取る）とぶら下がりの検査は A1 と同じ関数（`excludedRowIdsOf`・
 // `danglingRowReferences`・`pruneForCarryOver`）で掛ける。
 import type { ConfirmedPlan, NormalizedAppSpec } from "@musunest/appspec-schema";
 import { sha256Hex, type Diagnostic } from "@musunest/spec-engine";
@@ -140,9 +140,9 @@ import {
   correspondenceFromTable,
   extraElementsOf,
   markRows,
-  referenceFieldNamesOf,
   requiredValidationsOf,
   sameNameSet,
+  selectValidationOf,
   validationWorldOf,
   type RequiredValidation,
 } from "./bind-by-id.js";
@@ -168,6 +168,7 @@ import {
 import {
   danglingRowReferences,
   deriveCarryOver,
+  excludedRowIdsOf,
   deriveUnwritableClaims,
   deriveUnwritableForWriter,
   pruneForCarryOver,
@@ -181,7 +182,7 @@ import {
 import { identityMappings, toV1 } from "./convert.js";
 import { lostCoverage } from "./coverage.js";
 import { createV11aEvaluator, type V11aEvaluator } from "./evaluate.js";
-import { nameTableSha256, ownersByRowId, type NameTable, type NameTableRow } from "./names.js";
+import { nameTableSha256, type NameTable, type NameTableRow } from "./names.js";
 import { runDeclCheck, type DeclCheckOutput, type DeclLinkedValidations } from "./stages/decl-check.js";
 import {
   JUDGE_ADVICE_THRESHOLDS,
@@ -704,17 +705,12 @@ export function composeCarryOver(
   table: NameTable,
   base: CarryOver,
   added: ReadonlyMap<string, readonly CarryOverReason[]>,
+  suite?: TestSuite,
 ): CarryOver {
   const reasons = new Map<string, CarryOverReason[]>(base.entries.map((entry) => [entry.requirementId, [...entry.reasons]]));
   for (const [requirementId, more] of added) reasons.set(requirementId, [...(reasons.get(requirementId) ?? []), ...more]);
   const carried = new Set(reasons.keys());
-  const owners = ownersByRowId(table);
-  const excludedRowIds = table.rows
-    .filter((row) => {
-      const rowOwners = owners.get(row.id) ?? [];
-      return rowOwners.length > 0 && rowOwners.every((owner) => carried.has(owner));
-    })
-    .map((row) => row.id);
+  const excludedRowIds = excludedRowIdsOf(table, carried, suite);
   if (danglingRowReferences(table, new Set(excludedRowIds)).length > 0) {
     throw new Error("持ち越し：残る行の参照（所属 entity・見出しの元・参照先）が除いた行を指している");
   }
@@ -789,24 +785,35 @@ export function linkedValidationsByRequirement(
 ): readonly DeclLinkedValidations[] {
   const verificationById = new Map((table?.verification ?? []).map((entry) => [entry.requirementId, entry] as const));
   const world = app === undefined ? undefined : validationWorldOf(app);
-  /** この宣言で一意に結び付いた検査の名前（候補 0・2 つ以上・競合は null。Issue #801） */
+  const testById = new Map(suite.tests.map((test) => [test.id, test] as const));
+  /** この宣言で一意に結び付いた検査の名前（候補 0・2 つ以上・競合は null。Issue #801・#1092） */
   const nameOf = (entry: RequiredValidation): string | null => {
     if (verificationById.get(entry.requirementId)?.kind === "validation-expression") {
       if (entry.conflict || world === undefined) return null;
-      const wanted = new Set(entry.targets);
-      const candidates = world.validations.filter((validation) => {
-        if (validation.entity !== entry.entity) return false;
-        const references = referenceFieldNamesOf(world, validation.entity, validation.expression);
-        return references !== null && sameNameSet(references, wanted);
+      const selected = selectValidationOf({
+        world,
+        entity: entry.entity,
+        targets: entry.targets,
+        requestedName: null,
+        allowReferenceFallback: true,
       });
-      return candidates.length === 1 ? (candidates[0]?.name ?? null) : null;
+      return selected.kind === "linked" ? selected.name : null;
     }
     // 名前で結ぶ契約のままの種類：対象の行の名前と同じ名前の検査が宣言に在れば、それが結び付く名前。
+    // 旗 `v12.ids` の項目の validate の試験は、同じ名前が無ければ式が参照する項目の集合で結ぶ（Issue #1092）。
     // 宣言を渡さない呼び出し（射影の単体）では、対象の名前をそのまま検査の名前として返す
     const name = entry.targets[0];
     if (name === undefined) return null;
     if (world === undefined) return name;
-    return world.validations.some((validation) => validation.entity === entry.entity && validation.name === name) ? name : null;
+    const kind = entry.testIds.map((testId) => testById.get(testId)?.target.kind).find((targetKind) => targetKind !== undefined);
+    const selected = selectValidationOf({
+      world,
+      entity: entry.entity,
+      targets: entry.targets,
+      requestedName: name,
+      allowReferenceFallback: kind === "field",
+    });
+    return selected.kind === "linked" ? selected.name : null;
   };
   const requirementOfTest = new Map(suite.tests.map((test) => [test.id, test.target.requirementId] as const));
   const byRequirement = new Map<string, DeclLinkedValidations["validations"][number][]>();
@@ -1981,6 +1988,9 @@ async function runV11a(
     if (crosses("t2-b1")) boundaries.push(boundaryOf("t2-b1", testSpec));
     if (stageControl?.range.end === "test-spec") return stageOutcome(null);
 
+    // 固定した試験が使う行も残す（持ち越す要件・理由は変わらない。baseCarry と境界の記録は変えない）
+    carry = await carryOverStep(() => composeCarryOver(list, table, baseCarry, new Map(), testSpec.suite));
+
     // ── B1 書く（表の全行・固定した試験）──────────────────────────────────
     // 旗 on で T1'' が受理した要件でない文（`nonRequirements`）は、B1 に渡す要件の一覧から除く（T2・B3'・B6・⑦ と同じく
     // 残る一覧の外。所属 0 行なので表の行は変わらない。Issue #550）。off の一覧は今のまま
@@ -2040,6 +2050,7 @@ async function runV11a(
       observes: testSpec.observes,
       ...withLedger,
       ...withReach,
+      ...(flags.ids ? { ids: true } : {}),
     });
     /** いまの評価の文脈（棄却で外した後の組・持ち越しを除いた一覧と所属） */
     const contextNow = (): EvaluationContext => ({
@@ -2050,10 +2061,17 @@ async function runV11a(
     });
     /** 持ち越しか棄却が変わったら、除く範囲・文脈・評価口を作り直す。全件持ち越しなら止める（D15） */
     const refreshCarry = async (): Promise<void> => {
-      carry = await carryOverStep(() => composeCarryOver(list, table, baseCarry, addedCarry));
+      carry = await carryOverStep(() => composeCarryOver(list, table, baseCarry, addedCarry, withoutOverturned()));
       if (carry.allCarried) stopAtCarryOver(allCarriedProblemOf(carry));
       pruned = await carryOverStep(() => pruneForCarryOver(list, table, carry, withoutOverturned()));
-      evaluator = createV11aEvaluator({ table, excludedRowIds: carry.excludedRowIds, observes: testSpec.observes, ...withLedger, ...withReach });
+      evaluator = createV11aEvaluator({
+        table,
+        excludedRowIds: carry.excludedRowIds,
+        observes: testSpec.observes,
+        ...withLedger,
+        ...withReach,
+        ...(flags.ids ? { ids: true } : {}),
+      });
     };
     const addCarry = (requirementId: string, reason: CarryOverReason): void => {
       const listed = addedCarry.get(requirementId) ?? [];

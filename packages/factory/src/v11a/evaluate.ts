@@ -125,6 +125,11 @@ export interface V11aEvaluatorInput {
    * Issue #804）
    */
   readonly reach?: ReachRules;
+  /**
+   * 旗 `v12.ids` の走り。B4 の結び付けで、検査を観測する項目の validate の試験を、名前が合わないときだけ
+   * 式が参照する項目の集合で結ぶ（Issue #1092）。省けば今の（名前で結ぶ）結び付けのまま
+   */
+  readonly ids?: boolean;
 }
 
 /** v1.1α の評価口（B3・B4 と、その組み合わせ） */
@@ -142,6 +147,7 @@ export interface V11aEvaluator {
 /** 評価口を作る。表と除いた行は閉包で持ち、組・一覧・所属は呼ぶたびに文脈から取る */
 export function createV11aEvaluator(input: V11aEvaluatorInput): V11aEvaluator {
   const { table, observes, ledger, reach } = input;
+  const bindOptions = { ids: input.ids === true, observes };
   const excludedRowIds = input.excludedRowIds ?? [];
   const mappings = identityMappings(table);
   const roles = toRoleEntries(table);
@@ -167,7 +173,7 @@ export function createV11aEvaluator(input: V11aEvaluatorInput): V11aEvaluator {
     // 写像にあり既定値の試験でないものだけを v1 の `runTests` に渡す（分類はそのまま。並びは組のまま）
     const mapped = context.suite.tests.filter((test) => observes.has(test.id) && observes.get(test.id) !== "default-value");
     const suite = { ...context.suite, tests: mapped };
-    const bound = bindTestsById(app, table, suite);
+    const bound = bindTestsById(app, table, suite, bindOptions);
     const report = runTests({
       app,
       suite,
@@ -191,7 +197,7 @@ export function createV11aEvaluator(input: V11aEvaluatorInput): V11aEvaluator {
     const routing = new Map(context.suite.tests.map((test) => [test.id, routeByLedger(view, observes, test)] as const));
     const mapped = context.suite.tests.filter((test) => routing.get(test.id)?.kind === "v1");
     const suite = { ...context.suite, tests: mapped };
-    const bound = bindTestsById(app, table, suite);
+    const bound = bindTestsById(app, table, suite, bindOptions);
     const report = runTests({
       app,
       suite,

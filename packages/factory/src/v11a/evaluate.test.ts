@@ -762,3 +762,97 @@ describe("旗 on：選択肢の集合の試験（observes が enum-membership）
     expect(pickOf(report, "t-enum").unresolved).toEqual([{ testId: "t-enum", detail: LEDGER_OBSERVES_DETAILS.unregistered }]);
   });
 });
+
+// ── 旗 v12.ids：名前が違っても式がその項目だけを参照する検査に結ぶ（Issue #1092）──────────────────────────
+
+describe("旗 v12.ids：評価口は名前が違う検査を、式が対象の項目だけを参照すれば B4 の結び付けに使う（Issue #1092）", () => {
+  const VALIDATION_BLOCK = "  - name: amount\n    entity: item\n    expression: amount > 0\n";
+  const renamed = (name: string, expression: string): string => {
+    if (YAML.split(VALIDATION_BLOCK).length !== 2) throw new Error("前提が壊れた：検査の欄が 1 か所でない");
+    return YAML.replace(VALIDATION_BLOCK, `  - name: ${name}\n    entity: item\n    expression: ${expression}\n`);
+  };
+  const validationTest = (id: string, kind: "normal" | "abnormal"): FixedTest => ({
+    id,
+    target: { requirementId: "R1", kind: "field", roleId: "f.item.amount" },
+    kind,
+    operation: "validate",
+    clock: CLOCK,
+    input: { "f.item.amount": kind === "abnormal" ? -1 : 5 },
+    inputContract: { rowId: "row-1", targetRowId: null, emptyEntities: [] },
+    referenceData: [],
+    expected: kind === "abnormal" ? { kind: "error", code: "E_INVALID" } : { kind: "ok", value: true },
+  });
+  const suite: TestSuite = { tests: [validationTest("v-normal", "normal"), validationTest("v-abnormal", "abnormal")] };
+  const validationObserves = new Map<string, TestObserves>([
+    ["v-normal", "validation"],
+    ["v-abnormal", "validation"],
+  ]);
+  async function reportOf(
+    source: string,
+    options: { readonly ids?: boolean; readonly observes?: ReadonlyMap<string, TestObserves>; readonly suite?: TestSuite } = {},
+  ) {
+    const app = await normalizedFixture(source);
+    const inputSuite = options.suite ?? suite;
+    const context = contextOf(listWithout(), inputSuite);
+    const evaluator = createV11aEvaluator({
+      table: TABLE,
+      observes: options.observes ?? validationObserves,
+      ...(options.ids === true ? { ids: true } : {}),
+    });
+    const checked = evaluator.nameCheck(app, context);
+    return evaluator.runTests(app, context, { entries: checked.entries, misses: checked.misses });
+  }
+
+  it("名前が違っても式がその項目だけを参照する検査が 1 つなら結び付き、式が正しければ不一致 0", async () => {
+    const report = await reportOf(renamed("positive", "amount > 0"), { ids: true });
+    expect(report.mismatches).toEqual([]);
+    expect(report.unresolved).toEqual([]);
+    expect(report.routes).toEqual([]);
+  });
+
+  it("名前が違って式が誤っていても参照の集合で結び付き、式が誤りなら不一致のまま（門は緩めない）", async () => {
+    const report = await reportOf(renamed("positive", "amount <= 0"), { ids: true });
+    expect(new Set(report.mismatches.map((entry) => entry.testId))).toEqual(new Set(["v-normal", "v-abnormal"]));
+    expect(report.unresolved).toEqual([]);
+    for (const entry of report.mismatches) expect(entry.detail).not.toBe("表の ID が指す場所が宣言に無い");
+  });
+
+  it("名前が合う検査があるときの結果は、旗を付けても付けなくても同じ（変更前の結び付けのまま）", async () => {
+    for (const source of [YAML, renamed("amount", "title != \"\"")]) {
+      const on = await reportOf(source, { ids: true });
+      const off = await reportOf(source, {});
+      expect(on).toEqual(off);
+    }
+  });
+
+  it("旗の無い走りは名前で結ぶまま（名前が違う検査は no-candidate の不一致。詳細文も変更前のまま）", async () => {
+    const source = renamed("positive", "amount > 0");
+    const off = await reportOf(source, {});
+    const explicitOff = await reportOf(source, { ids: false });
+    expect(explicitOff).toEqual(off);
+    expect(off.mismatches).toEqual([
+      { testId: "v-normal", detail: "表の ID が指す場所が宣言に無い" },
+      { testId: "v-abnormal", detail: "表の ID が指す場所が宣言に無い" },
+    ]);
+    expect(off.unresolved).toEqual([]);
+  });
+
+  it("既定値・選択肢の集合・写像に無い validate の試験には新しい道を当てない（旗 on と off の結果が深く等しい）", async () => {
+    const nonValidationTest = (id: string): FixedTest => ({
+      ...validationTest(id, "normal"),
+      input: { "f.item.amount": 5 },
+      expected: { kind: "ok", value: true },
+    });
+    const nonSuite: TestSuite = {
+      tests: [nonValidationTest("d-default"), nonValidationTest("e-options"), nonValidationTest("u-unmapped")],
+    };
+    const observes = new Map<string, TestObserves>([
+      ["d-default", "default-value"],
+      ["e-options", "enum-membership" as TestObserves],
+    ]);
+    const source = renamed("positive", "amount > 0");
+    const on = await reportOf(source, { ids: true, observes, suite: nonSuite });
+    const off = await reportOf(source, { ids: false, observes, suite: nonSuite });
+    expect(on).toEqual(off);
+  });
+});

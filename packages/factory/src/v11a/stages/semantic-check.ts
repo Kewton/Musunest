@@ -32,7 +32,9 @@
 // **完全性と引用の実在はコードが形として確かめる**（`checkJudgmentsShape`。B3' と共有）：対象の全要件に
 // ちょうど 1 判定。欠落・重複・未知の要件 ID・確定した仕様にも要件の文にも見つからない引用・引用の無い拒否は
 // 形の落ちで、共通の窓口が 1 回やり直し、2 回続けば `malformed`（点検していない状態で先へ進まない）。
-// **受理を既定にしない**——欠落を受理で埋めない。結果は表の SHA-256 に結ぶ。
+// ただし旗 `v12.ids` の走りの最後の試行（2 回目、または予算が尽きて聞き直せない 1 回目）で、誤りが引用の誤り
+// （と #1086 の判定の欠落）だけのときは、`composeSecondJudgments` が要件ごとにまとめる（引用だけが誤りの拒否は
+// 引用の無い拒否。受理には倒さない。Issue #1094）。**受理を既定にしない**——欠落を受理で埋めない。結果は表の SHA-256 に結ぶ。
 //
 // 見せるもの：要件の文と引用・表の行（**`name` の欄は見せない**。`role`・`kind`・`type`・`options`・`groupBy`・
 // `refEntity` は見せる）・所属・確かめ方・J4 の印。**試験・期待・合否・名前を見せない。** T1 の確かめ方が
@@ -382,6 +384,57 @@ export function validFirstJudgmentsOf(
 }
 
 /**
+ * 最後の試行の応答を要件ごとにまとめる（Issue #1094）。正しい判定はそのまま採り、引用だけが確かめられない
+ * 拒否（`kind` は有限の一覧に有効、`quote` が空・見つからない）は**引用の無い拒否**（`quote: ""`）にする。
+ * 受理には倒さない（1 回目が受理でも 2 回目の拒否を残す）。判定が無い要件は 1 回目の正しい判定で補い、
+ * 補えなければその要件を結果に含めない（呼ぶ側が束の全要件そろったときだけ通す）。
+ *
+ * 呼ぶ側は、形の検査の分類が `missing-judgment` と `bad-quote` だけのときだけ呼ぶ（引用以外の形の誤りがある
+ * 応答はまとめない）。`unquoted` は引用の無い拒否にした要件 ID（対象の順）で、診断にだけ使う。
+ * `validFirstJudgmentsOf` と同じ基準（受理は kind・quote が null、拒否は有限の種類と見つかる引用）で正しい
+ * 判定を選び、引用の照合を緩めない。2 回目の正しい判定は 1 回目より優先し、2 回目の拒否の `kind` はそのまま、
+ * 1 回目の引用を流用しない。共有の形の検査の値は変えない。
+ */
+export function composeSecondJudgments(
+  firstOutput: unknown,
+  output: unknown,
+  targets: readonly string[],
+  kinds: readonly string[],
+  sources: readonly string[],
+): {
+  readonly composed: readonly SemanticJudgment[];
+  readonly filled: readonly string[];
+  readonly unquoted: readonly string[];
+} {
+  const first = validFirstJudgmentsOf(firstOutput, targets, kinds, sources);
+  const second = validFirstJudgmentsOf(output, targets, kinds, sources);
+  const raw = isRecord(output) && Array.isArray(output["judgments"]) ? output["judgments"] : [];
+  const composed: SemanticJudgment[] = [];
+  const filled: string[] = [];
+  const unquoted: string[] = [];
+  for (const requirementId of targets) {
+    const fromSecond = second.get(requirementId);
+    if (fromSecond !== undefined) {
+      composed.push(fromSecond);
+      continue;
+    }
+    const item = raw.find((candidate) => isRecord(candidate) && candidate["requirementId"] === requirementId);
+    if (isRecord(item)) {
+      if (item["verdict"] === "reject" && typeof item["kind"] === "string" && kinds.includes(item["kind"])) {
+        composed.push({ requirementId, verdict: "reject", kind: item["kind"], quote: "" });
+        unquoted.push(requirementId);
+      }
+      continue;
+    }
+    const fromFirst = first.get(requirementId);
+    if (fromFirst === undefined) continue;
+    composed.push(fromFirst);
+    filled.push(requirementId);
+  }
+  return { composed, filled, unquoted };
+}
+
+/**
  * 旗 `v12.ids` の C3 の形のやり直しの予算（Issue #735。2026-10-24 所有者の決定）。2 回の点検（round）を通じて段全体で `limit` 回まで、
  * 同じ round の 1 つの束につき 1 回まで（後者は共通の窓口の試行 2 回で効く）。`limit` は要件の一覧の数を束の大きさで割った束の数
  * （k）で、C3 の論理の最大は初回 k ＋ 再点検 k ＋ 形 k の 3k になる。`used` は使った順に、どの round のどの束（0 から）が使ったか
@@ -445,13 +498,16 @@ interface C3AttemptObservation {
   readonly observed: boolean;
   /** 2 回目の欠落を 1 回目の応答から補った要件 ID（対象の順。補った試行だけ持つ。Issue #1086） */
   readonly filled?: readonly string[];
+  /** 引用だけが確かめられなかった拒否を、引用の無い拒否にした要件 ID（対象の順。Issue #1094） */
+  readonly unquoted?: readonly string[];
 }
 
 /**
  * C3 の束の試行の観測を、診断の記録にする（Issue #898）。回復・受理・失敗・未開始を区別し、拒否された試行を
  * 回復後にも残す。応答を観測していない試行は `response_sha256` を null・`observed` を偽にし、欠落を捏造しない。
  * 1 回目から補った要件 ID は、補った試行だけ `filled_from_first` に載せる（Issue #1086。補わない記録は
- * 変更前と同じキーのままにして、直列化を変えない）。
+ * 変更前と同じキーのままにして、直列化を変えない）。引用の無い拒否にした要件 ID は、引用だけの誤りをまとめた
+ * 試行だけ `unquoted_rejections` に載せる（Issue #1094。無い記録は同じくキーを増やさない）。
  */
 function c3DiagnosticsOf(
   round: number,
@@ -481,6 +537,9 @@ function c3DiagnosticsOf(
     ...(observation.filled === undefined || observation.filled.length === 0
       ? {}
       : { filled_from_first: [...observation.filled] }),
+    ...(observation.unquoted === undefined || observation.unquoted.length === 0
+      ? {}
+      : { unquoted_rejections: [...observation.unquoted] }),
   }));
 }
 
@@ -657,7 +716,9 @@ type SemanticBundleResult =
 
 /**
  * T1'' を 1 回呼ぶ。形・完全性・引用の落ちは共通の窓口が 1 回やり直し、2 回続けば `malformed`。
- * 対象が 0 件なら呼ばずに空の結果を返す（全件持ち越しの停止は A5 が判定する。D15）。
+ * 旗 `v12.ids` の最後の試行（2 回目、または予算が尽きて聞き直せない 1 回目）で、誤りが引用の誤りと判定の
+ * 欠落だけのときは `composeSecondJudgments` で要件ごとにまとめる（引用だけが誤りの拒否は引用の無い拒否。
+ * Issue #1094）。受理には倒さない。対象が 0 件なら呼ばずに空の結果を返す（全件持ち越しの停止は A5 が判定する。D15）。
  *
  * 旗 `v12.ids` の走り（Issue #735）は、対象を一覧の順に `V12_T2_BUNDLE.size` 件ごとの束に切り、束ごとに 1 つの要求にする
  * （要件の文と引用・所属・確かめ方・助言の印はその束の要件だけ、表の行は全行。対象が 1〜5 件なら要求は 1 つで今とバイト列で同じ）。
@@ -714,48 +775,31 @@ export async function runSemanticCheck(input: SemanticCheckInput): Promise<Stage
       if (attempt === 1) firstOutput = output;
       const checked = checkJudgmentsShapeSourced(output, bundleTargets, SEMANTIC_REJECTION_KINDS, sources);
       const sha = responseSha256(output);
-      // 決めたこと（Issue #1086）：2 回目に無い判定は、1 回目が要件ごとに 1 件で正しいときだけ使う。
-      // 2 回目に形の誤り（欠落以外の問題）・対象外・重なりがあれば、欠落も含めて今のまま全体を落とす。
+      // 決めたこと（Issue #1086・#1094）：2 回目（または予算が尽きて聞き直せない 1 回目）に、誤りが欠落と
+      // 引用の誤りだけなら、正しい判定はそのまま、引用だけが誤りの拒否は引用の無い拒否（受理には倒さない）にし、
+      // 欠落は 1 回目の正しい判定で補う。引用以外の形の誤り・対象外・重なりが 1 つでもあれば、今のまま全体を落とす。
       // 1 回目の重なり・誤った引用は正しいに数えない。要求・回数・予算は変えず、ここは検査の合成だけ。
+      const last = attempt > 1 || shapeRetries.used.length >= shapeRetries.limit;
       if (
-        attempt > 1 &&
+        last &&
         !checked.ok &&
-        checked.classifications.every((classification) => classification === "missing-judgment")
+        checked.classifications.every(
+          (classification) => classification === "missing-judgment" || classification === "bad-quote",
+        )
       ) {
-        const first = validFirstJudgmentsOf(firstOutput, bundleTargets, SEMANTIC_REJECTION_KINDS, sources);
-        const second = validFirstJudgmentsOf(output, bundleTargets, SEMANTIC_REJECTION_KINDS, sources);
-        const composed: SemanticJudgment[] = [];
-        const filled: string[] = [];
-        for (const requirementId of bundleTargets) {
-          const fromSecond = second.get(requirementId);
-          if (fromSecond !== undefined) {
-            composed.push(fromSecond);
-            continue;
-          }
-          const fromFirst = first.get(requirementId);
-          if (fromFirst === undefined) continue;
-          composed.push(fromFirst);
-          filled.push(requirementId);
-        }
-        if (composed.length === bundleTargets.length) {
+        const composed = composeSecondJudgments(firstOutput, output, bundleTargets, SEMANTIC_REJECTION_KINDS, sources);
+        if (composed.composed.length === bundleTargets.length) {
           observations.push({
             attempt,
             problems: checked.classifications,
             missing: checked.missing,
             response_sha256: sha,
             observed: true,
-            filled,
+            filled: composed.filled,
+            ...(composed.unquoted.length === 0 ? {} : { unquoted: composed.unquoted }),
           });
-          return { ok: true, value: composed };
+          return { ok: true, value: composed.composed };
         }
-        observations.push({
-          attempt,
-          problems: checked.classifications,
-          missing: checked.missing,
-          response_sha256: sha,
-          observed: true,
-        });
-        return checked;
       }
       observations.push(
         checked.ok

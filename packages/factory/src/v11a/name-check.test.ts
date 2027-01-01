@@ -220,6 +220,78 @@ describe("持ち越しで除く範囲（D14）", () => {
   });
 });
 
+describe("持ち越しで残した行（残る要件に所属しない行）を指す残る行の点検（Issue #1093）", () => {
+  it("参照先の持ち主だけを持ち越しても、残る行の参照先は全行の表から引き、正しい宣言で落ちず、違う先を指す宣言で落ちる", async () => {
+    // R2 だけを持ち越す。R2 だけが所有する entity の行 e.member は、残る R1 の項目 owner の参照先として残る
+    const list = listWithout("R2");
+    const ok = await check(YAML, TABLE, list);
+    expect(ok.misses).toEqual([]);
+    expect(ok.checkedRowIds).not.toContain("e.member");
+    expect(ok.excludedRowIds).toContain("e.member");
+    expect(ok.entries.map((entry) => entry.requirementId)).not.toContain("R2");
+    const wrong = replaced(
+      replaced(YAML, "        type: ref\n        to: member\n", "        type: ref\n        to: item\n"),
+      "    aggregate:\n      count: item\n      where:\n        owner: this\n",
+      "    aggregate:\n      count: item\n",
+    );
+    const bad = await check(wrong, TABLE, list);
+    expect(bad.misses).toContainEqual(
+      expect.objectContaining({
+        requirementId: "R1",
+        location: { kind: "field", entity: "item", name: "owner" },
+        detail: "項目 owner の参照先が item（表は member）",
+      }),
+    );
+  });
+
+  it("月の見出しの元の項目とその所属 entity だけを持ち越しても、残る行の見出しの組を全行の表から引き、正しい宣言で落ちず、違う見出しの宣言で落ちる", async () => {
+    // R1 だけを持ち越す。R1 だけが所有する項目 f.item.day は、残る R4 の月の見出し byMonth が見出しの元に指す
+    const list = listWithout("R1");
+    const ok = await check(YAML, TABLE, list);
+    expect(ok.misses).toEqual([]);
+    expect(ok.checkedRowIds).not.toContain("f.item.day");
+    expect(ok.excludedRowIds).toContain("f.item.day");
+    const wrong = replaced(
+      YAML,
+      "  - name: byMonth\n    aggregate:\n      sum: item.amount\n      groupBy:\n        month: item.day\n      last: 6\n",
+      "  - name: byMonth\n    aggregate:\n      sum: item.amount\n      groupBy: item.kind\n",
+    );
+    const bad = await check(wrong, TABLE, list);
+    expect(bad.misses.find((miss) => miss.location?.name === "byMonth")?.detail).toContain("月の見出しの組");
+  });
+
+  it("区分の見出しの元が点検の範囲に無くても飛ばさず月でない組で照らし、範囲に在るときは二重に数えない", async () => {
+    // R1 だけを持ち越す。残る R4 の区分の見出し byKind の元 f.item.kind は点検の範囲（所有する残る要件）に無い
+    const list = listWithout("R1");
+    const ok = await check(YAML, TABLE, list);
+    expect(ok.misses).toEqual([]);
+    const wrong = replaced(
+      YAML,
+      "  - name: byKind\n    aggregate:\n      count: item\n      groupBy: item.kind\n    type: groups\n",
+      "  - name: byKind\n    aggregate:\n      count: item\n      groupBy:\n        month: item.day\n    type: groups\n",
+    );
+    const bad = await check(wrong, TABLE, list);
+    const outOfScope = bad.misses.filter((miss) => miss.requirementId === "R4" && miss.location?.name === "byKind");
+    expect(outOfScope).toHaveLength(1);
+    expect(outOfScope[0]?.detail).toContain("月でない");
+    // 範囲に在るとき（持ち越しなし）は既存の役割の照合だけが 1 件挙げる
+    const inScope = await check(wrong, TABLE, LIST);
+    const scoped = inScope.misses.filter((miss) => miss.requirementId === "R4" && miss.location?.name === "byKind");
+    expect(scoped).toHaveLength(1);
+    expect(scoped[0]?.detail).toContain("groupBy の組");
+  });
+
+  it("見出しの元の項目とその所属 entity の両方が点検の範囲に無くても、正しい宣言で不一致 0", async () => {
+    // R1・R2・R3 を持ち越し、R4 だけが残る。R4 の月の見出しの元 f.item.day とその所属 entity e.item は
+    // どちらも残る要件に所属しないので点検の範囲に無いが、正しい宣言では誤った不一致を出さない
+    const result = await check(YAML, TABLE, listWithout("R1", "R2", "R3"));
+    expect(result.misses).toEqual([]);
+    expect(result.checkedRowIds).not.toContain("f.item.day");
+    expect(result.excludedRowIds).toContain("f.item.day");
+    expect(result.excludedRowIds).toContain("e.item");
+  });
+});
+
 describe("構成上つねに通る検査（1. 提出漏れ・3. 対応表の内側）", () => {
   it("対応の提出漏れ・対応表の外の落ちは出ない（表から恒等に導くので自己照合）", async () => {
     const result = await check(YAML);

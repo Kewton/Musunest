@@ -866,6 +866,9 @@ const countStage = (result: { record: { stages: readonly { stage: string }[] } }
   stageIds(result).filter((id) => id === stage).length;
 const schemaNames = (requests: readonly LlmStructuredRequest[]): readonly string[] =>
   requests.map((request) => request.schemaName);
+/** 要求の直列化に目印の文字列を含むものを選ぶ（誤った引用の文が下流へ出ないことの照合に使う。Issue #1094） */
+const sentinelRequests = (requests: readonly LlmStructuredRequest[], sentinel: string) =>
+  requests.filter((request) => JSON.stringify(request).includes(sentinel));
 
 /** データの塊の中身（JSON）を読む */
 function dataBlockOf(input: string, name: string): unknown {
@@ -3359,6 +3362,314 @@ describe("旗 v12.ids：C1 語彙（3 束）→ C2 要件の写像 → J4 → C3
     expect(await verifiedBy(before, "write", texts)).toMatchObject({ ok: true });
     expect(await verifiedBy(downstream, "write", texts)).toEqual(version);
   });
+
+  // ── 引用だけの誤りを引用の無い拒否にまとめる走り（Issue #1094）────────────────────────
+  describe("旗 v12.ids：引用だけの誤りを引用の無い拒否にまとめる走り（Issue #1094）", () => {
+    const C3_BAD_QUOTE = "表の点検の誤った引用_1094";
+    const DECL_BAD_QUOTE = "宣言の点検の誤った引用_1094";
+    const ITEM_ENTITY_ID = CODE_RENAME.get("e.item") ?? "e.item";
+    /** R3 が entity の行も所属させる表（B3' の拒否を場所に写せず、探索 on で直す段の道具を呼ばせる） */
+    const R3_ENTITY_TABLE: NameTable = {
+      ...TABLE_IDS,
+      ownership: TABLE_IDS.ownership.map((entry) =>
+        entry.requirementId === "R3"
+          ? { ...entry, roles: [...entry.roles, { id: ITEM_ENTITY_ID, basis: "stated" as const, reason: null }] }
+          : entry,
+      ),
+    };
+    const badC3 = judgments(IDS, { R3: ["unnecessary-ownership", C3_BAD_QUOTE] });
+    const badC3Round2 = judgments(["R3"], { R3: ["unnecessary-ownership", C3_BAD_QUOTE] });
+    const badDecl = judgments(IDS, { R3: ["mismatch", DECL_BAD_QUOTE] });
+    const tableCalls = (): RecordedCall[] => [
+      ...vocabularyCalls(),
+      structured(good().mapping),
+      structured(badC3),
+      structured(badC3),
+      structured(onlyEntries("R3")),
+      structured(badC3Round2),
+      ...tailFor(["R1", "R2", "R4"]),
+    ];
+
+    it("表の点検の走り全体：1 回目の表で引用の誤りが 2 回続き、作り直した後の点検でも引用の誤りが出て予算が尽きていても、止まらず R3 の持ち越しで一部に終わる", async () => {
+      const { result, recording } = await runScenario(tableCalls(), { flags: IDS_FLAGS });
+      expect(result.stopped).toBeNull();
+      expect(result.outcome.verdict).toBe("partial");
+      expect(carryEntriesOf(result.bundle)).toEqual([
+        { requirementId: "R3", reasons: [{ origin: "semantic-check", reason: "unnecessary-ownership" }] },
+      ]);
+      // C3 の要求は 3 本（回 1 の試行 1・2 と、予算が尽きた回 2 の試行 1）。回 2 は聞き直さない
+      expect(requestsOf(recording, SEMANTIC_CHECK_SCHEMA_NAME)).toHaveLength(3);
+      expect(requestsOf(recording, "mapping")).toHaveLength(2);
+      expect(countStage(result, "semantic-check")).toBe(2);
+      expect(countStage(result, "mapping")).toBe(2);
+      const semanticCheckSummary = (
+        result.summary as unknown as { readonly v12_calls?: { readonly semantic_check?: unknown } }
+      ).v12_calls?.semantic_check;
+      expect(semanticCheckSummary).toEqual({
+        rounds: [
+          { round: 1, bundles: 1 },
+          { round: 2, bundles: 1 },
+        ],
+        shape_retries: { limit: 1, used: 1, remaining: 0, by: [{ round: 1, bundle: 0 }] },
+      });
+      expect(result.record.stages.filter((record) => record.stage === "semantic-check").map((record) => [record.status, record.retries])).toEqual([
+        ["ok", { communication: 0, shape: 1, content: 0 }],
+        ["ok", { communication: 0, shape: 0, content: 0 }],
+      ]);
+      // 引用の無い拒否は C2 の作り直しの要求に quote: "" で載り、誤った引用の文は載らない
+      const mapping2 = requestsOf(recording, "mapping")[1]!;
+      expect(dataBlockOf(mapping2.input, "表の点検の拒否")).toEqual([
+        { requirementId: "R3", kind: "unnecessary-ownership", quote: "" },
+      ]);
+      expect(mapping2.input).not.toContain(C3_BAD_QUOTE);
+      // 納品物・診断の判定は quote: ""。誤った引用の文は残らない
+      const semanticArtifact = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.semanticCheck) as {
+        readonly rounds: readonly { readonly judgments: readonly { requirementId: string; verdict: string; kind?: string; quote?: string }[] }[];
+      };
+      expect(semanticArtifact.rounds).toHaveLength(2);
+      for (const round of semanticArtifact.rounds) {
+        expect(round.judgments.find((judgment) => judgment.requirementId === "R3")).toEqual({
+          requirementId: "R3",
+          verdict: "reject",
+          kind: "unnecessary-ownership",
+          quote: "",
+        });
+      }
+      const stopRecords = diagnosticOf(result.diagnostics, STOP_DIAGNOSTICS_FILE)["records"] as readonly {
+        round: number;
+        attempt: number;
+        status: string;
+        unquoted_rejections?: readonly string[];
+      }[];
+      expect(stopRecords.map((record) => [record.round, record.attempt, record.status, record.unquoted_rejections ?? null])).toEqual([
+        [1, 1, "recovered", null],
+        [1, 2, "accepted", ["R3"]],
+        [2, 1, "accepted", ["R3"]],
+      ]);
+      // 誤った引用の文は、同じ点検の聞き直しの要求（前回の応答）にだけ載る
+      const withSentinel = sentinelRequests(recording.structured, C3_BAD_QUOTE);
+      expect(withSentinel).toHaveLength(1);
+      expect(withSentinel[0]?.schemaName).toBe(SEMANTIC_CHECK_SCHEMA_NAME);
+      expect(withSentinel[0]?.input).toContain("前回の応答");
+      expect(JSON.stringify(recording.structured.filter((request) => !withSentinel.includes(request)))).not.toContain(C3_BAD_QUOTE);
+      expect(JSON.stringify(recording.tools)).not.toContain(C3_BAD_QUOTE);
+      expect(JSON.stringify(result.bundle?.artifacts)).not.toContain(C3_BAD_QUOTE);
+      expect(JSON.stringify(result.diagnostics)).not.toContain(C3_BAD_QUOTE);
+    });
+
+    it("宣言の点検の走り全体（探索の旗 off）：引用の誤りが続いても修復・持ち越しを経て一部に終わり、誤った引用の文を下流へ渡さない", async () => {
+      const { result, recording } = await runScenario(
+        [
+          ...idsHead({ table: R3_ENTITY_TABLE }),
+          structured(badDecl),
+          structured(badDecl),
+          repairDone(RUN_YAML),
+          structured(badDecl),
+          structured(badDecl),
+        ],
+        { flags: { ledger: true, ids: true } },
+      );
+      expect(result.stopped).toBeNull();
+      expect(result.outcome.verdict).toBe("partial");
+      expect(result.summary.stop_reason).toBe("stagnation");
+      expect(carryEntriesOf(result.bundle)).toEqual([
+        { requirementId: "R3", reasons: [{ origin: "decl-check", reason: "mismatch" }] },
+      ]);
+      expect(countStage(result, "decl-check")).toBe(2);
+      expect(recording.tools).toHaveLength(1);
+      expect(dataBlockOf(recording.tools[0]!.input, repairStage.DECLARATION_REJECTIONS_DATA_NAME)).toEqual([
+        { requirementId: "R3", kind: "mismatch", quote: "" },
+      ]);
+      const declRequests = requestsOf(recording, DECL_CHECK_SCHEMA_NAME);
+      expect(declRequests).toHaveLength(4);
+      const withSentinel = sentinelRequests(declRequests, DECL_BAD_QUOTE);
+      expect(withSentinel).toHaveLength(2);
+      for (const request of withSentinel) expect(request.input).toContain("前回の応答");
+      expect(JSON.stringify(declRequests.filter((request) => !withSentinel.includes(request)))).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(recording.tools)).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(recording.structured.filter((request) => request.schemaName !== DECL_CHECK_SCHEMA_NAME))).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(result.bundle?.artifacts)).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(result.diagnostics)).not.toContain(DECL_BAD_QUOTE);
+      const versions = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.declCheck)["versions"] as readonly {
+        readonly judgments: readonly { requirementId: string; verdict: string; kind?: string; quote?: string }[];
+      }[];
+      expect(versions).toHaveLength(2);
+      for (const version of versions) {
+        expect(version.judgments.find((judgment) => judgment.requirementId === "R3")).toEqual({
+          requirementId: "R3",
+          verdict: "reject",
+          kind: "mismatch",
+          quote: "",
+        });
+      }
+    });
+
+    it("宣言の点検の走り全体（探索の旗 on）：引用の誤りが続いても修復・作り直しを経て一部に終わり、誤った引用の文を下流へ渡さない", async () => {
+      const { result, recording } = await runScenario(
+        [
+          ...idsHead({ table: R3_ENTITY_TABLE }),
+          structured(badDecl),
+          structured(badDecl),
+          repairDone(RUN_YAML),
+          structured(badDecl),
+          structured(badDecl),
+          repairDone(RUN_YAML),
+          structured(badDecl),
+          structured(badDecl),
+          structured({ declaration: RUN_YAML }),
+          structured(badDecl),
+          structured(badDecl),
+          repairDone(RUN_YAML),
+          structured(badDecl),
+          structured(badDecl),
+        ],
+        { flags: IDS_FLAGS },
+      );
+      expect(result.stopped).toBeNull();
+      expect(result.outcome.verdict).toBe("partial");
+      expect(result.summary.stop_reason).toBe("stagnation");
+      expect(carryEntriesOf(result.bundle)).toEqual([
+        { requirementId: "R3", reasons: [{ origin: "decl-check", reason: "mismatch" }] },
+      ]);
+      expect(countStage(result, "decl-check")).toBe(5);
+      expect(recording.tools).toHaveLength(3);
+      expect(recording.structured.filter((request) => request.schemaName === WRITE_V11A_SCHEMA_NAME)).toHaveLength(2);
+      for (const tool of recording.tools) {
+        expect(dataBlockOf(tool.input, repairStage.DECLARATION_REJECTIONS_DATA_NAME)).toEqual([
+          { requirementId: "R3", kind: "mismatch", quote: "" },
+        ]);
+      }
+      const declRequests = requestsOf(recording, DECL_CHECK_SCHEMA_NAME);
+      expect(declRequests).toHaveLength(10);
+      const withSentinel = sentinelRequests(declRequests, DECL_BAD_QUOTE);
+      expect(withSentinel).toHaveLength(5);
+      for (const request of withSentinel) expect(request.input).toContain("前回の応答");
+      expect(JSON.stringify(declRequests.filter((request) => !withSentinel.includes(request)))).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(recording.tools)).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(recording.structured.filter((request) => request.schemaName !== DECL_CHECK_SCHEMA_NAME))).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(result.bundle?.artifacts)).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(result.diagnostics)).not.toContain(DECL_BAD_QUOTE);
+      const versions = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.declCheck)["versions"] as readonly {
+        readonly judgments: readonly { requirementId: string; verdict: string; kind?: string; quote?: string }[];
+      }[];
+      expect(versions).toHaveLength(5);
+      for (const version of versions) {
+        expect(version.judgments.find((judgment) => judgment.requirementId === "R3")).toEqual({
+          requirementId: "R3",
+          verdict: "reject",
+          kind: "mismatch",
+          quote: "",
+        });
+      }
+    });
+
+    it("引用の無い拒否が欄だけの直しの要求へ流れ、診断の引用は空で誤った引用の文を渡さず、走りが止まらない（Issue #1094）", async () => {
+      const badDeclR4 = judgments(IDS, { R4: ["mismatch", DECL_BAD_QUOTE] });
+      const { result, recording } = await runScenario(
+        [
+          ...idsHead(),
+          structured(badDeclR4),
+          structured(badDeclR4),
+          structured({ replacements: [], disputes: [] }),
+          structured(acceptAll()),
+        ],
+        { flags: IDS_FLAGS },
+      );
+      const fieldRequests = recording.structured.filter((request) => request.schemaName === FIELD_REPAIR_SCHEMA_NAME);
+      expect(fieldRequests).toHaveLength(1);
+      expect(recording.tools).toHaveLength(0);
+      expect(result.stopped).toBeNull();
+      expect(result.outcome.verdict).toBe("full");
+      expect(result.summary.stop_reason).toBe("completed");
+      const request = fieldRequests[0]!;
+      const diagnostic = dataBlockOf(request.input, FIELD_REPAIR_DIAGNOSTIC_DATA_NAME) as {
+        readonly rejections: readonly {
+          readonly requirementId: string;
+          readonly rejections: readonly { readonly requirementId: string; readonly kind: string; readonly quote: string }[];
+        }[];
+      };
+      expect(diagnostic.rejections).toContainEqual({
+        requirementId: "R4",
+        rejections: [{ requirementId: "R4", kind: "mismatch", quote: "" }],
+      });
+      expect(request.input).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(diagnostic)).not.toContain(DECL_BAD_QUOTE);
+    });
+
+    it("引用の無い拒否を含む t1-t2・t2-b1 の checkpoint から、走りを再開できる", async () => {
+      const { result } = await runScenario(tableCalls(), { flags: IDS_FLAGS, collectBoundaries: true });
+      const resumeOf = async (materials: BoundaryMaterials, start: "test-spec" | "write"): Promise<ResumeMaterials> => {
+        const checkpoint = buildStageCheckpoint({
+          materials,
+          versions: { vocabulary: "v1", contract: "v0.2", prompt: "v1.1a", factory: "0.0.0" },
+          planSha256: "a".repeat(64),
+          sourceSha256: "b".repeat(64),
+        });
+        const record = {
+          schema_version: STAGE_RUN_RECORD_SCHEMA,
+          checkpoints: [{ boundary: materials.boundary, path: "cp.json", output_digest: await stageOutputDigest(checkpoint) }],
+        };
+        const verified = await verifyStageInput({
+          start,
+          checkpointText: stageJsonText(checkpoint),
+          recordText: JSON.stringify(record),
+          checkpointFile: "cp.json",
+          plan: PLAN,
+          planSha256: "a".repeat(64),
+          sourceSha256: "b".repeat(64),
+          vocabularyVersion: "v1",
+          contractVersion: "v0.2",
+        });
+        if (!verified.ok) throw new Error(`通るはず：${verified.code}`);
+        return verified.resume;
+      };
+      const t1t2 = result.boundaries?.find((entry) => entry.boundary === "t1-t2");
+      const t2b1 = result.boundaries?.find((entry) => entry.boundary === "t2-b1");
+      if (t1t2 === undefined || t2b1 === undefined) throw new Error("前提が壊れた：境界が無い");
+      for (const materials of [t1t2, t2b1]) {
+        expect(materials.semanticCheck.judgments.find((judgment) => judgment.requirementId === "R3")).toEqual({
+          requirementId: "R3",
+          verdict: "reject",
+          kind: "unnecessary-ownership",
+          quote: "",
+        });
+        expect(materials.carryOver.entries).toEqual([
+          { requirementId: "R3", reasons: [{ origin: "semantic-check", reason: "unnecessary-ownership" }] },
+        ]);
+      }
+      const tail = tailFor(["R1", "R2", "R4"]);
+      const resumeT1T2 = await resumeOf(t1t2, "test-spec");
+      expect(resumeT1T2.semanticCheck.judgments.find((judgment) => judgment.requirementId === "R3")).toEqual({
+        requirementId: "R3",
+        verdict: "reject",
+        kind: "unnecessary-ownership",
+        quote: "",
+      });
+      const fromT1T2Recording = createCheckedRecordingClient(tail);
+      const fromT1T2 = await runStageRangeV11a({
+        ...inputOf(fromT1T2Recording.client),
+        flags: IDS_FLAGS,
+        range: { start: "test-spec", end: "judge" },
+        resume: resumeT1T2,
+      });
+      expect(fromT1T2.stopped).toBeNull();
+      expect(fromT1T2.judgeVerdict).toBe("partial");
+      expect(fromT1T2.finalCarryOver).toEqual([
+        { requirementId: "R3", reasons: [{ origin: "semantic-check", reason: "unnecessary-ownership" }] },
+      ]);
+      const resumeT2B1 = await resumeOf(t2b1, "write");
+      const fromT2B1Recording = createCheckedRecordingClient(tail.slice(1));
+      const fromT2B1 = await runStageRangeV11a({
+        ...inputOf(fromT2B1Recording.client),
+        flags: IDS_FLAGS,
+        range: { start: "write", end: "judge" },
+        resume: resumeT2B1,
+      });
+      expect(fromT2B1.stopped).toBeNull();
+      expect(fromT2B1.judgeVerdict).toBe("partial");
+      expect(fromT2B1.finalCarryOver).toEqual(fromT1T2.finalCarryOver);
+    });
+  });
 });
 
 describe("(c) T1'' の拒否 → T1 の 2 回目 → 残った拒否は持ち越し", () => {
@@ -4408,25 +4719,96 @@ describe("旗 v12.ids：ボードだけで見せる entity の項目は、規則
   });
 });
 
-// ── 持ち越しの関数が断ったときの止まり方 ───────────────────────────────
+// ── 持ち越した要件だけの行を外すとき、残る行や試験が指す行を残す（Issue #1093）──
 
-describe("持ち越しの関数（A1）が断ったとき", () => {
-  it("段 carry-over・unmet で止め、A1 の固定文を問題に 1 件載せる（例外のまま外へ出さない）", async () => {
+describe("持ち越した要件だけの行を外すとき、残る行や試験が指す行は残す（Issue #1093）", () => {
+  it("残る行の参照先の持ち主だけを持ち越した走り全体は最後まで進み、一部で終わる（名前の点検の誤った不一致を出さない）", async () => {
     // R2 だけが所属させる entity の行（e.member）を、R1 の行（項目の参照 f.item.owner）が参照先として指す。
-    // R2 を T1'' の拒否で持ち越すと e.member が除かれ、残る行の参照先が除いた行を指す
+    // R2 を T1'' の拒否で持ち越しても e.member を残し、B3 の名前の点検は全行の表から参照先を引く
     const rejectR2 = judgments(IDS, { R2: ["unnecessary-ownership", "担当者の名前"] });
+    const remaining = IDS.filter((id) => id !== "R2");
     const { result } = await runScenario([
       structured(t1Of(LIST, TABLE)),
       structured(rejectR2),
       structured(t1Of(LIST, TABLE)),
       structured(rejectR2),
+      structured(t2Response([...r1Tests(), ...r3Tests(), ...r4Tests()], remaining)),
+      structured({ declaration: RUN_YAML }),
+      structured(acceptAll(remaining)),
     ]);
-    expect(result.stopped?.stage).toBe("carry-over");
-    expect(result.stopped?.kind).toBe("unmet");
-    expect(result.stopped?.problems).toHaveLength(1);
-    expect(result.stopped?.problems?.[0]?.field).toBe("carry-over");
-    expect(result.stopped?.problems?.[0]?.message).toMatch(/^持ち越し：/);
-    expect(result.outcome.verdict).toBe("none");
+    expect(result.stopped).toBeNull();
+    expect(result.outcome.verdict).toBe("partial");
+    expect(result.summary.verdict).toBe("partial");
+    expect(carryEntriesOf(result.bundle)).toEqual([
+      { requirementId: "R2", reasons: [{ origin: "semantic-check", reason: "unnecessary-ownership" }] },
+    ]);
+    const carryOver = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.carryOver);
+    expect(carryOver["excluded_row_ids"]).toEqual(["f.member.title", "c.itemCount", "s.items", "s.members"]);
+    expect(carryOver["remaining_requirement_ids"]).toEqual(["R1", "R3", "R4"]);
+    const verification = artifactOf(result.bundle, VERIFICATION_FILE);
+    expect(verification["correspondence_misses"]).toBe(0);
+    expect(verification["test_mismatches"]).toBe(0);
+  });
+
+  it("終わりの持ち越しで残る試験の記録が使う項目と残る行の見出しの元が外れるときも、その行を残して最後まで進み一部で終わる", async () => {
+    // R1・R3 を B3' の拒否で持ち越す。f.item.amount は R4 の試験の参照データの値の鍵が使い、
+    // f.item.day・f.item.kind は残る R4 の見出しごとの計算が見出しの元に指す
+    const rejectR1R3 = judgments(IDS, {
+      R1: ["mismatch", "題名"],
+      R3: ["mismatch", "金額が 0 より大きい項目だけ"],
+    });
+    const { result } = await runScenario([
+      ...head(),
+      structured(rejectR1R3),
+      repairDone(RUN_YAML),
+      structured(rejectR1R3),
+    ]);
+    expect(result.stopped).toBeNull();
+    expect(result.outcome.verdict).toBe("partial");
+    expect(result.summary.verdict).toBe("partial");
+    expect(carryEntriesOf(result.bundle)).toEqual([
+      { requirementId: "R1", reasons: [{ origin: "decl-check", reason: "mismatch" }] },
+      { requirementId: "R3", reasons: [{ origin: "decl-check", reason: "mismatch" }] },
+    ]);
+    const carryOver = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.carryOver);
+    expect(carryOver["remaining_requirement_ids"]).toEqual(["R2", "R4"]);
+    const excluded = carryOver["excluded_row_ids"] as readonly string[];
+    expect(excluded).toContain("f.item.owner");
+    expect(excluded).toContain("o.closeItem");
+    expect(excluded).not.toContain("f.item.amount");
+    expect(excluded).not.toContain("f.item.day");
+    expect(excluded).not.toContain("f.item.kind");
+  });
+
+  it("棄却された試験（差し戻しで外した試験）の参照は数えず、持ち越しの更新で外す行から戻さない", async () => {
+    const extra = rawTest({
+      id: "r2-extra",
+      requirementId: "R2",
+      targetKind: "screen",
+      roleId: "s.members",
+      operation: "structure",
+      observes: "view-structure",
+      expected: ok("true"),
+      assertion: { check: "view-shows", expected: null, refEntity: null, role: "f.member.title" },
+      referenceData: [
+        { target: { requirementId: "R2", kind: "entity", roleId: "e.item" }, rowId: "item-extra", values: JSON.stringify({ "f.item.owner": "x" }) },
+      ],
+    });
+    const rejectR1 = judgments(IDS, { R1: ["mismatch", "題名"] });
+    const { result } = await runScenario([
+      ...head({ t2: t2Response([...BASE_TESTS(), extra]) }),
+      structured(rejectR1),
+      repairDone(RUN_YAML, [dispute("r2-extra")]),
+      arbitration([{ testId: "r2-extra", verdict: "overturn" }]),
+      structured(rejectR1),
+    ]);
+    expect(result.stopped).toBeNull();
+    expect(result.outcome.verdict).toBe("partial");
+    expect(carryEntriesOf(result.bundle)).toEqual([
+      { requirementId: "R1", reasons: [{ origin: "decl-check", reason: "mismatch" }] },
+    ]);
+    const excluded = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.carryOver)["excluded_row_ids"] as readonly string[];
+    expect(excluded).toContain("f.item.owner");
   });
 });
 
@@ -7748,8 +8130,15 @@ describe("窓口の条件（Issue #665）：ids off の要約・診断・stage-r
 
 describe("旗 v12.ids：B1（初回・作り直し）と直す段に、その時点の有効な組から導いた要る検査の骨組みを渡す（Issue #666）", () => {
   const IDS_ONLY = { ledger: true, ids: true };
-  /** 検査の名前だけを表の項目の名前と別にした宣言（同じ式。結び付けは名前で結ぶので結ばない） */
+  /**
+   * 検査の名前だけを表の項目の名前と別にした宣言（同じ式）。旗 ids では式が対象の項目だけを参照するので結び付く
+   * （Issue #1092 が #666 の「名前だけ違う検査は結び直さない」を覆す）
+   */
   const RENAMED_YAML = replaced(RUN_YAML, "  - name: amount\n    entity: item", "  - name: positive\n    entity: item");
+  /** 名前だけ別で式が誤っている宣言（参照の集合では結び付くが、B4 の不一致は残る） */
+  const RENAMED_WRONG_YAML = replaced(RENAMED_YAML, "    expression: amount > 0\n", "    expression: amount <= 0\n");
+  /** 名前は同じで式が誤っている宣言（直す段を 2 回空振りさせて作り直しへ進める台本に使う） */
+  const WRONG_VALIDATION_YAML = replaced(RUN_YAML, "    expression: amount > 0\n", "    expression: amount <= 0\n");
   const R07 = WRITE_V11A_RULE_DEFINITIONS.find((definition) => definition.id === "R-w11-07");
   const writeOf = (requests: readonly LlmStructuredRequest[]) => requests.filter((request) => request.schemaName === WRITE_V11A_SCHEMA_NAME);
   type Entry = {
@@ -7805,9 +8194,9 @@ describe("旗 v12.ids：B1（初回・作り直し）と直す段に、その時
     expectNoAcceptanceMaterial([write.input, ...(write.rules ?? [])]);
   });
 
-  it("書かない台本（検査の名前だけ別）：初版は今までどおり不一致になり（結び直さない）、直す段の入力の末尾に B1 と同じ骨組みが載る。直した版が骨組みどおりなら full", async () => {
+  it("書かない台本（検査の名前だけ別・式は同じ）：旗 ids は参照の集合で結び、初版で不一致 0・full。B1 の要求には骨組みと旗 ids の R-w11-07", async () => {
     const reports = spyRunTests();
-    const { result, recording } = await runScenario([...idsHead({ yaml: RENAMED_YAML }), structured(acceptAll()), repairDone(RUN_YAML), structured(acceptAll())], {
+    const { result, recording } = await runScenario([...idsHead({ yaml: RENAMED_YAML }), structured(acceptAll())], {
       flags: IDS_ONLY,
     });
     const [write] = writeOf(recording.structured);
@@ -7815,19 +8204,42 @@ describe("旗 v12.ids：B1（初回・作り直し）と直す段に、その時
     const skeleton = dataBlockOf(write.input, WRITE_V11A_REQUIRED_VALIDATIONS_DATA_NAME) as readonly Entry[];
     const testIds = skeleton.flatMap((entry) => entry.testIds);
     expect(testIds.length).toBeGreaterThan(0);
-    expect(reports[0]?.mismatches).toEqual(expect.arrayContaining(testIds));
-    expect(recording.tools.length).toBeGreaterThan(0);
-    for (const request of recording.tools) {
-      expect(dataBlockOf(request.input, repairStage.REPAIR_REQUIRED_VALIDATIONS_DATA_NAME)).toEqual(skeleton);
-      expect(request.input.lastIndexOf("<data name=")).toBe(request.input.indexOf(`<data name="${repairStage.REPAIR_REQUIRED_VALIDATIONS_DATA_NAME}">`));
-      expect(request.rules).toEqual(repairStage.REPAIR_RULES);
-    }
+    expect(write.rules).toContain(WRITE_V11A_IDS_R07_DEFINITION.text);
+    expect(reports[0]?.mismatches.filter((id) => testIds.includes(id))).toEqual([]);
+    expect(reports[0]?.unresolved.filter((id) => testIds.includes(id))).toEqual([]);
+    expect(recording.tools).toEqual([]);
     expect(result.outcome).toEqual({ result: "pass", verdict: "full" });
   });
 
-  it("書かない台本のまま直しても名前が別なら不一致が残り、full は出ない（骨組みを渡しても結び付かない版は今までどおり不一致）", async () => {
-    const { result } = await runScenario([...idsHead({ yaml: RENAMED_YAML }), structured(acceptAll()), repairDone(RENAMED_YAML), structured(acceptAll())], { flags: IDS_ONLY });
+  it("書かない台本（検査の名前だけ別・式が誤り）：参照の集合で結び付くが式が誤りなので不一致は残り、full は出ない", async () => {
+    const reports = spyRunTests();
+    const { result } = await runScenario(
+      [...idsHead({ yaml: RENAMED_WRONG_YAML }), structured(acceptAll()), repairDone(RENAMED_WRONG_YAML), structured(acceptAll())],
+      { flags: IDS_ONLY },
+    );
+    expect(reports[0]?.mismatches.length).toBeGreaterThan(0);
     expect(result.outcome.verdict).not.toBe("full");
+  });
+
+  it("道具付きの直しに渡る要る検査の骨組みは B1 に渡した骨組みと等しく、入力の末尾に 1 つ載る（不一致が残る版から直して full）", async () => {
+    const reports = spyRunTests();
+    const { result, recording } = await runScenario(
+      [...idsHead({ yaml: RENAMED_WRONG_YAML }), structured(acceptAll()), repairDone(RUN_YAML), structured(acceptAll())],
+      { flags: IDS_ONLY },
+    );
+    expect(reports[0]?.mismatches.length).toBeGreaterThan(0);
+    const [write] = writeOf(recording.structured);
+    if (write === undefined) throw new Error("前提が壊れた：B1 の要求が無い");
+    const skeleton = dataBlockOf(write.input, WRITE_V11A_REQUIRED_VALIDATIONS_DATA_NAME);
+    expect(recording.tools.length).toBeGreaterThan(0);
+    for (const request of recording.tools) {
+      expect(dataBlockOf(request.input, repairStage.REPAIR_REQUIRED_VALIDATIONS_DATA_NAME)).toEqual(skeleton);
+      expect(request.input.lastIndexOf("<data name=")).toBe(
+        request.input.indexOf(`<data name="${repairStage.REPAIR_REQUIRED_VALIDATIONS_DATA_NAME}">`),
+      );
+      expect(request.rules).toEqual(repairStage.REPAIR_RULES);
+    }
+    expect(result.outcome).toEqual({ result: "pass", verdict: "full" });
   });
 
   it("off（旗を省いた走り・ledger だけ on）：同じ台本で B1・直す段に骨組みの塊が無く、R-w11-07 は元の文", async () => {
@@ -7851,9 +8263,9 @@ describe("旗 v12.ids：B1（初回・作り直し）と直す段に、その時
   it("作り直し（旗 search-repair と ids）：作り直しの B1 の要求も「固定した試験」の後に同じ骨組みを持ち、R-w11-07 は旗 ids の文", async () => {
     const { result, recording } = await runScenario(
       [
-        ...idsHead({ yaml: RENAMED_YAML }),
+        ...idsHead({ yaml: WRONG_VALIDATION_YAML }),
         structured(acceptAll()),
-        // 手 4e（#667）：要求する検査（item.amount）が宣言に無く entity が在るので、往復は追加の場所への欄だけの直しになる。
+        // 検証の式が誤って不一致があり、置換の場所（validation:item.amount）への欄だけの直しになる。
         // 何も返さない直し（同じ版）を 2 回で停滞させ、作り直しへ進める
         structured({ replacements: [], disputes: [] }),
         structured(acceptAll()),
@@ -7904,14 +8316,37 @@ describe("旗 v12.ids：要求する検査が宣言に無い失敗を追加の�
   const IDS_SEARCH = { flags: { ledger: true, searchRepair: true, ids: true } };
   /** 初版：検査 0 */
   const NOVAL_YAML = replaced(RUN_YAML, "validations:\n  - name: amount\n    entity: item\n    expression: amount > 0\n", "validations: []\n");
-  /** 正しい版：金額と題名の検査 */
-  const FIXED_YAML = replaced(RUN_YAML, "    expression: amount > 0\n", "    expression: amount > 0\n  - name: title\n    entity: item\n    expression: title != \"\"\n");
+  /** off の全文の直しが書く版（名前で結ぶ契約なので項目と同じ名前の検査） */
+  const FIXED_YAML_OFF = replaced(RUN_YAML, "    expression: amount > 0\n", "    expression: amount > 0\n  - name: title\n    entity: item\n    expression: title != \"\"\n");
+  /** 項目の検査の追加で使う、表の名前を奪わない名前（追加の場所では名前を求めない。Issue #1092） */
+  const ADDED_AMOUNT_NAME = "checkAmount";
+  const ADDED_TITLE_NAME = "checkTitle";
+  /** 追加した検査の置換の場所（足した検査の名前の範囲） */
+  const TITLE_SPAN = `validation:item.${ADDED_TITLE_NAME}`;
+  /** 正しい版：金額と題名の検査（追加の場所では名前を求めないので、表の名前を奪わない名前で足す） */
+  const FIXED_YAML = replaced(
+    NOVAL_YAML,
+    "validations: []\n",
+    [
+      "validations:",
+      `  - name: ${ADDED_AMOUNT_NAME}`,
+      "    entity: item",
+      "    expression: amount > 0",
+      `  - name: ${ADDED_TITLE_NAME}`,
+      "    entity: item",
+      "    expression: title != \"\"",
+      "",
+    ].join("\n"),
+  );
   const AMOUNT = "validation:item.amount";
   const TITLE = "validation:item.title";
   const body = (name: string, expression: string): string => [`- name: ${name}`, "  entity: item", `  expression: ${expression}`].join("\n");
   const add = (amount: string, title: string | null = "title != \"\""): RecordedCall =>
     structured({
-      replacements: [{ location: AMOUNT, element: body("amount", amount) }, ...(title === null ? [] : [{ location: TITLE, element: body("title", title) }])],
+      replacements: [
+        { location: AMOUNT, element: body(ADDED_AMOUNT_NAME, amount) },
+        ...(title === null ? [] : [{ location: TITLE, element: body(ADDED_TITLE_NAME, title) }]),
+      ],
       disputes: [],
     });
   /** R1 の validate の試験 4 件（金額の正常・異常・境界と、題名の正常） */
@@ -7954,7 +8389,7 @@ describe("旗 v12.ids：要求する検査が宣言に無い失敗を追加の�
 
   it("二点測定（前）：ids off（search-repair だけ on）の同じ初版は場所なし 4 で全文の直しの段（道具付き）へ流れる。記録に追加の欄が無い", async () => {
     const { result, recording } = await runScenario(
-      [...head({ yaml: NOVAL_YAML, t2: t2Response([...r1Four(), ...r2Tests(), ...r3Tests(), ...r4Tests()]) }), structured(acceptAll()), repairDone(FIXED_YAML), structured(acceptAll())],
+      [...head({ yaml: NOVAL_YAML, t2: t2Response([...r1Four(), ...r2Tests(), ...r3Tests(), ...r4Tests()]) }), structured(acceptAll()), repairDone(FIXED_YAML_OFF), structured(acceptAll())],
       SEARCH,
     );
     expect(recording.tools).toHaveLength(1);
@@ -7987,13 +8422,13 @@ describe("旗 v12.ids：要求する検査が宣言に無い失敗を追加の�
         structured(acceptAll()),
         add("amount > 0", "title == \"\""),
         structured(acceptAll()),
-        structured({ replacements: [{ location: TITLE, element: body("title", "title != \"\"") }], disputes: [] }),
+        structured({ replacements: [{ location: TITLE_SPAN, element: body(ADDED_TITLE_NAME, "title != \"\"") }], disputes: [] }),
         structured(acceptAll()),
       ],
       IDS_SEARCH,
     );
     const fields = fieldRequests(recording.structured);
-    expect(fields.map(locationEnumOf)).toEqual([[AMOUNT, TITLE], [TITLE]]);
+    expect(fields.map(locationEnumOf)).toEqual([[AMOUNT, TITLE], [TITLE_SPAN]]);
     expect(roundsOf(result.bundle)).toEqual([
       { hand: "field-repair", locations: 2, unlocated: 0, refused: null, additions: 2 },
       { hand: "field-repair", locations: 1, unlocated: 0, refused: null, additions: 0 },
@@ -8008,7 +8443,7 @@ describe("旗 v12.ids：要求する検査が宣言に無い失敗を追加の�
   });
 
   it("負例 (d)：存在しない entity の名前を書いた追加は形で落ち、1 回だけ直させる（続けば malformed で段が止まる）", async () => {
-    const wrong = structured({ replacements: [{ location: AMOUNT, element: body("amount", "amount > 0").replace("entity: item", "entity: nowhere") }], disputes: [] });
+    const wrong = structured({ replacements: [{ location: AMOUNT, element: body(ADDED_AMOUNT_NAME, "amount > 0").replace("entity: item", "entity: nowhere") }], disputes: [] });
     const { result } = await runScenario([...head667(), structured(acceptAll()), wrong, add("amount > 0"), structured(acceptAll())], IDS_SEARCH);
     expect(result.outcome).toEqual({ result: "pass", verdict: "full" });
     // 1 往復に論理 1（形 1 を含めて応答 2）のまま
@@ -8022,9 +8457,9 @@ describe("旗 v12.ids：要求する検査が宣言に無い失敗を追加の�
     // spec-engine の読み取りは `{ }` の写像を読めないので、読める中身のある流れの書き方は名前だけの並びで、静的チェックに落ちる。
     // 静的チェックに落ちた版は追加の場所を作らない（場所の純粋な試験は locate.test.ts）。挿し込みを断って往復を消費する経路は無い
     const flow = replaced(NOVAL_YAML, "validations: []\n", "validations: [amount]\n");
-    const on = await runScenario([...head667(flow), structured(acceptAll()), repairDone(FIXED_YAML), structured(acceptAll())], IDS_SEARCH);
+    const on = await runScenario([...head667(flow), structured(acceptAll()), repairDone(FIXED_YAML_OFF), structured(acceptAll())], IDS_SEARCH);
     const off = await runScenario(
-      [...head({ yaml: flow, t2: t2Response([...r1Four(), ...r2Tests(), ...r3Tests(), ...r4Tests()]) }), structured(acceptAll()), repairDone(FIXED_YAML), structured(acceptAll())],
+      [...head({ yaml: flow, t2: t2Response([...r1Four(), ...r2Tests(), ...r3Tests(), ...r4Tests()]) }), structured(acceptAll()), repairDone(FIXED_YAML_OFF), structured(acceptAll())],
       SEARCH,
     );
     for (const run of [on, off]) {
@@ -8042,7 +8477,7 @@ describe("旗 v12.ids：要求する検査が宣言に無い失敗を追加の�
       structured(acceptAll()),
       add("amount > 0", "title == \"\""),
       structured(acceptAll()),
-      structured({ replacements: [{ location: TITLE, element: body("title", "title != \"\"") }], disputes: [] }),
+      structured({ replacements: [{ location: TITLE_SPAN, element: body(ADDED_TITLE_NAME, "title != \"\"") }], disputes: [] }),
       structured(acceptAll()),
     ];
     const first = await runScenario(script(), IDS_SEARCH);
@@ -8419,10 +8854,10 @@ describe("⑥ 直すの段の effort の口（repair。Issue #751）：実行口
   });
 
   it("(4) ほかの段の effort は変わらない：repair を指定しても B1 の作り直しは write の指定に従い、B3' は adapter の設定のまま", async () => {
-    // 検査の名前だけ別の初版 → 欄だけの直しが 2 回空振りして停滞 → B1 の作り直し（declare 全文）→ 通る
-    const RENAMED = replaced(RUN_YAML, "  - name: amount\n    entity: item", "  - name: positive\n    entity: item");
+    // 検証の式が誤った初版 → 欄だけの直しが 2 回空振りして停滞 → B1 の作り直し（declare 全文）→ 通る
+    const WRONG_VALIDATION = replaced(RUN_YAML, "    expression: amount > 0\n", "    expression: amount <= 0\n");
     const calls = [
-      ...idsHead({ yaml: RENAMED }),
+      ...idsHead({ yaml: WRONG_VALIDATION }),
       structured(acceptAll()),
       structured({ replacements: [], disputes: [] }),
       structured(acceptAll()),
@@ -11790,6 +12225,63 @@ describe("(13) 書けないと判断した要件と理由を B1 に渡し、置�
     expect(block.map((entry) => entry["requirementId"])).toEqual(["R3"]);
   });
 
+  it("(2b) 旗 v12.ids：entity は参照先で残り項目は初回に外れても、固定した試験がその項目を値の鍵に使うときは B1 へ進み、書けない要件の行にその項目が入らない", async () => {
+    const remaining = ["R1", "R3", "R4"] as const;
+    const mapping = baseResponses().mapping as { readonly requirements: readonly Record<string, unknown>[] };
+    const withR2Unresolved = {
+      requirements: mapping.requirements.map((entry) =>
+        entry["requirementId"] === "R2"
+          ? {
+              ...entry,
+              verification: {
+                ...(entry["verification"] as Record<string, unknown>),
+                kind: "unresolved",
+                value: null,
+                reason: "宣言で書けない",
+                checks: null,
+                constraintIds: [FIXTURE_CONSTRAINT_ID],
+              },
+            }
+          : entry,
+      ),
+    };
+    const ownerKey = rawTest({
+      id: "r4-owner-key",
+      requirementId: "R4",
+      targetKind: "computation",
+      roleId: "c.rate",
+      operation: "compute",
+      observes: "value",
+      input: { "f.member.title": "v" },
+      referenceData: ITEM_ROWS,
+      expected: ok("6"),
+    });
+    const calls: RecordedCall[] = [
+      ...c1Calls(),
+      structured(withR2Unresolved),
+      structured(acceptAll(remaining)),
+      structured(renamed(idsT2Response([...r1Tests(), ...r3Tests(), ...r4Tests(), ownerKey], remaining))),
+      structured({ declaration: RUN_YAML }),
+      structured(acceptAll(remaining)),
+    ];
+    const { result, recording } = await runScenario(calls, { flags: IDS_FLAGS });
+    expect(result.stopped).toBeNull();
+    expect(result.outcome.verdict).toBe("partial");
+    const [write] = writeOf(recording.structured);
+    if (write === undefined) throw new Error("前提が壊れた：B1 の要求が無い");
+    const block = dataBlockOf(write.input, WRITE_V11A_UNWRITABLE_DATA_NAME) as readonly { requirementId: string; rowIds: readonly string[] }[];
+    const memberEntity = TABLE_IDS.rows.find((row) => row.kind === "entity" && row.name === "member")?.id;
+    const memberTitle = TABLE_IDS.rows.find((row) => row.kind === "field" && row.name === "title" && row.entity === memberEntity)?.id;
+    expect(memberEntity).toBeDefined();
+    expect(memberTitle).toBeDefined();
+    const r2 = block.find((entry) => entry.requirementId === "R2");
+    expect(r2).toBeDefined();
+    expect(r2?.rowIds).not.toContain(memberTitle);
+    const carryOver = artifactOf(result.bundle, V11A_ARTIFACT_NAMES.carryOver)["excluded_row_ids"] as readonly string[];
+    expect(carryOver).not.toContain(memberEntity);
+    expect(carryOver).not.toContain(memberTitle);
+  });
+
   it("(3) 0 件：了承済みの持ち越しだけの台本は、B1 の要求に塊も規則も無く今とバイト列で同じ", async () => {
     const acceptedPlan: ConfirmedPlan = {
       ...PLAN,
@@ -11831,15 +12323,15 @@ describe("(13) 書けないと判断した要件と理由を B1 に渡し、置�
   });
 
   it("(5) 作り直し：空の文脈での作り直しの B1 にも、同じ塊と規則（塊は残った失敗の一覧の前、規則は作り直しの規則の前）がある", async () => {
-    // 検査の名前だけを表の項目の名前と別にした宣言（同じ式。結び付かない）→ 欄だけの直しが 2 回空振り → 作り直し
-    const renamedYaml = replaced(NO_CLOSE_YAML, "  - name: amount\n    entity: item", "  - name: positive\n    entity: item");
+    // 検証の式が誤った宣言 → 欄だけの直しが 2 回空振り → 作り直し
+    const wrongYaml = replaced(NO_CLOSE_YAML, "    expression: amount > 0\n", "    expression: amount <= 0\n");
     const { result, recording } = await runScenario(
       [
         ...c1Calls(),
         structured(withR3Unresolved([FIXTURE_CONSTRAINT_ID])),
         structured(acceptAll(REMAINING)),
         structured(remainingT2()),
-        structured({ declaration: renamedYaml }),
+        structured({ declaration: wrongYaml }),
         structured(acceptAll(REMAINING)),
         structured({ replacements: [], disputes: [] }),
         structured(acceptAll(REMAINING)),
@@ -12409,5 +12901,91 @@ describe("語彙の事実（Issue #1089）：旗の無い走りと本番経路",
         .filter((request) => request.schemaName !== VOCABULARY_SCHEMA_NAMES.behaviors)
         .every((request) => factBlockCountOf(request.input) === 0),
     ).toBe(true);
+  });
+});
+
+// ── 旗 v12.ids：結び付いた検査の名前の射影（entity の試験・候補 2 つ以上。Issue #1092）──────────────
+
+describe("旗 v12.ids：linkedValidationsByRequirement は entity の試験に別名の検査を結ばず、項目でも候補が 2 つ以上なら名前を null にする（Issue #1092）", () => {
+  it("entity の試験は別名の検査が在っても結び付く名前が null、項目の試験は候補が 2 つなら null", async () => {
+    const base = fixtureTable();
+    const amountRow = base.rows.find((row) => row.id === "f.item.amount");
+    if (amountRow === undefined) throw new Error("前提が壊れた：項目 amount の行が無い");
+    // entity の試験: 項目 item を持ち、式が item だけを参照する別名の検査 positive が在る
+    const entityTable: NameTable = { ...base, rows: [...base.rows, { ...amountRow, id: "f.item.item", name: "item" }] };
+    const entitySource = fixtureYaml({ validation: false })
+      .replace(
+        "      amount:\n        type: number\n",
+        "      item:\n        type: number\n      amount:\n        type: number\n",
+      )
+      .replace(
+        "validations: []\n",
+        ["validations:", "  - name: positive", "    entity: item", "    expression: item > 0", ""].join("\n"),
+      );
+    const entityApp = await normalizedFixture(entitySource);
+    const entitySuite: TestSuite = {
+      tests: [
+        {
+          id: "v-entity",
+          target: { requirementId: "R1", kind: "entity", roleId: "e.item" },
+          kind: "normal",
+          operation: "validate",
+          clock: "2026-09-16T12:00:00+09:00",
+          input: null,
+          referenceData: [],
+          expected: { kind: "ok", value: null },
+        },
+      ],
+    };
+    const entityObserves = new Map<string, TestObserves>([["v-entity", "validation"]]);
+    expect(
+      linkedValidationsByRequirement(
+        entitySuite,
+        requiredValidationsOf(entityTable, entitySuite, entityObserves),
+        ["R1"],
+        entityTable,
+        entityApp,
+      ),
+    ).toEqual([{ requirementId: "R1", validations: [{ entity: "item", targets: ["item"], name: null, conflict: false }] }]);
+
+    // 項目の試験: 同じ項目だけを参照する別名の検査が 2 つ（先頭を選ばず null）
+    const fieldSource = fixtureYaml({ validation: false }).replace(
+      "validations: []\n",
+      [
+        "validations:",
+        "  - name: positive",
+        "    entity: item",
+        "    expression: amount > 0",
+        "  - name: nonzero",
+        "    entity: item",
+        "    expression: amount != 0",
+        "",
+      ].join("\n"),
+    );
+    const fieldApp = await normalizedFixture(fieldSource);
+    const fieldSuite: TestSuite = {
+      tests: [
+        {
+          id: "v-amount",
+          target: { requirementId: "R1", kind: "field", roleId: "f.item.amount" },
+          kind: "normal",
+          operation: "validate",
+          clock: "2026-09-16T12:00:00+09:00",
+          input: {},
+          referenceData: [],
+          expected: { kind: "ok", value: true },
+        },
+      ],
+    };
+    const fieldObserves = new Map<string, TestObserves>([["v-amount", "validation"]]);
+    expect(
+      linkedValidationsByRequirement(
+        fieldSuite,
+        requiredValidationsOf(base, fieldSuite, fieldObserves),
+        ["R1"],
+        base,
+        fieldApp,
+      ),
+    ).toEqual([{ requirementId: "R1", validations: [{ entity: "item", targets: ["amount"], name: null, conflict: false }] }]);
   });
 });

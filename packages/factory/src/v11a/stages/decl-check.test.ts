@@ -14,7 +14,7 @@ import type { RequirementList } from "../../pipeline.js";
 import { ruleDefinitionDefects } from "../../stages/prompt.js";
 import { expectNoAcceptanceMaterial, makeGateway } from "../../stages/__tests__/prompt.js";
 import type { TestSuite } from "../../fixed-test.js";
-import { createCheckedRecordingClient, recordedStructured, FIXTURE_DOCUMENTS, FIXTURE_YAML, fixtureList, fixtureTable, fixtureYaml, normalizedFixture } from "../__tests__/fixtures.js";
+import { createCheckedRecordingClient, negative, recordedStructured, FIXTURE_DOCUMENTS, FIXTURE_YAML, fixtureList, fixtureTable, fixtureYaml, normalizedFixture } from "../__tests__/fixtures.js";
 import { extraElementsOf, markRows, requiredValidationsOf, type DeclarationMark } from "../bind-by-id.js";
 import { linkedValidationsByRequirement } from "../run.js";
 import {
@@ -485,5 +485,195 @@ describe("B3' の完全性（形の落ち）", () => {
     const { outcome, requests } = await run(FIXTURE_YAML, [output, output]);
     expect(requests).toHaveLength(2);
     expect(outcome).toEqual({ ok: false, failure: { kind: "malformed", attempts: 2, problems: [problem] } });
+  });
+});
+
+// ── 旗 v12.ids：引用だけの誤りを引用の無い拒否にまとめる（Issue #1094）──────────────
+describe("B3' の引用だけの誤り（旗 ids on。Issue #1094）", () => {
+  const BAD_QUOTE = "引用だけの誤り_1094";
+  const IDS_ON: readonly DeclLinkedValidations[] = [];
+  const badQuoteOf = (requirementId: string, kind = "mismatch") => ({
+    judgments: [...TARGETS.filter((id) => id !== requirementId).map(accept), reject(requirementId, kind, BAD_QUOTE)],
+  });
+
+  it("2 回目に引用だけの誤りがあれば、その要件を引用の無い拒否にしてほかの判定を残す", async () => {
+    const bad = badQuoteOf("R4");
+    const { outcome, requests } = await run(FIXTURE_YAML, [bad, bad], LIST, IDS_ON);
+    expect(requests).toHaveLength(2);
+    if (!outcome.ok) throw new Error("通るはず");
+    expect(outcome.value.judgments).toEqual([
+      { requirementId: "R1", verdict: "accept" },
+      { requirementId: "R2", verdict: "accept" },
+      { requirementId: "R3", verdict: "accept" },
+      { requirementId: "R4", verdict: "reject", kind: "mismatch", quote: "" },
+    ]);
+  });
+
+  it("1 回目が受理で 2 回目が引用の誤った拒否なら、受理に倒さず拒否にする", async () => {
+    const first = { judgments: TARGETS.filter((id) => id !== "R2").map(accept) };
+    const second = {
+      judgments: [...TARGETS.filter((id) => id !== "R4").map(accept), reject("R4", "mismatch", BAD_QUOTE)],
+    };
+    const { outcome } = await run(FIXTURE_YAML, [first, second], LIST, IDS_ON);
+    if (!outcome.ok) throw new Error("通るはず");
+    expect(outcome.value.judgments.find((judgment) => judgment.requirementId === "R4")).toEqual({
+      requirementId: "R4",
+      verdict: "reject",
+      kind: "mismatch",
+      quote: "",
+    });
+    expect(outcome.value.judgments.find((judgment) => judgment.requirementId === "R2")).toEqual({
+      requirementId: "R2",
+      verdict: "accept",
+    });
+  });
+
+  it("2 回目に引用だけの誤りと欠落があれば、欠落は 1 回目の正しい判定で補い、引用の誤りは拒否にする", async () => {
+    const first = {
+      judgments: [accept("R1"), accept("R2"), accept("R4")],
+    };
+    const second = {
+      judgments: [accept("R1"), accept("R3"), reject("R4", "mismatch", BAD_QUOTE)],
+    };
+    const { outcome } = await run(FIXTURE_YAML, [first, second], LIST, IDS_ON);
+    if (!outcome.ok) throw new Error("通るはず");
+    expect(outcome.value.judgments).toEqual([
+      { requirementId: "R1", verdict: "accept" },
+      { requirementId: "R2", verdict: "accept" },
+      { requirementId: "R3", verdict: "accept" },
+      { requirementId: "R4", verdict: "reject", kind: "mismatch", quote: "" },
+    ]);
+  });
+
+  it.each([
+    ["拒否の種類が知らない値", { requirementId: "R3", verdict: "reject", kind: "unknown-kind", quote: "全体の率" }, "拒否の種類は"],
+    ["判定の値が知らない値", { requirementId: "R3", verdict: "maybe", kind: null, quote: null }, "判定の値は"],
+    ["受理に種類が付いている", { requirementId: "R3", verdict: "accept", kind: "mismatch", quote: null }, "受理の判定の種類と引用は null"],
+    ["受理に引用が付いている", { requirementId: "R3", verdict: "accept", kind: null, quote: "全体の率" }, "受理の判定の種類と引用は null"],
+  ] as const)("2 回目に引用だけの誤りと引用以外の形の誤り（%s）があれば、まとめず止める", async (_label, badItem, message) => {
+    const first = badQuoteOf("R4");
+    const second = {
+      judgments: [accept("R1"), accept("R2"), badItem, reject("R4", "mismatch", BAD_QUOTE)],
+    };
+    const { outcome } = await run(
+      FIXTURE_YAML,
+      [first, negative(second, "スキーマ照合を通さず形の検査へ渡す負例")],
+      LIST,
+      IDS_ON,
+    );
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
+    if (outcome.failure.kind !== "malformed") return;
+    expect(outcome.failure.problems.map((problem) => problem.message).join("\n")).toContain(message);
+  });
+
+  it("2 回目に引用だけの誤りと重複・対象の外があれば、まとめず止める", async () => {
+    const cases: readonly (readonly [unknown, string])[] = [
+      [
+        {
+          judgments: [
+            accept("R1"),
+            accept("R2"),
+            accept("R3"),
+            accept("R3"),
+            reject("R4", "mismatch", BAD_QUOTE),
+          ],
+        },
+        "同じ要件の判定が重なっている",
+      ],
+      [
+        {
+          judgments: [accept("R1"), accept("R2"), accept("R3"), reject("R4", "mismatch", BAD_QUOTE), accept("R5")],
+        },
+        "要件 ID が点検の対象に無い",
+      ],
+    ];
+    for (const [second, message] of cases) {
+      const { outcome } = await run(FIXTURE_YAML, [badQuoteOf("R4"), second], LIST, IDS_ON);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) continue;
+      expect(outcome.failure.kind).toBe("malformed");
+      if (outcome.failure.kind !== "malformed") continue;
+      expect(outcome.failure.problems.map((problem) => problem.message).join("\n")).toContain(message);
+    }
+  });
+
+  it("2 回目に引用だけの誤りがあっても、1 回目から補えない欠落（1 回目も無い・1 回目も引用が誤り）が残れば止める", async () => {
+    const firstMissing = { judgments: [accept("R1"), accept("R3"), accept("R4")] };
+    const second = {
+      judgments: [accept("R1"), accept("R3"), reject("R4", "mismatch", BAD_QUOTE)],
+    };
+    const missing = await run(FIXTURE_YAML, [firstMissing, second], LIST, IDS_ON);
+    expect(missing.outcome.ok).toBe(false);
+    if (!missing.outcome.ok) expect(missing.outcome.failure.kind).toBe("malformed");
+    const firstBadQuote = {
+      judgments: [accept("R1"), reject("R2", "mismatch", BAD_QUOTE), accept("R3"), accept("R4")],
+    };
+    const unquoted = await run(FIXTURE_YAML, [firstBadQuote, second], LIST, IDS_ON);
+    expect(unquoted.outcome.ok).toBe(false);
+    if (!unquoted.outcome.ok) expect(unquoted.outcome.failure.kind).toBe("malformed");
+  });
+
+  it.each([
+    ["後ろが受理", accept("R4")],
+    ["後ろが拒否", reject("R4", "mismatch", "全体の率")],
+  ] as const)(
+    "2 回目の重複：先の判定が引用だけの誤った拒否で、%sなら、まとめず止まり重なりの問題が載る（Issue #1094）",
+    async (_label, later) => {
+      const first = badQuoteOf("R4");
+      const second = {
+        judgments: [accept("R1"), accept("R2"), accept("R3"), reject("R4", "mismatch", BAD_QUOTE), later],
+      };
+      const { outcome, requests } = await run(FIXTURE_YAML, [first, second], LIST, IDS_ON);
+      expect(requests).toHaveLength(2);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe("malformed");
+      if (outcome.failure.kind !== "malformed") return;
+      expect(outcome.failure.attempts).toBe(2);
+      expect(outcome.failure.problems.map((problem) => problem.message)).toContain("同じ要件の判定が重なっている");
+    },
+  );
+
+  it("2 回目が判定の抜けだけで引用の誤りが無いとき、抜けた要件を 1 回目の受理で補って通る（Issue #1094）", async () => {
+    const first = { judgments: [accept("R1"), accept("R2"), accept("R3")] };
+    const second = { judgments: [accept("R1"), accept("R3"), accept("R4")] };
+    const { outcome, requests } = await run(FIXTURE_YAML, [first, second], LIST, IDS_ON);
+    expect(requests).toHaveLength(2);
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.judgments).toEqual([
+      { requirementId: "R1", verdict: "accept" },
+      { requirementId: "R2", verdict: "accept" },
+      { requirementId: "R3", verdict: "accept" },
+      { requirementId: "R4", verdict: "accept" },
+    ]);
+  });
+
+  it("2 回目が判定の抜けだけで引用の誤りが無いとき、抜けた要件を 1 回目の正しい拒否で補って通る（Issue #1094）", async () => {
+    const first = {
+      judgments: [accept("R1"), reject("R2", "mismatch", "担当者の名前"), accept("R3")],
+    };
+    const second = { judgments: [accept("R1"), accept("R3"), accept("R4")] };
+    const { outcome, requests } = await run(FIXTURE_YAML, [first, second], LIST, IDS_ON);
+    expect(requests).toHaveLength(2);
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.judgments).toEqual([
+      { requirementId: "R1", verdict: "accept" },
+      { requirementId: "R2", verdict: "reject", kind: "mismatch", quote: "担当者の名前" },
+      { requirementId: "R3", verdict: "accept" },
+      { requirementId: "R4", verdict: "accept" },
+    ]);
+  });
+
+  it("ids off は引用だけの誤りをまとめず、2 回続けば今までどおり malformed にする", async () => {
+    const bad = badQuoteOf("R4");
+    const { outcome, requests } = await run(FIXTURE_YAML, [bad, bad]);
+    expect(requests).toHaveLength(2);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe("malformed");
   });
 });
