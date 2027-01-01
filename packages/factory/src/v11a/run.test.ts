@@ -3563,6 +3563,39 @@ describe("旗 v12.ids：C1 語彙（3 束）→ C2 要件の写像 → J4 → C3
       }
     });
 
+    it("引用の無い拒否が欄だけの直しの要求へ流れ、診断の引用は空で誤った引用の文を渡さず、走りが止まらない（Issue #1094）", async () => {
+      const badDeclR4 = judgments(IDS, { R4: ["mismatch", DECL_BAD_QUOTE] });
+      const { result, recording } = await runScenario(
+        [
+          ...idsHead(),
+          structured(badDeclR4),
+          structured(badDeclR4),
+          structured({ replacements: [], disputes: [] }),
+          structured(acceptAll()),
+        ],
+        { flags: IDS_FLAGS },
+      );
+      const fieldRequests = recording.structured.filter((request) => request.schemaName === FIELD_REPAIR_SCHEMA_NAME);
+      expect(fieldRequests).toHaveLength(1);
+      expect(recording.tools).toHaveLength(0);
+      expect(result.stopped).toBeNull();
+      expect(result.outcome.verdict).toBe("full");
+      expect(result.summary.stop_reason).toBe("completed");
+      const request = fieldRequests[0]!;
+      const diagnostic = dataBlockOf(request.input, FIELD_REPAIR_DIAGNOSTIC_DATA_NAME) as {
+        readonly rejections: readonly {
+          readonly requirementId: string;
+          readonly rejections: readonly { readonly requirementId: string; readonly kind: string; readonly quote: string }[];
+        }[];
+      };
+      expect(diagnostic.rejections).toContainEqual({
+        requirementId: "R4",
+        rejections: [{ requirementId: "R4", kind: "mismatch", quote: "" }],
+      });
+      expect(request.input).not.toContain(DECL_BAD_QUOTE);
+      expect(JSON.stringify(diagnostic)).not.toContain(DECL_BAD_QUOTE);
+    });
+
     it("引用の無い拒否を含む t1-t2・t2-b1 の checkpoint から、走りを再開できる", async () => {
       const { result } = await runScenario(tableCalls(), { flags: IDS_FLAGS, collectBoundaries: true });
       const resumeOf = async (materials: BoundaryMaterials, start: "test-spec" | "write"): Promise<ResumeMaterials> => {
