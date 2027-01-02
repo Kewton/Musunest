@@ -654,6 +654,25 @@ const pct = (x) => `${(x * 100).toFixed(1)}%`;
 const fmt = (k, n) => { const [lo, hi] = wilson(k, n); return `${k}/${n}（${n ? pct(k / n) : "-"}・95% 区間 ${pct(lo)}〜${pct(hi)}）`; };
 const sum = (xs, f) => xs.reduce((s, r) => s + f(r), 0);
 const pass = (r) => !r.generation_failed && r.verdict === "PASS";
+
+// ── 要確認の印（#1102。README §10.7.2）：採点は名前を見ないので、同じ相手を指す参照の並びを 1 つの entity が 2 つ以上持つと、
+//    どの判定がどちらの並びを見るべきかを決められない（正しい使い分けと取り違えが、入れ替えただけの同じ形になる）。
+//    合否・充足・構造の選び方は変えず、人が読むべき本に印を付けるだけ。条件は型と参照先だけで、名前・表示名・題材は見ない
+/** 正規化した宣言（normalizeSpec の app.spec）から、同じ相手を指す参照の並びの組を集める。無ければ []。
+ * 相手（of）の無い並び（文字列の並び）は数えない：表示名の有無で正規化後の形が変わる（"list" の 1 語か { type, label }） */
+export function parallelListsOf(spec) {
+  return spec.entities.flatMap((e) => {
+    const byTarget = new Map();
+    for (const [name, f] of Object.entries(e.fields)) if (isObj(f) && f.type === "list" && typeof f.of === "string") byTarget.set(f.of, [...(byTarget.get(f.of) ?? []), name]);
+    return [...byTarget].filter(([, fields]) => fields.length >= 2).map(([target, fields]) => ({ entity: e.name, target, fields }));
+  });
+}
+/** 行の印（needs_review。宣言が無い・静的 NG は null、印なしは []）を、機械の合否に分けて数える。not_applicable ＝ null の本 */
+export function needsReviewOf(rows) {
+  const marked = rows.filter((r) => (r.needs_review ?? []).length > 0), passed = marked.filter(pass).length;
+  return { runs: rows.length, marked: marked.length, pass: passed, fail: marked.length - passed, not_applicable: rows.filter((r) => !Array.isArray(r.needs_review)).length };
+}
+export const needsReviewText = (x) => `要確認（同じ相手を指す並びを 2 つ以上持つ宣言。合否は変えない）: ${x.marked}/${x.runs} 本（機械の PASS ${x.pass}・不合格 ${x.fail}）・対象外 ${x.not_applicable} 本`;
 const relReal = (from, to) => { try { return relative(realpathSync(from), realpathSync(to)); } catch { return relative(from, to); } };
 
 // ── Plan の表と Build の表（#493）：診断の出力（plan-record.json・summary.line.json）を Plan と Build に分けて並べる。
@@ -1624,8 +1643,10 @@ export async function scoreOutput(repo, outRoot, opts = {}) {
     // Plan だけの計測（#498）では、確定した仕様を包み（plan-result.json）から読む（納品物の plan.json が無い）
     const envelopePlan = mode === "plan-only" && loaded.plan === null ? readJsonSafe(join(dir, PLAN_RESULT_PATH)).value?.plan : null;
     const script = scriptSummary(evalSet.scripts.get(subject) ?? null, pr, isObj(envelopePlan) ? envelopePlan : loaded.plan);
-    if (!existsSync(spec)) { rows.push({ ...base, generation_failed: true, fulfillment_v2: { fulfilled: 0, ...fromDefinition }, acceptance: acceptanceOf(null), claims_accepted: null, fulfillment_accepted: zeroAccepted, verdict_accepted: null, script, ...verdict4, ...observedRow(null, null) }); continue; }
+    if (!existsSync(spec)) { rows.push({ ...base, generation_failed: true, fulfillment_v2: { fulfilled: 0, ...fromDefinition }, acceptance: acceptanceOf(null), claims_accepted: null, fulfillment_accepted: zeroAccepted, verdict_accepted: null, script, needs_review: null, ...verdict4, ...observedRow(null, null) }); continue; }
     const r = await score(engine, spec, def);
+    const normalized = await engine.normalizeSpec(readFileSync(spec, "utf8"));
+    const needs_review = normalized.ok ? parallelListsOf(normalized.app.spec) : null; // #1102
     const uw = existsSync(join(dir, "bundle/artifacts/unwritable.json")) ? readRecord(join(dir, "bundle/artifacts/unwritable.json"), "unwritable").unwritable ?? [] : [];
     const claimsList = uw.flatMap((u) => (u.unwritable ?? []).map((part) => ({ requirement: `${u.text}（${u.quote}）`, reason: part })));
     const claims = scoreClaims({ attempts: [{ unwritable: claimsList }] }, def, r.structure, r.written);
@@ -1636,7 +1657,7 @@ export async function scoreOutput(repo, outRoot, opts = {}) {
     const claims_accepted = status === "confirmed" ? claimsAfterAcceptance(def, r.structure, claimsList, r.written, acceptance.accepted_unwritable_ids, claims.false_claims.length) : null;
     const fulfillment_accepted = status === "confirmed" && r.structure ? fulfillmentAfterAcceptance(r, acceptance.unevaluated_checks) : zeroAccepted;
     const verdict_accepted = status === "confirmed" ? verdictAfterAcceptance(r, acceptance, claims_accepted, finalVerdict) : null;
-    rows.push({ ...base, spec_verdict: r.verdict, verdict: finalVerdict(r, claims), failed: Object.entries(r.checks).filter(([, ok]) => !ok).map(([k]) => k), fulfilled: r.fulfilled ?? 0, writable_total: r.writable_total ?? 0, claims, final_static: r.verdict === "STATIC_NG" ? 1 : 0, fulfillment_v2, acceptance, claims_accepted, fulfillment_accepted, verdict_accepted, script, ...verdict4, ...observedRow(r, r.structure) });
+    rows.push({ ...base, spec_verdict: r.verdict, verdict: finalVerdict(r, claims), failed: Object.entries(r.checks).filter(([, ok]) => !ok).map(([k]) => k), fulfilled: r.fulfilled ?? 0, writable_total: r.writable_total ?? 0, claims, final_static: r.verdict === "STATIC_NG" ? 1 : 0, fulfillment_v2, acceptance, claims_accepted, fulfillment_accepted, verdict_accepted, script, needs_review, ...verdict4, ...observedRow(r, r.structure) });
   }
   // 書ける題材（writable）と一部書けない題材（partial）の分け方は定義ファイルの writable（#427。dev-p1-p10 v1 では A・C・E と B・D、v2 では A・C・D・E と B）
   const W = rows.filter((r) => r.writable), P = rows.filter((r) => !r.writable);
@@ -1786,6 +1807,7 @@ export async function scoreOutput(repo, outRoot, opts = {}) {
   if (mode === STAGE_RUN_MODE) return withStageU3(stageOutputOf({ outRoot, cond, planned, stageAbsent, set, evaluation, completion, fingerprints }), { outRoot, cond, planned, stageAbsent, externalOf: stageExternalVerdictOf }); // #687
   if (mode === STAGE_RUN_MODE) return stageOutputOf({ outRoot, cond, planned, stageAbsent, set, evaluation, completion, fingerprints });
   return { rubric: "v5", aggregation_versions: AGGREGATION_VERSIONS, scoring_systems: SCORING_SYSTEMS, set, metrics, metrics_accepted, metrics_script, fulfillment, completion, fingerprints, bySubject, rows, tables, evaluation, metrics_plan, metrics_build, funnel, pass_k, verdicts, unverified_details, agreement, test_findings,
+    needs_review: needsReviewOf(rows), // #1102
     // PASS あたりの費用と段ごとの時間・usage（#632。README §9）：既存の欄のあとに足す。分母は予定した本（facts）。判定・門には使わない
     cost_per_pass: costPerPass(costItemsOf(facts)), stage_usage: stageUsageOf(facts.map((f) => (f.state === "executed" && isObj(f.sl?.summary) ? f.sl.summary : null)), facts.map((f) => f.state)),
     // 最後に通った段 → 止まった値の遷移表と最初の上流の落ちの内訳（#633。README §10）：さらにそのあとに足す。分母は予定した本（facts）
@@ -1896,6 +1918,7 @@ export function anonymize(full) {
     ...anonymous538(full),
     // 内外の表と試験の分類（#539）：件数だけ。本の ID・試験 ID・detail は出さない
     ...anonymous539(full),
+    needs_review: !isObj(full.needs_review) ? null : intsOf(full.needs_review, ["runs", "marked", "pass", "fail", "not_applicable"]), // #1102：本数だけ
     // PASS あたりの費用と段ごとの時間・usage（#632）：件数・合計・中央値・区間だけ（P ごとの値は出さない）
     ...anonymous632(full),
     ...anonymous633(full), // #633
@@ -3244,6 +3267,7 @@ async function main() {
     const ec = mb.exit_classes, rtp = mb.return_to_plan;
     console.log(`Build だけの集計: ${mb.denominator}・終了 ${EXIT_CLASSES.map((k) => `${k} ${ec[k]}`).join("・")}・unknown ${ec.unknown}・exit 2 ${mb.exit_2}（包みの拒否 ${mb.envelope_refusals}）・差し戻し ${rtp.rate}（食い違い ${rtp.inconsistent}・記録なし ${rtp.unrecorded}）・組との照合の食い違い ${mb.frozen_match.mismatched}/${mb.frozen_match.checked}・PASS ${mb.pass}・時間 ${st4(mb.duration_ms, "ms")}・費用 ${st4(mb.usd, " USD")}`);
   }
+  console.log(needsReviewText(full.needs_review)); // #1102
   // 内外の表と試験の分類（#539）。既存の行は変えず、指紋・漏斗・pass^k の行の前に 1 行
   console.log(agreementText(full.agreement, full.test_findings));
   console.log(fingerprintText(fingerprints, set));

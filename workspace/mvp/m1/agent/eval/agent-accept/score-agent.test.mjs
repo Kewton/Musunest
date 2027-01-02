@@ -12,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import { PLAN_TABLE_OUTCOMES, planBuildTables, ABSENT_REASONS, ACCEPTANCE_STATUSES, CATALOG_FACET_IDS, CONDITIONS_SCHEMAS, DEFAULT_SET_PATH, EVAL_SET_SCHEMA, JUDGEMENTS, PLAN_SCRIPT_SCHEMA, PLAN_SPEC_SCHEMA, SCORING_FILES, SCRIPT_MODE, SCRIPT_RUN_STATUSES, UNVERIFIED_SOURCES, VERDICT_UNEVALUATED, WRONG_ACCEPTANCE_EVALUATION, acceptanceMatcher, anonymize, applyScript, observedExclusions, fingerprintDir, judgeDisposition, loadEvalSet, loadPlan, loadScript, planTexts, questionFacets, readAcceptance, reconcile, scoringFingerprint, scriptSummary, scriptsFingerprint, sha256, validatePlanShape, validatePlanned, validateScript } from "./score-agent.mjs";
 import { BUILD_RECORD_PATH, ENVELOPE_REASONS, checkPlanResult, EXIT_CLASSES, PLAN_ONLY_RESULT_SCHEMA, PLAN_RESULT_PATH, SCRIPT_MATCH_STATES, evaluationOf, frozenProblem, stat4 } from "./score-agent.mjs";
 import { PLAN_DIAGNOSIS_CODES } from "./score-agent.mjs";
+import { parallelListsOf } from "./score-agent.mjs";
 import { DEFAULT_ALLOWED, finalVerdict, scoreClaims } from "../score-claims.mjs";
 import { loadDef, score } from "../engine.mjs";
 
@@ -2896,6 +2897,7 @@ const KEYS_539 = ["agreement", "test_findings"];
 const KEYS_632 = ["cost_per_pass", "stage_usage"];
 /** #633 が #632 の欄のあとに足す欄（遷移表と最初の上流の落ちの内訳） */
 const KEYS_633 = ["transitions", "first_upstream_failures"];
+const KEYS_1102 = ["needs_review"]; // #1102：#539 の欄の後ろ・#632 の欄の前
 
 test("#538 漏斗の規則 (a)〜(e)・(g)：1 回目で通過は最初の記録が ok・calls 1・retries 0（retries が無ければ ok と calls 1）。failed のあと ok は通過だが 1 回目ではない。calls 2 は 1 回目ではない。failed だけで failure.stage がその段なら停止。calls 0 の段は 1 回目が null。到達 0 の段は「今回未観測（0/予定）」", () => {
   // 純粋な規則
@@ -2954,7 +2956,7 @@ test("#538 漏斗の規則 (f)：未実行・途中の本は到達 0 で予定�
     conditions(out, ["P1-r1", "P1-r2", "P1-r3", "P1-r4"]);
     const r = scoreRun(out);
     const full = readScore(out);
-    assert.deepEqual(Object.keys(full), [...KEYS_BEFORE_538, ...KEYS_538, ...KEYS_539, ...KEYS_632, ...KEYS_633], "既存の欄の並びはそのままで、新しい欄をあとに足す");
+    assert.deepEqual(Object.keys(full), [...KEYS_BEFORE_538, ...KEYS_538, ...KEYS_539, ...KEYS_1102, ...KEYS_632, ...KEYS_633], "既存の欄の並びはそのままで、新しい欄をあとに足す");
     const fu = full.funnel;
     assert.deepEqual([fu.planned, fu.executed], [4, 2], "(f) 予定 4 本（未実行・途中を含む）");
     assert.deepEqual([fu.stages.design.reached, fu.stages.design.first_pass, fu.stages.design.passed, fu.stages.design.reached_label], [2, 2, 2, "2/4"]);
@@ -3112,7 +3114,7 @@ test("#538 工場の判定の 4 値：正本は要約の verdict と assurance�
     assert.ok(!JSON.stringify({ funnel: full.funnel, verdicts: full.verdicts, v4: full.rows.map((x) => x.factory_verdict4) }).includes(MARK538), "知らない値をそのまま通さない");
     // 匿名の口：新しい欄は件数と率と段の ID・列挙の値だけ（本の ID・P の ID・目印・パスが無い）
     const anon = anonymize(full);
-    assert.deepEqual(Object.keys(anon), [...ANON_KEYS_BEFORE_538, ...KEYS_538, ...KEYS_539, ...KEYS_632, ...KEYS_633]);
+    assert.deepEqual(Object.keys(anon), [...ANON_KEYS_BEFORE_538, ...KEYS_538, ...KEYS_539, ...KEYS_1102, ...KEYS_632, ...KEYS_633]);
     const text = JSON.stringify(KEYS_538.map((k) => anon[k]));
     assert.ok(!/P\d+/.test(text) && !text.includes(MARK538) && !text.includes(base), text.slice(0, 200));
     assert.deepEqual(anon.verdicts.factory.counts, v.factory.counts);
@@ -6207,4 +6209,68 @@ test("確定できない理由の符号の既知の一覧は、工場の PLAN_DI
   assert.equal(new Set(PLAN_DIAGNOSIS_CODES).size, PLAN_DIAGNOSIS_CODES.length);
   // #995 の呼び出しの失敗と #887 の事項 ID の重複は、unknown と別の符号として数える
   for (const code of ["judge-call-failed", "issue-id-duplicated"]) assert.ok(PLAN_DIAGNOSIS_CODES.includes(code), code);
+});
+
+// ── 要確認の印（#1102）：同じ相手を指す参照の並びを 2 つ以上持つ宣言。合否は変えない ──
+const PASS_D_LIST = readFileSync(join(CASES, "v2/d-pos-and.app.spec.yaml"), "utf8"); // D の主の構造（並び 1 つ）で全部満たす
+const once = (text, from, to) => { assert.equal(text.split(from).length, 2, `${from} が 1 か所でない`); return text.replace(from, to); };
+/** 1 つ目の並び（attendees）の後ろに同じ相手の並び second を足し、検査と人数が見る並び（checked）・相手ごとの回数が数える並び（counted）を選ぶ */
+const twoLists = (checked, counted) => once(once(PASS_D_LIST, "        label: 参加する人\n", "        label: 参加する人\n      second:\n        type: list\n        of: member\n        label: 2 つ目\n"), "        attendees:\n          contains: this", `        ${counted}:\n          contains: this`).replaceAll("len(attendees)", `len(${checked})`);
+const REVIEW_SET = ["--set", join(ev, "sets/dev-p1-p10.v2.json")];
+
+test("要確認の印（#1102）：同じ相手を指す並びが 2 つの宣言は、どちらの並びを見る 4 通りでも印が付き、合否は採点表の判定のまま。本数は合否に分けて出し、匿名の集計は本数だけ", async () => {
+  await withOut(async (base) => {
+    const out = join(base, "out"), engine = await import(pathToFileURL(join(repo, "packages/spec-engine/dist/index.js")).href);
+    const combos = [["attendees", "attendees", "PASS"], ["attendees", "second", "FAIL"], ["second", "attendees", "FAIL"], ["second", "second", "PASS"]];
+    for (const [i, [checked, counted]] of combos.entries()) addRun(out, `P7-r${i + 1}`, { spec: twoLists(checked, counted) });
+    addRun(out, "P7-r5", { spec: PASS_D_LIST });
+    addRun(out, "P7-r6", { spec: STATIC_NG });
+    addRun(out, "P7-r7", {});
+    addRun(out, "P7-r8", { spec: twoLists("attendees", "attendees").replace("        label: 2 つ目\n", "") }); // 表示名が無くても同じ印
+    conditions(out, [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `P7-r${n}`));
+    const stdout = scoreRun(out, REVIEW_SET).stdout, full = readScore(out), def = loadDef(join(ev, "subjects/v2/D.json"));
+    for (const [i, [checked, counted, verdict]] of combos.entries()) {
+      const row = rowOf(full, `P7-r${i + 1}`), name = `検査 ${checked}・回数 ${counted}`;
+      assert.deepEqual(row.needs_review, [{ entity: "game", target: "member", fields: ["attendees", "second"] }], name);
+      assert.equal(row.verdict, verdict, name);
+      const direct = await score(engine, join(out, `P7-r${i + 1}`, "bundle/artifacts/app.spec.yaml"), def);
+      const failed = Object.entries(direct.checks).filter(([, ok]) => !ok).map(([k]) => k);
+      assert.deepEqual([row.spec_verdict, row.fulfilled, row.writable_total, row.failed], [direct.verdict, direct.fulfilled, direct.writable_total, failed], name);
+      assert.deepEqual(row.fulfillment_v2, { fulfilled: direct.fulfilled, total: direct.writable_total, total_from: "structure:list" }, name);
+    }
+    assert.deepEqual(rowOf(full, "P7-r5").needs_review, []);
+    assert.equal(rowOf(full, "P7-r5").verdict, "PASS");
+    assert.deepEqual(rowOf(full, "P7-r8").needs_review, rowOf(full, "P7-r1").needs_review);
+    assert.equal(rowOf(full, "P7-r6").needs_review, null, "静的 NG");
+    assert.equal(rowOf(full, "P7-r7").needs_review, null, "宣言が無い");
+    const counts = { runs: 8, marked: 5, pass: 3, fail: 2, not_applicable: 2 };
+    assert.deepEqual(full.needs_review, counts);
+    assert.ok(stdout.includes("5/8 本（機械の PASS 3・不合格 2）・対象外 2 本"));
+    const a = JSON.parse(scoreRun(out, [...REVIEW_SET, "--anonymous"]).stdout), text = JSON.stringify(a);
+    assert.deepEqual(a.needs_review, counts);
+    for (const word of ["attendees", "second", "game", "member", "P7"]) assert.ok(!text.includes(word), `匿名の出力に ${word}`);
+  });
+});
+
+test("要確認の印（#1102）：相手の違う並び・別々の entity の並び・並びでない参照には付けず、3 つ以上と複数の組は全部挙げる。名前は見ない", () => {
+  const list = (of) => ({ type: "list", of }), entity = (name, fields) => ({ name, fields });
+  const marks = (...entities) => parallelListsOf({ entities });
+  assert.deepEqual(marks(entity("a", { x: list("m"), y: list("n") })), [], "相手が違う");
+  assert.deepEqual(marks(entity("a", { x: list("m") }), entity("b", { x: list("m") })), [], "別々の entity");
+  assert.deepEqual(marks(entity("a", { x: { type: "ref", to: "m" }, y: { type: "ref", to: "m" }, z: list("m") })), [], "参照 1 件は並びではない");
+  assert.deepEqual(marks(entity("a", { x: "string", y: { type: "number" } })), []);
+  assert.deepEqual(marks(entity("a", { p: list("m"), q: list("n"), r: list("m"), s: list("n"), t: list("m") }), entity("b", { u: list("a"), v: list("a") })), [
+    { entity: "a", target: "m", fields: ["p", "r", "t"] }, { entity: "a", target: "n", fields: ["q", "s"] }, { entity: "b", target: "a", fields: ["u", "v"] },
+  ]);
+});
+
+test("要確認の印（#1102）：相手の無い並び（文字列の並び）には付けず、表示名の有無で結果が変わらない", async () => {
+  const engine = await import(pathToFileURL(join(repo, "packages/spec-engine/dist/index.js")).href);
+  const withText = (label) => once(PASS_D_LIST, "        label: 参加する人\n", `        label: 参加する人\n${["tags", "memo"].map((n) => (label ? `      ${n}:\n        type: list\n        label: ${n}\n` : `      ${n}: list\n`)).join("")}`);
+  for (const label of [true, false]) {
+    const n = await engine.normalizeSpec(withText(label));
+    assert.equal(n.ok, true, JSON.stringify(n.diagnostics));
+    assert.ok(["tags", "memo"].every((name) => name in n.app.spec.entities.find((e) => e.name === "game").fields), "足した並びが正規化後に残る");
+    assert.deepEqual(parallelListsOf(n.app.spec), [], `表示名 ${label}`);
+  }
 });
